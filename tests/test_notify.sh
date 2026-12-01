@@ -77,11 +77,13 @@ PYEOF
 OUT_DISABLED="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
 [[ -z "$OUT_DISABLED" ]] || fail "notifications should be suppressed when enabled=false"
 
-echo "[5/7] Verify install.sh in isolated HOME (symlinks, Tier 2 hooks preserving existing config, plist)"
+echo "[5/7] Verify install.sh in isolated HOME (symlinks, Tier 2 hooks, MCP configs preserving existing, plist)"
 FAKE_HOME="$TMP_ROOT/fakehome"
 mkdir -p "$FAKE_HOME/.gemini/config" "$FAKE_HOME/.claude"
 printf '%s\n' '{"existing-hook": {"Stop": []}}' > "$FAKE_HOME/.gemini/config/hooks.json"
+printf '%s\n' '{"mcpServers": {"existing-srv": {"command": "echo"}}}' > "$FAKE_HOME/.gemini/config/mcp_config.json"
 printf '%s\n' '{"theme": "dark", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}}' > "$FAKE_HOME/.claude/settings.json"
+printf '%s\n' '{"numStartups": 42, "mcpServers": {"other": {"type": "stdio", "command": "true"}}}' > "$FAKE_HOME/.claude.json"
 
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
@@ -109,8 +111,12 @@ grep -Fq ".a-mail/inbox/claude" "$PLIST_FILE" || fail "Expected claude inbox in 
 # Verify install.sh is idempotent on second run
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
-echo "[7/7] Verify Tier 2 hooks merged cleanly without duplicating or clobbering existing config"
-python3 - "$FAKE_HOME/.gemini/config/hooks.json" "$FAKE_HOME/.claude/settings.json" <<'PYEOF'
+echo "[7/7] Verify Tier 2 hooks & MCP configs merged cleanly without duplicating or clobbering existing config"
+python3 - \
+  "$FAKE_HOME/.gemini/config/hooks.json" \
+  "$FAKE_HOME/.claude/settings.json" \
+  "$FAKE_HOME/.gemini/config/mcp_config.json" \
+  "$FAKE_HOME/.claude.json" <<'PYEOF'
 import json, sys
 agy = json.load(open(sys.argv[1]))
 assert "existing-hook" in agy, "existing Antigravity hook clobbered!"
@@ -122,6 +128,13 @@ cmds = [h["command"] for e in ss for h in e.get("hooks", [])]
 assert "echo existing" in cmds, "existing Claude SessionStart hook clobbered!"
 amail_cmds = [c for c in cmds if "amail hook-check claude" in c]
 assert len(amail_cmds) == 1, f"expected 1 a-mail Claude hook, got {len(amail_cmds)}"
+agy_mcp = json.load(open(sys.argv[3]))
+assert "existing-srv" in agy_mcp["mcpServers"], "existing Antigravity MCP server clobbered!"
+assert agy_mcp["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from Antigravity!"
+claude_json = json.load(open(sys.argv[4]))
+assert claude_json.get("numStartups") == 42, "existing ~/.claude.json key clobbered!"
+assert "other" in claude_json["mcpServers"], "existing Claude MCP server clobbered!"
+assert claude_json["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from ~/.claude.json!"
 PYEOF
 
 echo "ALL NOTIFY & INSTALL TESTS PASSED"

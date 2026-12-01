@@ -1469,6 +1469,17 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Run the zero-dependency MCP stdio server exposing a-mail tools."""
+    home = get_amail_home(args.home)
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import amail_mcp  # type: ignore
+
+    return amail_mcp.serve_stdio(sys.modules[__name__], home)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amail",
@@ -1671,6 +1682,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_node_set.add_argument("name", help="Node name (lowercase hostname label, e.g. 'mac-studio').")
     p_node_set.add_argument("--json", action="store_true", help="Output JSON.")
     p_node.set_defaults(func=cmd_node)
+
+    # mcp
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help="Run the zero-dependency MCP stdio server (second substrate alongside the CLI).",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     return parser
 

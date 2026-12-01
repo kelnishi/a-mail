@@ -15,6 +15,7 @@ NOTIFIER_MODE="auto"    # auto | watchpaths | fswatch
 INSTALL_NOTIFIER=1
 LOAD_NOTIFIER=1
 INSTALL_HOOKS=1
+INSTALL_MCP=1
 ALL_HARNESSES=0
 DRY_RUN=0
 EXTRA_HARNESS_DIRS=()
@@ -36,6 +37,7 @@ Options:
   --no-notifier               Skip installing/loading the macOS LaunchAgent
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
+  --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
   --dry-run                   Show what would be done without modifying anything
   -h, --help                  Show this help message
 EOF
@@ -69,6 +71,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-hooks)
       INSTALL_HOOKS=0
+      shift
+      ;;
+    --no-mcp)
+      INSTALL_MCP=0
       shift
       ;;
     --dry-run)
@@ -321,6 +327,82 @@ tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 os.replace(tmp, settings_path)
 PYEOF
       echo "  [configured] Claude Code SessionStart hook in $CLAUDE_SETTINGS"
+    fi
+  fi
+fi
+
+# 4c. Register zero-dependency a-mail MCP server (second substrate alongside CLI)
+if [[ "$INSTALL_MCP" -eq 1 ]]; then
+  echo "==> Configuring a-mail stdio MCP server"
+  AMAIL_CMD="$AMAIL_HOME/bin/amail"
+
+  if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.gemini/config" ]]; then
+    AGY_MCP="$HOME/.gemini/config/mcp_config.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] merge a-mail MCP server into $AGY_MCP"
+    else
+      mkdir -p "$(dirname "$AGY_MCP")"
+      TMPDIR=/tmp "$PYTHON_BIN" - "$AGY_MCP" "$AMAIL_CMD" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+mcp_path = Path(sys.argv[1])
+amail_cmd = sys.argv[2]
+
+data = {}
+if mcp_path.exists():
+    raw = mcp_path.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise SystemExit(f"Expected JSON object in {mcp_path}")
+
+servers = data.setdefault("mcpServers", {})
+servers["a-mail"] = {
+    "command": amail_cmd,
+    "args": ["mcp"],
+}
+
+tmp = mcp_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, mcp_path)
+PYEOF
+      echo "  [configured] Antigravity MCP server in $AGY_MCP"
+    fi
+  fi
+
+  if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.claude" ]]; then
+    CLAUDE_JSON="$HOME/.claude.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] merge a-mail MCP server into $CLAUDE_JSON"
+    else
+      TMPDIR=/tmp "$PYTHON_BIN" - "$CLAUDE_JSON" "$AMAIL_CMD" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+amail_cmd = sys.argv[2]
+
+data = {}
+if cfg_path.exists():
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise SystemExit(f"Expected JSON object in {cfg_path}")
+
+servers = data.setdefault("mcpServers", {})
+servers["a-mail"] = {
+    "type": "stdio",
+    "command": amail_cmd,
+    "args": ["mcp"],
+}
+
+tmp = cfg_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, cfg_path)
+PYEOF
+      echo "  [configured] Claude Code MCP server in $CLAUDE_JSON"
     fi
   fi
 fi

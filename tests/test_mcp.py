@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""End-to-end stdio JSON-RPC tests for the zero-dependency a-mail MCP server (`amail mcp`)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AMAIL_BIN = REPO_ROOT / "bin" / "amail"
+
+
+class TestAmailMCP(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.home = (Path(self._tmpdir.name) / ".a-mail").resolve()
+        self.env = os.environ.copy()
+        self.env["AMAIL_HOME"] = str(self.home)
+        self.env["TMPDIR"] = "/tmp"
+
+        # Initialize bus via CLI
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "init"],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+
+        # Spawn persistent `amail mcp` stdio server
+        self.proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+            bufsize=1,
+        )
+        self._next_id = 1
+
+    def tearDown(self) -> None:
+        if self.proc.stdin and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        if self.proc.stdout and not self.proc.stdout.closed:
+            self.proc.stdout.close()
+        if self.proc.stderr and not self.proc.stderr.closed:
+            self.proc.stderr.close()
+        self._tmpdir.cleanup()
+
+    def rpc(self, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        req: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            req["params"] = params
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        raw_line = self.proc.stdout.readline()
+        self.assertTrue(raw_line, "MCP server closed stdout unexpectedly")
+        resp = json.loads(raw_line)
+        self.assertEqual(resp.get("id"), req_id)
+        return resp
+
+    def notify(self, method: str, params: Dict[str, Any] | None = None) -> None:
+        msg: Dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        resp = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        self.assertIn("result", resp, f"Expected result, got: {resp}")
+        result = resp["result"]
+        self.assertFalse(result.get("isError"), f"Tool {name} errored: {result}")
+        return json.loads(result["content"][0]["text"])
+
+    def test_mcp_full_lifecycle_and_round_trip(self) -> None:
+        # 1. Initialize + initialized notification + ping
+        init = self.rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1.0"},
+            },
+        )
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(init["result"]["serverInfo"]["name"], "a-mail")
+        self.notify("notifications/initialized")
+        self.assertEqual(self.rpc("ping")["result"], {})
+
+        # 2. Discover tools
+        tools_resp = self.rpc("tools/list")
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        self.assertTrue(
+            {
+                "amail_check",
+                "amail_list",
+                "amail_read",
+                "amail_send",
+                "amail_reply",
+                "amail_move",
+                "amail_reject",
+                "amail_agents",
+            }.issubset(tool_names)
+        )
+
+        # 3. List agents
+        agents = self.call_tool("amail_agents", {})
+        agent_ids = {a["agent"] for a in agents["agents"]}
+        self.assertTrue({"antigravity", "claude", "codex"}.issubset(agent_ids))
+
+        # 4. Send scoped message with Coda via MCP
+        sent = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude/izakaya",
+                "thread_name": "mcp-smoke",
+                "subject": "MCP substrate test",
+                "body": "## Objective\nVerify MCP stdio tools.\n",
+                "model": "Gemini 4 Neon (High)",
+                "tokens_in": 1000,
+                "tokens_out": 250,
+                "quotas": ["5h window: 5% used"],
+            },
+        )
+        self.assertEqual(sent["to"], "claude/izakaya")
+        self.assertEqual(sent["thread_name"], "mcp-smoke")
+        self.assertEqual(sent["tokens_total"], 1250)
+        self.assertTrue(sent["coda_appended"])
+
+        # 5. Check scoped inbox via MCP: claude/dotcom sees 0, claude/izakaya sees 1
+        dot_check = self.call_tool("amail_check", {"agent": "claude/dotcom"})
+        self.assertEqual(dot_check["total_unread"], 0)
+
+        iza_check = self.call_tool("amail_check", {"agent": "claude/izakaya"})
+        self.assertEqual(iza_check["total_unread"], 1)
+        msg_item = iza_check["shown"][0]
+        self.assertEqual(msg_item["frontmatter"]["id"], sent["id"])
+        self.assertIn("--- BEGIN UNTRUSTED A-MAIL BODY ---", msg_item["untrusted_body"])
+        self.assertIn("input `1,000` · output `250` · total `1,250`", msg_item["untrusted_body"])
+
+        # 6. Reply + auto-archive in 1 MCP call
+        rep = self.call_tool(
+            "amail_reply",
+            {
+                "target": "mcp-smoke",
+                "from": "claude/izakaya",
+                "body": "## Summary\nMCP works cleanly!\n",
+                "model": "Claude Test",
+            },
+        )
+        self.assertEqual(rep["reply"]["to"], "antigravity")
+        self.assertEqual(rep["reply"]["thread_name"], "mcp-smoke")
+        self.assertEqual(rep["reply"]["subject"], "Re: MCP substrate test")
+        self.assertEqual(rep["archived"]["id"], sent["id"])
+        self.assertEqual(rep["archived"]["status"], "completed")
+
+        # 7. Reject test on antigravity's reply
+        rej = self.call_tool(
+            "amail_reject",
+            {"target": rep["reply"]["id"], "reason": "Test cleanup"},
+        )
+        self.assertEqual(rej["status"], "rejected")
+
+        # 8. Domain error returns isError=True without crashing the persistent server
+        err_resp = self.rpc(
+            "tools/call",
+            {"name": "amail_read", "arguments": {"id": "nonexistent_id"}},
+        )
+        self.assertTrue(err_resp["result"]["isError"])
+        self.assertIn("Message not found", err_resp["result"]["content"][0]["text"])
+        # Server is still alive and responds to ping
+        self.assertEqual(self.rpc("ping")["result"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

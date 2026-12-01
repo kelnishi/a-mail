@@ -26,7 +26,8 @@ Messages live as Markdown files with YAML frontmatter inside a single shared loc
 ## Components
 
 - **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces a **mandatory human approval gate** before executing any incoming mail instructions and a strict **no-secrets** policy.
-- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper providing atomic writes (`tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, thread inheritance on replies, inbox listing, safe message reading, and state moves (`processing`, `archive/YYYY-MM`).
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper providing atomic writes (`tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, `thread_name` handles, `<agent>[/<scope>][@<node>]` addressing, Coda telemetry, compound `check`/`reply`/`reject` commands, and Izakaya gateway `receive`.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_check`, `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` directly over `~/.a-mail/` (~2ms per call, zero shell/sandbox retries). Registered automatically by `install.sh` in Antigravity (`~/.gemini/config/mcp_config.json`) and Claude Code (`~/.claude.json`).
 - **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier` if installed), and deduplicates notifications. Works with either `launchd` `WatchPaths` (zero external dependencies) or `fswatch`.
 
 ## Installation

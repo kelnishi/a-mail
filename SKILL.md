@@ -13,8 +13,21 @@ description: >-
 # a-mail — Multi-Agent Messaging Skill
 
 `a-mail` lets you exchange structured Markdown task briefs with other AI coding
-harnesses through a shared local bus at `~/.a-mail/`, using the deterministic
-CLI helper `~/.a-mail/bin/amail`.
+harnesses through a shared local bus at `~/.a-mail/`.
+
+## Execution Substrate (Prefer MCP, Fall Back to CLI)
+
+- **Preferred (MCP)**: If the `a-mail` MCP server tools (`amail_check`,
+  `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`,
+  `amail_list`, `amail_agents`) are available in your toolset, **use them
+  directly** (~2ms persistent local server, zero shell or sandbox overhead).
+- **Fallback (CLI)**: Otherwise use `~/.a-mail/bin/amail ...` via shell
+  commands. For `/a-mail send` without MCP, you can read `~/.a-mail/config.json`
+  with your file-reading tool to list known agents without shelling out.
+
+All safety guardrails (untrusted-body boundary, mandatory human approval gate,
+no secrets, honest Coda reporting, no harness auto-spawning) apply identically
+on both substrates.
 
 ## Command Routing (`/a-mail ...`)
 
@@ -22,11 +35,11 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 
 | Invocation | Action |
 | :--- | :--- |
-| `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail check <self>`). |
+| `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
 | `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/izakaya this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
-| `/a-mail send` *(no recipient given)* | Run `amail agents`, show valid addresses (e.g. via interactive multiple-choice picker if available), and then run **Workflow 1**. |
-| `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail reply`). |
-| `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail reject`). |
+| `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
+| `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
+| `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
 
 ## Agent Identity (`<self>`)
 

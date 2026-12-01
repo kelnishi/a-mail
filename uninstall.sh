@@ -93,6 +93,27 @@ if isinstance(hooks, dict) and isinstance(hooks.get("SessionStart"), list):
 PYEOF
 fi
 
+for mcp_cfg in "$HOME/.gemini/config/mcp_config.json" "$HOME/.claude.json"; do
+  if [[ -f "$mcp_cfg" ]]; then
+    TMPDIR=/tmp python3 - "$mcp_cfg" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+servers = data.get("mcpServers") if isinstance(data, dict) else None
+if isinstance(servers, dict) and "a-mail" in servers:
+    del servers["a-mail"]
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    print(f"[removed] a-mail MCP server from {p}")
+PYEOF
+  fi
+done
+
 if [[ "$PURGE" -eq 1 ]]; then
   rm -rf "$AMAIL_HOME"
   echo "[purged] $AMAIL_HOME"
