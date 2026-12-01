@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "agents": {
+    "antigravity": {
+      "display_name": "Antigravity",
+      "skill_dir": "~/.gemini/config/skills/a-mail"
+    },
+    "claude": {
+      "display_name": "Claude Code",
+      "skill_dir": "~/.claude/skills/a-mail"
+    },
+    "codex": {
+      "display_name": "Codex",
+      "skill_dir": "~/.codex/skills/a-mail"
+    }
+  },
+  "notifications": {
+    "enabled": true,
+    "backend": "auto",
+    "sound": "default",
+    "max_subject_length": 80
+  }
+}

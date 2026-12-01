@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.amail.notifier</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NOTIFY_SCRIPT__</string>
+    <string>__NOTIFY_MODE_ARG__</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AMAIL_HOME</key>
+    <string>__AMAIL_HOME__</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+__TRIGGER_BLOCK__
+
+  <key>StandardOutPath</key>
+  <string>__AMAIL_HOME__/state/notifier.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__AMAIL_HOME__/state/notifier.err.log</string>
+</dict>
+</plist>

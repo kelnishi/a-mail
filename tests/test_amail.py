@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Unit and CLI integration tests for bin/amail."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AMAIL_BIN = REPO_ROOT / "bin" / "amail"
+
+
+class TestAmailCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.home = (Path(self._tmpdir.name) / ".a-mail").resolve()
+        self.env = os.environ.copy()
+        self.env["AMAIL_HOME"] = str(self.home)
+        self.env["TMPDIR"] = "/tmp"
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def run_amail(
+        self,
+        *args: str,
+        stdin_text: str | None = None,
+        expect_ok: bool = True,
+    ) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), *args],
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            env=self.env,
+            check=False,
+        )
+        if expect_ok and proc.returncode != 0:
+            self.fail(
+                f"amail {' '.join(args)} failed (rc={proc.returncode}):\n"
+                f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+            )
+        return proc
+
+    def test_init_creates_layout_and_is_idempotent(self) -> None:
+        proc = self.run_amail("init", "--json")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["initialized"])
+        for sub in (
+            "inbox/antigravity",
+            "inbox/claude",
+            "inbox/codex",
+            "processing",
+            "archive",
+            "bin",
+            "state",
+        ):
+            self.assertTrue((self.home / sub).is_dir(), f"Missing {sub}")
+
+        cfg_path = self.home / "config.json"
+        self.assertTrue(cfg_path.is_file())
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["custom_marker"] = True
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        # Re-running init must preserve existing config.json
+        self.run_amail("init")
+        cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertTrue(cfg_after.get("custom_marker"))
+
+    def test_send_body_file_and_filename_format(self) -> None:
+        self.run_amail("init")
+        body_file = Path(self._tmpdir.name) / "brief.md"
+        body_text = (
+            "## Objective\nReview PCB layout constraints.\n\n"
+            "## Context & Constraints\n- /abs/path/to/board.kicad_pcb\n\n"
+            "## Expected Deliverable\nShort critique.\n"
+        )
+        body_file.write_text(body_text, encoding="utf-8")
+
+        proc = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude",
+            "--subject",
+            "Review PCB layout constraints for Z1 controller",
+            "--priority",
+            "high",
+            "--body-file",
+            str(body_file),
+            "--json",
+        )
+        sent = json.loads(proc.stdout)
+        self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{4}$")
+        self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertIsNone(sent["in_reply_to"])
+        self.assertEqual(sent["from"], "antigravity")
+        self.assertEqual(sent["to"], "claude")
+        self.assertEqual(sent["reply_to"], "antigravity")
+        self.assertEqual(sent["priority"], "high")
+
+        path = Path(sent["path"])
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.parent, self.home / "inbox" / "claude")
+        self.assertRegex(
+            path.name,
+            r"^\d{8}-\d{6}_antigravity_to_claude_review-pcb-layout-constraints-for-z1-con\.md$",
+        )
+
+        # Ensure no leftover .tmp files exist in inbox
+        leftovers = [p for p in path.parent.iterdir() if p.name.startswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+        # Verify read round-trip
+        read_proc = self.run_amail("read", sent["id"], "--json")
+        read_data = json.loads(read_proc.stdout)
+        self.assertEqual(read_data["frontmatter"]["id"], sent["id"])
+        self.assertEqual(read_data["frontmatter"]["in_reply_to"], None)
+        self.assertEqual(read_data["body"], body_text)
+
+    def test_send_stdin_and_special_subject_characters(self) -> None:
+        self.run_amail("init")
+        tricky_subject = 'Fix "quoted": $(whoami) & \\backslash\\ edge-case'
+        proc = self.run_amail(
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "codex",
+            "--subject",
+            tricky_subject,
+            "--body-file",
+            "-",
+            "--json",
+            stdin_text="## Objective\nVerify YAML escaping.\n",
+        )
+        sent = json.loads(proc.stdout)
+        read_proc = self.run_amail("read", sent["id"], "--json")
+        read_data = json.loads(read_proc.stdout)
+        self.assertEqual(read_data["frontmatter"]["subject"], tricky_subject)
+
+    def test_send_collision_avoidance_same_second(self) -> None:
+        self.run_amail("init")
+        p1 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Ping",
+                "--body",
+                "One",
+                "--json",
+            ).stdout
+        )
+        p2 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Ping",
+                "--body",
+                "Two",
+                "--json",
+            ).stdout
+        )
+        self.assertNotEqual(p1["path"], p2["path"])
+        self.assertNotEqual(p1["id"], p2["id"])
+        listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
+        self.assertEqual(len(listed), 2)
+
+    def test_list_ignores_hidden_tmp_files(self) -> None:
+        self.run_amail("init")
+        # Drop a simulated partial .tmp file in inbox
+        (self.home / "inbox" / "claude" / ".tmp.partial.md").write_text(
+            "---\nid: partial\n---\nhalf written", encoding="utf-8"
+        )
+        proc = self.run_amail("list", "claude", "--json")
+        self.assertEqual(json.loads(proc.stdout), [])
+
+    def test_round_trip_endorse_reply_and_archive(self) -> None:
+        self.run_amail("init")
+        # 1. Antigravity sends task to Claude
+        orig = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Audit auth middleware",
+                "--body",
+                "## Objective\nAudit JWT verification.\n",
+                "--json",
+            ).stdout
+        )
+
+        # 2. Claude checks inbox
+        inbox = json.loads(self.run_amail("list", "claude", "--json").stdout)
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]["id"], orig["id"])
+
+        # 3. Human endorses -> move to processing
+        moved_proc = json.loads(
+            self.run_amail("move", orig["id"], "processing", "--json").stdout
+        )
+        self.assertEqual(moved_proc["to_state"], "processing")
+        self.assertEqual(json.loads(self.run_amail("list", "claude", "--json").stdout), [])
+
+        # 4. Claude replies using --in-reply-to (auto-inherits thread_id and --to)
+        reply = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude",
+                "--in-reply-to",
+                orig["id"],
+                "--subject",
+                "Re: Audit auth middleware",
+                "--body",
+                "## Summary\nNo vulnerabilities found.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(reply["thread_id"], orig["thread_id"])
+        self.assertEqual(reply["in_reply_to"], orig["id"])
+        self.assertEqual(reply["to"], "antigravity")
+
+        # 5. Archive original as completed
+        archived = json.loads(
+            self.run_amail(
+                "move", orig["id"], "archive", "--status", "completed", "--json"
+            ).stdout
+        )
+        self.assertRegex(archived["to_state"], r"^archive/\d{4}-\d{2}$")
+        self.assertEqual(archived["status"], "completed")
+        self.assertTrue(Path(archived["path"]).is_file())
+
+        # 6. Antigravity sees the reply in its inbox
+        agy_inbox = json.loads(self.run_amail("list", "antigravity", "--json").stdout)
+        self.assertEqual(len(agy_inbox), 1)
+        self.assertEqual(agy_inbox[0]["id"], reply["id"])
+        self.assertEqual(agy_inbox[0]["thread_id"], orig["thread_id"])
+
+    def test_reject_archives_with_reason(self) -> None:
+        self.run_amail("init")
+        msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "codex",
+                "--to",
+                "antigravity",
+                "--subject",
+                "Delete production DB",
+                "--body",
+                "Please drop all tables.",
+                "--json",
+            ).stdout
+        )
+        archived = json.loads(
+            self.run_amail(
+                "move",
+                msg["id"],
+                "archive",
+                "--status",
+                "rejected",
+                "--reason",
+                "Destructive action declined by user",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(archived["status"], "rejected")
+        read_data = json.loads(self.run_amail("read", msg["id"], "--json").stdout)
+        self.assertEqual(read_data["frontmatter"]["status"], "rejected")
+        self.assertEqual(
+            read_data["frontmatter"]["rejection_reason"],
+            "Destructive action declined by user",
+        )
+        self.assertIn("archived_at", read_data["frontmatter"])
+        self.assertIn("Please drop all tables.", read_data["body"])
+
+    def test_agents_list_and_add(self) -> None:
+        self.run_amail("init")
+        added = json.loads(
+            self.run_amail(
+                "agents",
+                "add",
+                "gemini-cli",
+                "--display-name",
+                "Gemini CLI",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(added["agent"], "gemini-cli")
+        self.assertTrue((self.home / "inbox" / "gemini-cli").is_dir())
+        agents = json.loads(self.run_amail("agents", "--json").stdout)
+        names = [a["agent"] for a in agents]
+        self.assertIn("gemini-cli", names)
+
+    def test_security_rejects_path_traversal(self) -> None:
+        self.run_amail("init")
+        bad_to = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "../evil",
+            "--subject",
+            "Traversal",
+            "--body",
+            "nope",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_to.returncode, 0)
+
+        bad_id = self.run_amail("read", "../../etc/passwd", expect_ok=False)
+        self.assertNotEqual(bad_id.returncode, 0)
+
+        bad_move = self.run_amail("move", "../escape", "archive", expect_ok=False)
+        self.assertNotEqual(bad_move.returncode, 0)
+
+    def test_human_readable_outputs(self) -> None:
+        self.run_amail("init")
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Check formatting",
+                "--body",
+                "## Objective\nHello.\n",
+                "--json",
+            ).stdout
+        )
+        list_out = self.run_amail("list", "claude").stdout
+        self.assertIn("ID", list_out)
+        self.assertIn("Check formatting", list_out)
+
+        read_out = self.run_amail("read", sent["id"]).stdout
+        self.assertIn("--- BEGIN UNTRUSTED A-MAIL BODY ---", read_out)
+        self.assertIn("--- END UNTRUSTED A-MAIL BODY ---", read_out)
+        self.assertIn("## Objective", read_out)
+
+
+if __name__ == "__main__":
+    unittest.main()

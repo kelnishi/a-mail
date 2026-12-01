@@ -1,0 +1,779 @@
+#!/usr/bin/env python3
+"""amail — Deterministic CLI helper for the a-mail multi-agent message bus.
+
+Standard library only (Python 3.9+). Performs atomic writes, safe YAML
+frontmatter generation/parsing, inbox listing, message reading, and state
+transitions between inbox/, processing/, and archive/YYYY-MM/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import secrets
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+VALID_PRIORITIES = ("low", "normal", "high", "urgent")
+VALID_ARCHIVE_STATUSES = ("completed", "rejected")
+DEFAULT_AGENTS = ("antigravity", "claude", "codex")
+
+FRONTMATTER_KEY_ORDER = (
+    "id",
+    "thread_id",
+    "in_reply_to",
+    "from",
+    "to",
+    "reply_to",
+    "subject",
+    "priority",
+    "created_at",
+    "status",
+    "archived_at",
+    "rejection_reason",
+)
+
+
+class AmailError(Exception):
+    """Domain error with a clean CLI message."""
+
+
+def get_amail_home(override: Optional[str] = None) -> Path:
+    raw = override or os.environ.get("AMAIL_HOME") or "~/.a-mail"
+    return Path(raw).expanduser().resolve()
+
+
+def validate_agent_name(name: str, field: str = "agent") -> str:
+    cleaned = name.strip().lower()
+    if not AGENT_NAME_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} name {name!r}. "
+            "Must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase alphanumeric, hyphen, underscore)."
+        )
+    return cleaned
+
+
+def now_local() -> datetime.datetime:
+    return datetime.datetime.now().astimezone()
+
+
+def format_iso_timestamp(dt: datetime.datetime) -> str:
+    return dt.replace(microsecond=0).isoformat()
+
+
+def slugify(text: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if not slug:
+        slug = "message"
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-") or "message"
+    return slug
+
+
+def generate_message_id(dt: datetime.datetime) -> str:
+    stamp = dt.strftime("%Y%m%d_%H%M%S")
+    suffix = secrets.token_hex(2)
+    return f"amail_{stamp}_{suffix}"
+
+
+def generate_thread_id() -> str:
+    return f"thr_{secrets.token_hex(3)}"
+
+
+def yaml_format_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    # JSON double-quoted strings are valid YAML 1.2 scalars and safely escape
+    # quotes, backslashes, control characters, and newlines.
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def yaml_parse_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if text == "" or text.lower() in ("null", "~"):
+        return None
+    if text.lower() == "true":
+        return True
+    if text.lower() == "false":
+        return False
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text[1:-1]
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    return text
+
+
+def render_message(frontmatter: Dict[str, Any], body: str) -> str:
+    lines = ["---"]
+    seen = set()
+    for key in FRONTMATTER_KEY_ORDER:
+        if key in frontmatter:
+            lines.append(f"{key}: {yaml_format_scalar(frontmatter[key])}")
+            seen.add(key)
+    for key, value in frontmatter.items():
+        if key not in seen:
+            lines.append(f"{key}: {yaml_format_scalar(value)}")
+    lines.append("---")
+    body_clean = body.lstrip("\n")
+    if body_clean and not body_clean.endswith("\n"):
+        body_clean += "\n"
+    if body_clean:
+        return "\n".join(lines) + "\n\n" + body_clean
+    return "\n".join(lines) + "\n"
+
+
+def parse_message_text(text: str) -> Tuple[Dict[str, Any], str]:
+    normalized = text.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    if not lines or lines[0].strip() != "---":
+        raise AmailError("Missing opening YAML frontmatter delimiter '---'.")
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise AmailError("Missing closing YAML frontmatter delimiter '---'.")
+
+    meta: Dict[str, Any] = {}
+    for line in lines[1:end_idx]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in line:
+            continue
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        if key:
+            meta[key] = yaml_parse_scalar(raw_val)
+
+    body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
+    return meta, body
+
+
+def parse_message_file(path: Path) -> Tuple[Dict[str, Any], str]:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AmailError(f"Failed to read {path}: {exc}") from exc
+    return parse_message_text(content)
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".tmp.{target.name}.{os.getpid()}.{secrets.token_hex(3)}"
+    tmp_path = target.parent / tmp_name
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_config(home: Path) -> Dict[str, Any]:
+    cfg_path = home / "config.json"
+    if not cfg_path.exists():
+        return {
+            "version": 1,
+            "agents": {a: {"display_name": a} for a in DEFAULT_AGENTS},
+            "notifications": {
+                "enabled": True,
+                "backend": "auto",
+                "sound": "default",
+                "max_subject_length": 80,
+            },
+        }
+    try:
+        return json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AmailError(f"Failed to load {cfg_path}: {exc}") from exc
+
+
+def save_config(home: Path, cfg: Dict[str, Any]) -> None:
+    atomic_write_text(home / "config.json", json.dumps(cfg, indent=2) + "\n")
+
+
+def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
+    agent_list = [validate_agent_name(a) for a in (agents or list(DEFAULT_AGENTS))]
+    for sub in ("inbox", "processing", "archive", "bin", "state"):
+        (home / sub).mkdir(parents=True, exist_ok=True)
+    for agent in agent_list:
+        (home / "inbox" / agent).mkdir(parents=True, exist_ok=True)
+
+    cfg_path = home / "config.json"
+    if not cfg_path.exists():
+        cfg = {
+            "version": 1,
+            "agents": {
+                a: {"display_name": a.capitalize()}
+                for a in agent_list
+            },
+            "notifications": {
+                "enabled": True,
+                "backend": "auto",
+                "sound": "default",
+                "max_subject_length": 80,
+            },
+        }
+        save_config(home, cfg)
+    return home
+
+
+def iter_state_files(
+    home: Path,
+    state: str = "all",
+    agent: Optional[str] = None,
+) -> List[Tuple[str, Path]]:
+    """Return (state_label, path) tuples for .md messages (ignoring hidden .tmp files)."""
+    results: List[Tuple[str, Path]] = []
+
+    def collect_md(directory: Path, label: str) -> None:
+        if not directory.is_dir():
+            return
+        for entry in sorted(directory.iterdir()):
+            if entry.is_file() and entry.name.endswith(".md") and not entry.name.startswith("."):
+                results.append((label, entry))
+
+    if state in ("inbox", "all"):
+        inbox_root = home / "inbox"
+        if agent:
+            collect_md(inbox_root / agent, f"inbox/{agent}")
+        elif inbox_root.is_dir():
+            for sub in sorted(inbox_root.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    collect_md(sub, f"inbox/{sub.name}")
+
+    if state in ("processing", "all"):
+        collect_md(home / "processing", "processing")
+
+    if state in ("archive", "all"):
+        archive_root = home / "archive"
+        if archive_root.is_dir():
+            # Support both archive/YYYY-MM/*.md and flat archive/*.md
+            collect_md(archive_root, "archive")
+            for sub in sorted(archive_root.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    collect_md(sub, f"archive/{sub.name}")
+
+    return results
+
+
+def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any], str]:
+    """Locate a message by exact frontmatter id or filename across inbox, processing, archive."""
+    if not identifier or "/" in identifier or "\\" in identifier or ".." in identifier:
+        raise AmailError(f"Invalid message identifier {identifier!r}.")
+
+    matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
+    for state_label, path in iter_state_files(home, state="all"):
+        try:
+            meta, body = parse_message_file(path)
+        except AmailError:
+            continue
+        msg_id = str(meta.get("id") or "")
+        if msg_id == identifier or path.name == identifier or path.stem == identifier:
+            matches.append((state_label, path, meta, body))
+
+    if not matches:
+        raise AmailError(f"Message not found: {identifier!r}")
+    if len(matches) > 1:
+        paths = ", ".join(str(m[1]) for m in matches)
+        raise AmailError(f"Ambiguous identifier {identifier!r}; matched multiple files: {paths}")
+    return matches[0]
+
+
+def parse_created_at(meta: Dict[str, Any], path: Path) -> datetime.datetime:
+    raw = meta.get("created_at")
+    if isinstance(raw, str) and raw:
+        try:
+            # Handle trailing 'Z' on Python 3.9 (fromisoformat added 'Z' only in 3.11)
+            iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=now_local().tzinfo)
+            return dt
+        except ValueError:
+            pass
+    return datetime.datetime.fromtimestamp(path.stat().st_mtime, tz=datetime.timezone.utc).astimezone()
+
+
+def format_age(dt: datetime.datetime, ref: Optional[datetime.datetime] = None) -> str:
+    current = ref or now_local()
+    delta = current - dt
+    secs = int(delta.total_seconds())
+    if secs < 0:
+        return "0s"
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    if hours < 24:
+        rem_m = mins % 60
+        return f"{hours}h{rem_m}m" if rem_m else f"{hours}h"
+    days = hours // 24
+    return f"{days}d"
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    agents = args.agents if args.agents else None
+    init_home(home, agents=agents)
+    if args.json:
+        print(json.dumps({"home": str(home), "initialized": True}))
+    else:
+        print(f"Initialized a-mail home at {home}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    agent = validate_agent_name(args.agent) if args.agent else None
+    state = args.state
+    if state == "inbox" and not agent:
+        # Allow listing all inboxes if no agent provided and --all-agents or default
+        pass
+
+    files = iter_state_files(home, state=state, agent=agent)
+    current = now_local()
+    rows: List[Dict[str, Any]] = []
+
+    for state_label, path in files:
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        if agent and state != "inbox":
+            # Filter processing/archive by recipient or sender matching agent
+            if meta.get("to") != agent and meta.get("from") != agent:
+                continue
+        created_dt = parse_created_at(meta, path)
+        rows.append(
+            {
+                "id": meta.get("id") or path.stem,
+                "thread_id": meta.get("thread_id"),
+                "in_reply_to": meta.get("in_reply_to"),
+                "from": meta.get("from") or "unknown",
+                "to": meta.get("to") or "unknown",
+                "priority": meta.get("priority") or "normal",
+                "subject": meta.get("subject") or "(no subject)",
+                "created_at": meta.get("created_at") or format_iso_timestamp(created_dt),
+                "age": format_age(created_dt, ref=current),
+                "state": state_label,
+                "status": meta.get("status"),
+                "path": str(path),
+                "_sort_ts": created_dt.timestamp(),
+            }
+        )
+
+    rows.sort(key=lambda r: r["_sort_ts"])
+    for r in rows:
+        r.pop("_sort_ts", None)
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    if not rows:
+        target_desc = f"{state} for {agent}" if agent else state
+        print(f"No messages in {target_desc}.")
+        return 0
+
+    id_w = max(len("ID"), max(len(str(r["id"])) for r in rows))
+    from_w = max(len("FROM"), max(len(str(r["from"])) for r in rows))
+    pri_w = max(len("PRI"), max(len(str(r["priority"])) for r in rows))
+    age_w = max(len("AGE"), max(len(str(r["age"])) for r in rows))
+
+    header = (
+        f"{'ID':<{id_w}}  {'FROM':<{from_w}}  {'PRI':<{pri_w}}  "
+        f"{'AGE':>{age_w}}  SUBJECT"
+    )
+    print(header)
+    print("-" * min(100, len(header) + 20))
+    for r in rows:
+        subj = str(r["subject"])
+        if len(subj) > 72:
+            subj = subj[:69] + "..."
+        print(
+            f"{r['id']:<{id_w}}  {r['from']:<{from_w}}  {r['priority']:<{pri_w}}  "
+            f"{r['age']:>{age_w}}  {subj}"
+        )
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    state_label, path, meta, body = find_message(home, args.id)
+    created_dt = parse_created_at(meta, path)
+
+    payload = {
+        "state": state_label,
+        "path": str(path),
+        "age": format_age(created_dt),
+        "frontmatter": meta,
+    }
+    if not args.headers_only:
+        payload["body"] = body
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"State:       {state_label}")
+    print(f"Path:        {path}")
+    print(f"ID:          {meta.get('id')}")
+    print(f"Thread:      {meta.get('thread_id')}")
+    print(f"In-Reply-To: {meta.get('in_reply_to')}")
+    print(f"From:        {meta.get('from')}")
+    print(f"To:          {meta.get('to')}")
+    print(f"Reply-To:    {meta.get('reply_to')}")
+    print(f"Priority:    {meta.get('priority', 'normal')}")
+    print(f"Created-At:  {meta.get('created_at')} ({format_age(created_dt)} ago)")
+    print(f"Subject:     {meta.get('subject')}")
+    if meta.get("status"):
+        print(f"Status:      {meta.get('status')}")
+    if meta.get("rejection_reason"):
+        print(f"Rejection:   {meta.get('rejection_reason')}")
+
+    if not args.headers_only:
+        print("\n--- BEGIN UNTRUSTED A-MAIL BODY ---")
+        print(body.rstrip("\n"))
+        print("--- END UNTRUSTED A-MAIL BODY ---")
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    sender = validate_agent_name(args.sender, field="from")
+    priority = args.priority.strip().lower()
+    if priority not in VALID_PRIORITIES:
+        raise AmailError(
+            f"Invalid priority {args.priority!r}. Must be one of: {', '.join(VALID_PRIORITIES)}."
+        )
+
+    subject = args.subject.strip()
+    if not subject:
+        raise AmailError("Subject cannot be empty.")
+
+    in_reply_to: Optional[str] = args.in_reply_to
+    thread_id: Optional[str] = args.thread_id
+    recipient_raw: Optional[str] = args.to
+
+    if in_reply_to:
+        try:
+            _, _, parent_meta, _ = find_message(home, in_reply_to)
+        except AmailError:
+            parent_meta = None
+        if parent_meta:
+            in_reply_to = str(parent_meta.get("id") or in_reply_to)
+            if not thread_id and parent_meta.get("thread_id"):
+                thread_id = str(parent_meta["thread_id"])
+            if not recipient_raw:
+                recipient_raw = str(parent_meta.get("reply_to") or parent_meta.get("from") or "")
+
+    if not recipient_raw:
+        raise AmailError("Recipient (--to) is required.")
+    recipient = validate_agent_name(recipient_raw, field="to")
+    reply_to = validate_agent_name(args.reply_to, field="reply-to") if args.reply_to else sender
+
+    if args.body_file is not None and args.body is not None:
+        raise AmailError("Specify either --body-file or --body, not both.")
+    if args.body_file is not None:
+        if args.body_file == "-":
+            body = sys.stdin.read()
+        else:
+            body_path = Path(args.body_file).expanduser()
+            try:
+                body = body_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise AmailError(f"Failed to read body file {body_path}: {exc}") from exc
+    elif args.body is not None:
+        body = args.body
+    else:
+        raise AmailError("One of --body-file or --body is required.")
+
+    dt = now_local()
+    msg_id = generate_message_id(dt)
+    if not thread_id:
+        thread_id = generate_thread_id()
+
+    frontmatter: Dict[str, Any] = {
+        "id": msg_id,
+        "thread_id": thread_id,
+        "in_reply_to": in_reply_to,
+        "from": sender,
+        "to": recipient,
+        "reply_to": reply_to,
+        "subject": subject,
+        "priority": priority,
+        "created_at": format_iso_timestamp(dt),
+    }
+
+    inbox_dir = home / "inbox" / recipient
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+
+    slug = slugify(subject)
+    stamp_file = dt.strftime("%Y%m%d-%H%M%S")
+    filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}.md"
+    target = inbox_dir / filename
+    if target.exists():
+        suffix = msg_id.rsplit("_", 1)[-1]
+        filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}_{suffix}.md"
+        target = inbox_dir / filename
+
+    content = render_message(frontmatter, body)
+    atomic_write_text(target, content)
+
+    result = {
+        "id": msg_id,
+        "thread_id": thread_id,
+        "in_reply_to": in_reply_to,
+        "from": sender,
+        "to": recipient,
+        "reply_to": reply_to,
+        "subject": subject,
+        "priority": priority,
+        "created_at": frontmatter["created_at"],
+        "path": str(target),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Sent {msg_id} -> {target}")
+        print(f"Thread: {thread_id}")
+    return 0
+
+
+def cmd_move(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    target_state = args.destination.strip().lower()
+    if target_state not in ("processing", "archive"):
+        raise AmailError(
+            f"Invalid destination {args.destination!r}. Must be 'processing' or 'archive'."
+        )
+
+    if args.status and target_state != "archive":
+        raise AmailError("--status is only supported when moving to 'archive'.")
+    if args.status and args.status not in VALID_ARCHIVE_STATUSES:
+        raise AmailError(
+            f"Invalid status {args.status!r}. Must be one of: {', '.join(VALID_ARCHIVE_STATUSES)}."
+        )
+    if args.reason and target_state != "archive":
+        raise AmailError("--reason is only supported when moving to 'archive'.")
+
+    source_state, source_path, meta, body = find_message(home, args.id)
+
+    if target_state == "processing":
+        dest_dir = home / "processing"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / source_path.name
+        if dest_path.resolve() == source_path.resolve():
+            if args.json:
+                print(json.dumps({"id": meta.get("id"), "state": "processing", "path": str(dest_path)}))
+            else:
+                print(f"Message {meta.get('id')} is already in processing: {dest_path}")
+            return 0
+        os.replace(source_path, dest_path)
+    else:
+        created_dt = parse_created_at(meta, source_path)
+        ym = created_dt.strftime("%Y-%m")
+        dest_dir = home / "archive" / ym
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / source_path.name
+
+        if args.status or args.reason:
+            meta["status"] = args.status or ("rejected" if args.reason else "completed")
+            meta["archived_at"] = format_iso_timestamp(now_local())
+            if args.reason:
+                meta["rejection_reason"] = args.reason
+            updated = render_message(meta, body)
+            atomic_write_text(dest_path, updated)
+            if dest_path.resolve() != source_path.resolve() and source_path.exists():
+                source_path.unlink()
+        else:
+            if dest_path.resolve() != source_path.resolve():
+                os.replace(source_path, dest_path)
+
+    result = {
+        "id": meta.get("id") or source_path.stem,
+        "from_state": source_state,
+        "to_state": f"archive/{dest_path.parent.name}" if target_state == "archive" else "processing",
+        "status": meta.get("status"),
+        "path": str(dest_path),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Moved {result['id']} ({source_state} -> {result['to_state']}): {dest_path}")
+    return 0
+
+
+def cmd_agents(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    agents_cfg: Dict[str, Any] = cfg.setdefault("agents", {})
+
+    if args.agents_cmd == "add":
+        name = validate_agent_name(args.name)
+        (home / "inbox" / name).mkdir(parents=True, exist_ok=True)
+        entry = agents_cfg.get(name, {})
+        entry["display_name"] = args.display_name or entry.get("display_name") or name.capitalize()
+        if args.skill_dir:
+            entry["skill_dir"] = args.skill_dir
+        agents_cfg[name] = entry
+        save_config(home, cfg)
+        if args.json:
+            print(json.dumps({"agent": name, "inbox": str(home / "inbox" / name), "config": entry}, indent=2))
+        else:
+            print(f"Registered agent {name!r} with inbox {home / 'inbox' / name}")
+        return 0
+
+    # Default: list agents
+    inbox_root = home / "inbox"
+    discovered = set(agents_cfg.keys())
+    if inbox_root.is_dir():
+        for sub in inbox_root.iterdir():
+            if sub.is_dir() and not sub.name.startswith("."):
+                discovered.add(sub.name)
+
+    rows = []
+    for name in sorted(discovered):
+        unread = len(iter_state_files(home, state="inbox", agent=name))
+        meta = agents_cfg.get(name, {})
+        rows.append(
+            {
+                "agent": name,
+                "display_name": meta.get("display_name", name),
+                "unread": unread,
+                "inbox": str(home / "inbox" / name),
+            }
+        )
+
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    if not rows:
+        print("No agents registered.")
+        return 0
+
+    for r in rows:
+        print(f"{r['agent']:<16}  unread={r['unread']:<3}  ({r['display_name']})  {r['inbox']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="amail",
+        description="Deterministic CLI helper for the a-mail multi-agent message bus.",
+    )
+    parser.add_argument(
+        "--home",
+        default=None,
+        help="Override a-mail home directory (defaults to $AMAIL_HOME or ~/.a-mail).",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = subparsers.add_parser("init", help="Initialize the ~/.a-mail directory layout.")
+    p_init.add_argument("--agents", nargs="*", help="Initial agent IDs (default: antigravity claude codex).")
+    p_init.add_argument("--json", action="store_true", help="Output JSON.")
+    p_init.set_defaults(func=cmd_init)
+
+    # list
+    p_list = subparsers.add_parser("list", help="List mail headers for an agent.")
+    p_list.add_argument("agent", nargs="?", help="Agent ID (e.g. antigravity, claude, codex).")
+    p_list.add_argument(
+        "--state",
+        choices=("inbox", "processing", "archive", "all"),
+        default="inbox",
+        help="Message state to list (default: inbox).",
+    )
+    p_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_list.set_defaults(func=cmd_list)
+
+    # read
+    p_read = subparsers.add_parser("read", help="Read a message by ID or filename.")
+    p_read.add_argument("id", help="Message ID (e.g. amail_20261201_011500_a1b2) or filename.")
+    p_read.add_argument("--headers-only", action="store_true", help="Show only frontmatter metadata.")
+    p_read.add_argument("--json", action="store_true", help="Output JSON.")
+    p_read.set_defaults(func=cmd_read)
+
+    # send
+    p_send = subparsers.add_parser("send", help="Atomically compose and deliver an a-mail.")
+    p_send.add_argument("--from", dest="sender", required=True, help="Sender agent ID.")
+    p_send.add_argument("--to", dest="to", help="Recipient agent ID (optional if --in-reply-to is found).")
+    p_send.add_argument("--reply-to", dest="reply_to", help="Reply-to agent ID (defaults to --from).")
+    p_send.add_argument("--subject", required=True, help="Message subject.")
+    p_send.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")
+    p_send.add_argument("--body", dest="body", help="Inline Markdown body text.")
+    p_send.add_argument("--in-reply-to", dest="in_reply_to", help="Parent message ID if replying.")
+    p_send.add_argument("--thread-id", dest="thread_id", help="Thread ID (auto-inherited on reply or generated).")
+    p_send.add_argument(
+        "--priority",
+        default="normal",
+        choices=VALID_PRIORITIES,
+        help="Priority level (default: normal).",
+    )
+    p_send.add_argument("--json", action="store_true", help="Output JSON.")
+    p_send.set_defaults(func=cmd_send)
+
+    # move
+    p_move = subparsers.add_parser("move", help="Move a message to processing or archive.")
+    p_move.add_argument("id", help="Message ID or filename.")
+    p_move.add_argument("destination", choices=("processing", "archive"), help="Target state.")
+    p_move.add_argument(
+        "--status",
+        choices=VALID_ARCHIVE_STATUSES,
+        help="Archive status (completed or rejected).",
+    )
+    p_move.add_argument("--reason", help="Rejection or archival note stored in frontmatter.")
+    p_move.add_argument("--json", action="store_true", help="Output JSON.")
+    p_move.set_defaults(func=cmd_move)
+
+    # agents
+    p_agents = subparsers.add_parser("agents", help="List or register agents.")
+    p_agents.add_argument("--json", action="store_true", help="Output JSON.")
+    agents_sub = p_agents.add_subparsers(dest="agents_cmd")
+    p_agents_add = agents_sub.add_parser("add", help="Register a new agent and create its inbox.")
+    p_agents_add.add_argument("name", help="Agent ID (lowercase alphanumeric, hyphen, underscore).")
+    p_agents_add.add_argument("--display-name", dest="display_name", help="Human-friendly name.")
+    p_agents_add.add_argument("--skill-dir", dest="skill_dir", help="Optional skill symlink directory.")
+    p_agents_add.add_argument("--json", action="store_true", help="Output JSON.")
+    p_agents.set_defaults(func=cmd_agents)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except AmailError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

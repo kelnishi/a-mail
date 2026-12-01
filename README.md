@@ -1,0 +1,83 @@
+# a-mail
+
+A portable, ToS-compliant multi-agent asynchronous messaging skill system designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard.
+
+## Architecture
+
+Messages live as Markdown files with YAML frontmatter inside a single shared local bus at `~/.a-mail/`:
+
+```text
+~/.a-mail/
+├── config.json              # Registered agent IDs & notification preferences
+├── inbox/
+│   ├── antigravity/         # Unread mail for Antigravity
+│   ├── claude/              # Unread mail for Claude Code
+│   └── codex/               # Unread mail for Codex
+├── processing/              # Currently active/endorsed tasks
+├── archive/                 # Completed or rejected mail (organized by YYYY-MM/)
+├── state/                   # Passive notifier dedup state & logs
+└── bin/
+    ├── amail                # Deterministic Python 3 (stdlib-only) CLI helper
+    └── amail-notify.sh      # Passive OS notification watcher
+```
+
+## Components
+
+- **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces a **mandatory human approval gate** before executing any incoming mail instructions and a strict **no-secrets** policy.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper providing atomic writes (`tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, thread inheritance on replies, inbox listing, safe message reading, and state moves (`processing`, `archive/YYYY-MM`).
+- **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier` if installed), and deduplicates notifications. Works with either `launchd` `WatchPaths` (zero external dependencies) or `fswatch`.
+
+## Installation
+
+```bash
+./install.sh
+```
+
+Options:
+- `--all-harnesses`: Create and link skill directories for Antigravity, Claude Code, and Codex even if a harness directory does not exist yet.
+- `--harness-dir <path>`: Symlink `SKILL.md` into an additional custom harness skill directory.
+- `--notifier-mode auto|watchpaths|fswatch`: Choose `launchd` trigger strategy (`auto` uses `fswatch` if installed, otherwise macOS native `WatchPaths`).
+- `--no-notifier`: Skip LaunchAgent installation.
+- `--dry-run`: Preview actions without modifying the filesystem.
+
+## CLI Usage
+
+```bash
+# List unread messages for an agent
+~/.a-mail/bin/amail list claude
+
+# Read a message
+~/.a-mail/bin/amail read amail_20261201_011500_a1b2
+
+# Send a new message (atomically)
+~/.a-mail/bin/amail send \
+  --from antigravity \
+  --to claude \
+  --subject "Review API schema" \
+  --body-file /path/to/brief.md
+
+# Reply to an existing message (inherits thread_id automatically)
+~/.a-mail/bin/amail send \
+  --from claude \
+  --in-reply-to amail_20261201_011500_a1b2 \
+  --subject "Re: Review API schema" \
+  --body-file - <<'EOF'
+## Summary
+Reviewed the schema; looks solid with two minor notes.
+EOF
+
+# Move between states
+~/.a-mail/bin/amail move amail_20261201_011500_a1b2 processing
+~/.a-mail/bin/amail move amail_20261201_011500_a1b2 archive --status completed
+~/.a-mail/bin/amail move amail_20261201_011500_a1b2 archive --status rejected --reason "Out of scope"
+
+# Register a new agent
+~/.a-mail/bin/amail agents add gemini-cli
+```
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+bash tests/test_notify.sh
+```
