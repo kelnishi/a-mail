@@ -39,6 +39,7 @@ class TestAmailMCP(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             env=self.env,
             bufsize=1,
         )
@@ -205,6 +206,7 @@ class TestAmailMCP(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             cwd=str(sub_dir),
             env=env,
             bufsize=1,

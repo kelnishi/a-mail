@@ -34,13 +34,18 @@ class TestAmailCLI(unittest.TestCase):
         stdin_text: str | None = None,
         expect_ok: bool = True,
     ) -> subprocess.CompletedProcess:
-        proc = subprocess.run(
+        raw_proc = subprocess.run(
             [sys.executable, str(AMAIL_BIN), *args],
-            input=stdin_text,
-            text=True,
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
             capture_output=True,
             env=self.env,
             check=False,
+        )
+        proc = subprocess.CompletedProcess(
+            args=raw_proc.args,
+            returncode=raw_proc.returncode,
+            stdout=raw_proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            stderr=raw_proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"),
         )
         if expect_ok and proc.returncode != 0:
             self.fail(

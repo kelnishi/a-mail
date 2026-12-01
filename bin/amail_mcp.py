@@ -760,6 +760,16 @@ def _write_jsonrpc(out_stream: Any, payload: Dict[str, Any]) -> None:
 
 def serve_stdio(core: Any, home: Path, in_stream: Any = None, out_stream: Any = None) -> int:
     """Run the newline-delimited JSON-RPC 2.0 MCP server loop until EOF."""
+    if in_stream is None and hasattr(sys.stdin, "reconfigure"):
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")
+        except OSError:
+            pass
+    if out_stream is None and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except OSError:
+            pass
     inp = in_stream if in_stream is not None else sys.stdin
     out = out_stream if out_stream is not None else sys.stdout
     identity = SessionIdentity()

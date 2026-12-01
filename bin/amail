@@ -400,14 +400,15 @@ def wrap_untrusted_body(body: str) -> str:
     )
 
 
-def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
+def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".tmp.{target.name}.{os.getpid()}.{secrets.token_hex(3)}"
     tmp_path = target.parent / tmp_name
     try:
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(tmp_path), flags, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
@@ -418,6 +419,10 @@ def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
+    atomic_write_bytes(target, content.encode("utf-8"), mode=mode)
 
 
 def load_config(home: Path) -> Dict[str, Any]:
@@ -1484,7 +1489,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
         target = inbox_dir / f"{stem}_{suffix}.md"
 
     try:
-        atomic_write_text(target, raw_content)
+        atomic_write_bytes(target, raw_bytes)
         if via:
             record_message_via(home, msg_id, via)
     except OSError as exc:
@@ -2089,6 +2094,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
