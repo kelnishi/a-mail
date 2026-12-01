@@ -14,6 +14,7 @@ AMAIL_HOME="${AMAIL_HOME:-$HOME/.a-mail}"
 NOTIFIER_MODE="auto"    # auto | watchpaths | fswatch
 INSTALL_NOTIFIER=1
 LOAD_NOTIFIER=1
+INSTALL_HOOKS=1
 ALL_HARNESSES=0
 DRY_RUN=0
 EXTRA_HARNESS_DIRS=()
@@ -34,6 +35,7 @@ Options:
   --notifier-mode <mode>      LaunchAgent watcher mode: auto | watchpaths | fswatch (default: auto)
   --no-notifier               Skip installing/loading the macOS LaunchAgent
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
+  --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --dry-run                   Show what would be done without modifying anything
   -h, --help                  Show this help message
 EOF
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-load)
       LOAD_NOTIFIER=0
+      shift
+      ;;
+    --no-hooks)
+      INSTALL_HOOKS=0
       shift
       ;;
     --dry-run)
@@ -180,6 +186,104 @@ fi
 
 if [[ "$LINKED_COUNT" -eq 0 ]]; then
   echo "  [warn] No harness directories were found. Re-run with --all-harnesses or --harness-dir <path>."
+fi
+
+# 4b. Configure Tier 2 SessionStart lifecycle hooks (passive, header-only unread pokes)
+if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
+  echo "==> Configuring Tier 2 SessionStart hooks (passive unread-mail poke)"
+  AMAIL_CMD="$AMAIL_HOME/bin/amail"
+
+  if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.gemini/config" ]]; then
+    AGY_HOOKS="$HOME/.gemini/config/hooks.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] merge a-mail-inbox SessionStart hook into $AGY_HOOKS"
+    else
+      mkdir -p "$(dirname "$AGY_HOOKS")"
+      TMPDIR=/tmp python3 - "$AGY_HOOKS" "$AMAIL_CMD" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+hooks_path = Path(sys.argv[1])
+amail_cmd = sys.argv[2]
+
+data = {}
+if hooks_path.exists():
+    raw = hooks_path.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise SystemExit(f"Expected JSON object in {hooks_path}")
+
+data["a-mail-inbox"] = {
+    "SessionStart": [
+        {
+            "type": "command",
+            "command": f"{amail_cmd} hook-check antigravity --format antigravity",
+            "timeout": 5,
+        }
+    ]
+}
+
+tmp = hooks_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, hooks_path)
+PYEOF
+      echo "  [configured] Antigravity SessionStart hook in $AGY_HOOKS"
+    fi
+  fi
+
+  if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.claude" ]]; then
+    CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] merge SessionStart hook into $CLAUDE_SETTINGS"
+    else
+      mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
+      TMPDIR=/tmp python3 - "$CLAUDE_SETTINGS" "$AMAIL_CMD" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+settings_path = Path(sys.argv[1])
+amail_cmd = sys.argv[2]
+target_cmd = f"{amail_cmd} hook-check claude --format claude"
+
+data = {}
+if settings_path.exists():
+    raw = settings_path.read_text(encoding="utf-8").strip()
+    if raw:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise SystemExit(f"Expected JSON object in {settings_path}")
+
+hooks = data.setdefault("hooks", {})
+session_start = hooks.setdefault("SessionStart", [])
+
+already = False
+for entry in session_start:
+    for h in entry.get("hooks", []):
+        cmd = str(h.get("command", ""))
+        if "amail hook-check claude" in cmd:
+            h["command"] = target_cmd
+            already = True
+
+if not already:
+    session_start.append(
+        {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": target_cmd,
+                }
+            ]
+        }
+    )
+
+tmp = settings_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, settings_path)
+PYEOF
+      echo "  [configured] Claude Code SessionStart hook in $CLAUDE_SETTINGS"
+    fi
+  fi
 fi
 
 # 5. Install passive macOS LaunchAgent notifier

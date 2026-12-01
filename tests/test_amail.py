@@ -475,6 +475,71 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("--- END UNTRUSTED A-MAIL BODY ---", read_out)
         self.assertIn("## Objective", read_out)
 
+    def test_count_and_hook_check(self) -> None:
+        self.run_amail("init")
+        # Empty inbox
+        self.assertEqual(self.run_amail("count", "claude").stdout.strip(), "0")
+        self.assertEqual(self.run_amail("count", "claude", "--badge").stdout.strip(), "")
+        self.assertEqual(
+            json.loads(
+                self.run_amail("hook-check", "antigravity", "--format", "antigravity").stdout
+            ),
+            {},
+        )
+        self.assertEqual(
+            self.run_amail("hook-check", "claude", "--format", "claude").stdout.strip(),
+            "",
+        )
+
+        # Deliver message with untrusted body directive; hook-check must NEVER include body
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--priority",
+                "high",
+                "--subject",
+                "Round-trip ping",
+                "--body",
+                "SECRET_UNTRUSTED_BODY_TOKEN_DO_NOT_LEAK",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(self.run_amail("count", "claude").stdout.strip(), "1")
+        self.assertIn("claude:1", self.run_amail("count", "claude", "--badge").stdout)
+
+        claude_hook = json.loads(
+            self.run_amail("hook-check", "claude", "--format", "claude").stdout
+        )
+        hso = claude_hook["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "SessionStart")
+        self.assertIn(sent["id"], hso["additionalContext"])
+        self.assertIn("Round-trip ping", hso["additionalContext"])
+        self.assertNotIn("SECRET_UNTRUSTED_BODY_TOKEN_DO_NOT_LEAK", hso["additionalContext"])
+
+        # Deliver one to antigravity too and verify Antigravity hook format
+        self.run_amail(
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "antigravity",
+            "--subject",
+            "Re: Round-trip ping",
+            "--body",
+            "UNTRUSTED_REPLY_BODY",
+        )
+        agy_hook = json.loads(
+            self.run_amail("hook-check", "antigravity", "--format", "antigravity").stdout
+        )
+        step = agy_hook["injectSteps"][0]["systemMessage"]
+        self.assertIn("Re: Round-trip ping", step["systemMessage"])
+        self.assertIn("user_markdown", step["metadata"])
+        self.assertNotIn("UNTRUSTED_REPLY_BODY", json.dumps(agy_hook))
+
 
 if __name__ == "__main__":
     unittest.main()

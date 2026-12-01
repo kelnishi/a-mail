@@ -235,3 +235,5 @@ Run this workflow **only after** the user responds to the approval gate.
 | `~/.a-mail/bin/amail move <id> archive --status completed\|rejected [--reason "..."]` | Move a finished or rejected message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
+| `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
+| `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |

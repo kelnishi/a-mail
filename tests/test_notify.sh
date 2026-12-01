@@ -28,7 +28,7 @@ assert_contains() {
   fi
 }
 
-echo "[1/6] Initialize bus and send test messages"
+echo "[1/7] Initialize bus and send test messages"
 python3 "$AMAIL_BIN" init >/dev/null
 
 MSG1_JSON="$(python3 "$AMAIL_BIN" send \
@@ -42,21 +42,21 @@ MSG1_JSON="$(python3 "$AMAIL_BIN" send \
 MSG1_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$MSG1_JSON")"
 MSG1_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MSG1_JSON")"
 
-echo "[2/6] Verify frontmatter parsing & injection-safe dry-run notification"
+echo "[2/7] Verify frontmatter parsing & injection-safe dry-run notification"
 OUT1="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --dry-run)"
 assert_contains "$OUT1" "title=a-mail for claude" "title mismatch"
 assert_contains "$OUT1" "subtitle=From antigravity [urgent]" "subtitle mismatch"
 assert_contains "$OUT1" 'message=Review "Z1": $(touch /tmp/pwned) & layout' "subject mismatch"
 [[ ! -e /tmp/pwned ]] || fail "command substitution was executed!"
 
-echo "[3/6] Verify hidden .tmp files are ignored"
+echo "[3/7] Verify hidden .tmp files are ignored"
 TMP_MAIL="$AMAIL_HOME/inbox/claude/.tmp.halfwritten.md"
 printf '%s\n' "---" 'id: "tmp_1"' 'from: "codex"' 'to: "claude"' 'subject: "Half"' "---" > "$TMP_MAIL"
 OUT_TMP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$TMP_MAIL" --dry-run)"
 [[ -z "$OUT_TMP" ]] || fail "hidden .tmp file should have been ignored, got: $OUT_TMP"
 rm -f "$TMP_MAIL"
 
-echo "[4/6] Verify dedup tracking and config enabled=false"
+echo "[4/7] Verify dedup tracking and config enabled=false"
 # Simulate marking MSG1 as notified, then verify --scan skips it
 printf '%s\n' "$MSG1_ID" >> "$AMAIL_HOME/state/notified.txt"
 OUT_SCAN_DUP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --scan --dry-run)"
@@ -76,9 +76,12 @@ PYEOF
 OUT_DISABLED="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
 [[ -z "$OUT_DISABLED" ]] || fail "notifications should be suppressed when enabled=false"
 
-echo "[5/6] Verify install.sh in isolated HOME (--all-harnesses --notifier-mode watchpaths --no-load)"
+echo "[5/7] Verify install.sh in isolated HOME (symlinks, Tier 2 hooks preserving existing config, plist)"
 FAKE_HOME="$TMP_ROOT/fakehome"
-mkdir -p "$FAKE_HOME"
+mkdir -p "$FAKE_HOME/.gemini/config" "$FAKE_HOME/.claude"
+printf '%s\n' '{"existing-hook": {"Stop": []}}' > "$FAKE_HOME/.gemini/config/hooks.json"
+printf '%s\n' '{"theme": "dark", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}}' > "$FAKE_HOME/.claude/settings.json"
+
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
 for link in \
@@ -91,7 +94,7 @@ do
   [[ -L "$link" ]] || fail "Expected symlink at $link"
 done
 
-echo "[6/6] Validate rendered LaunchAgent plist with plutil -lint and check idempotency"
+echo "[6/7] Validate rendered LaunchAgent plist with plutil -lint and check idempotency"
 PLIST_FILE="$FAKE_HOME/Library/LaunchAgents/com.user.amail.notifier.plist"
 [[ -f "$PLIST_FILE" ]] || fail "Expected LaunchAgent plist at $PLIST_FILE"
 if command -v plutil >/dev/null 2>&1; then
@@ -102,5 +105,20 @@ grep -Fq ".a-mail/inbox/claude" "$PLIST_FILE" || fail "Expected claude inbox in 
 
 # Verify install.sh is idempotent on second run
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
+
+echo "[7/7] Verify Tier 2 hooks merged cleanly without duplicating or clobbering existing config"
+python3 - "$FAKE_HOME/.gemini/config/hooks.json" "$FAKE_HOME/.claude/settings.json" <<'PYEOF'
+import json, sys
+agy = json.load(open(sys.argv[1]))
+assert "existing-hook" in agy, "existing Antigravity hook clobbered!"
+assert "a-mail-inbox" in agy, "a-mail-inbox hook missing!"
+claude = json.load(open(sys.argv[2]))
+assert claude.get("theme") == "dark", "existing Claude setting clobbered!"
+ss = claude["hooks"]["SessionStart"]
+cmds = [h["command"] for e in ss for h in e.get("hooks", [])]
+assert "echo existing" in cmds, "existing Claude SessionStart hook clobbered!"
+amail_cmds = [c for c in cmds if "amail hook-check claude" in c]
+assert len(amail_cmds) == 1, f"expected 1 a-mail Claude hook, got {len(amail_cmds)}"
+PYEOF
 
 echo "ALL NOTIFY & INSTALL TESTS PASSED"

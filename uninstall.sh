@@ -43,6 +43,56 @@ do
   fi
 done
 
+if [[ -f "$HOME/.gemini/config/hooks.json" ]]; then
+  TMPDIR=/tmp python3 - "$HOME/.gemini/config/hooks.json" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict) and "a-mail-inbox" in data:
+    del data["a-mail-inbox"]
+    tmp = p.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    print(f"[removed] a-mail-inbox hook from {p}")
+PYEOF
+fi
+
+if [[ -f "$HOME/.claude/settings.json" ]]; then
+  TMPDIR=/tmp python3 - "$HOME/.claude/settings.json" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+hooks = data.get("hooks") if isinstance(data, dict) else None
+if isinstance(hooks, dict) and isinstance(hooks.get("SessionStart"), list):
+    new_list = []
+    removed = False
+    for entry in hooks["SessionStart"]:
+        sub = [h for h in entry.get("hooks", []) if "amail hook-check claude" not in str(h.get("command", ""))]
+        if len(sub) != len(entry.get("hooks", [])):
+            removed = True
+        if sub:
+            entry["hooks"] = sub
+            new_list.append(entry)
+    if removed:
+        if new_list:
+            hooks["SessionStart"] = new_list
+        else:
+            del hooks["SessionStart"]
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+        print(f"[removed] a-mail SessionStart hook from {p}")
+PYEOF
+fi
+
 if [[ "$PURGE" -eq 1 ]]; then
   rm -rf "$AMAIL_HOME"
   echo "[purged] $AMAIL_HOME"

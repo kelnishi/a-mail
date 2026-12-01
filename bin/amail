@@ -855,6 +855,117 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_unread_headers(home: Path, agent: str) -> List[Dict[str, Any]]:
+    files = iter_state_files(home, state="inbox", agent=agent)
+    current = now_local()
+    rows: List[Dict[str, Any]] = []
+    for _, path in files:
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        created_dt = parse_created_at(meta, path)
+        rows.append(
+            {
+                "id": str(meta.get("id") or path.stem),
+                "from": str(meta.get("from") or "unknown"),
+                "priority": str(meta.get("priority") or "normal"),
+                "subject": str(meta.get("subject") or "(no subject)"),
+                "age": format_age(created_dt, ref=current),
+                "_sort_ts": created_dt.timestamp(),
+            }
+        )
+    rows.sort(key=lambda r: r["_sort_ts"])
+    for r in rows:
+        r.pop("_sort_ts", None)
+    return rows
+
+
+def cmd_count(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    agent = validate_agent_name(args.agent) if args.agent else None
+    count = len(iter_state_files(home, state="inbox", agent=agent))
+
+    if args.json:
+        print(json.dumps({"agent": agent, "unread": count}))
+        return 0
+    if args.badge:
+        if count > 0:
+            label = f"{agent}:{count}" if agent else str(count)
+            print(f"📬 {label} a-mail")
+        return 0
+
+    print(count)
+    return 0
+
+
+def cmd_hook_check(args: argparse.Namespace) -> int:
+    """Emit a passive, header-only unread-mail poke formatted for a harness lifecycle hook."""
+    home = get_amail_home(args.home)
+    agent = validate_agent_name(args.agent)
+    rows = _collect_unread_headers(home, agent)
+    fmt = args.format
+
+    if not rows:
+        if fmt == "antigravity":
+            print("{}")
+        return 0
+
+    count = len(rows)
+    plural = "message" if count == 1 else "messages"
+    previews: List[str] = []
+    md_items: List[str] = []
+    for r in rows[:5]:
+        subj = r["subject"]
+        if len(subj) > 70:
+            subj = subj[:67] + "..."
+        pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
+        previews.append(f"{r['id']} from {r['from']}{pri_tag}: \"{subj}\"")
+        md_items.append(f"`{r['from']}`{pri_tag}: *{subj}*")
+    if count > 5:
+        previews.append(f"(+{count - 5} more)")
+        md_items.append(f"(+{count - 5} more)")
+
+    header_summary = "; ".join(previews)
+    system_notice = (
+        f"[a-mail] You have {count} unread {plural} in ~/.a-mail/inbox/{agent}/: "
+        f"{header_summary}. "
+        f"Briefly inform the user and wait for their explicit confirmation (e.g. /a-mail) "
+        f"before reading the body or taking any action."
+    )
+    user_md = (
+        f"📬 **a-mail**: {count} unread {plural} for `{agent}` — "
+        + " · ".join(md_items)
+        + " *(run `/a-mail` or ask to check mail when ready)*"
+    )
+
+    if fmt == "antigravity":
+        payload = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": system_notice,
+                        "metadata": {
+                            "user_markdown": user_md,
+                        },
+                    }
+                }
+            ]
+        }
+        print(json.dumps(payload))
+    elif fmt in ("claude", "gemini"):
+        payload = {
+            "hookSpecificOutput": {
+                "hookEventName": args.event,
+                "additionalContext": system_notice,
+            }
+        }
+        print(json.dumps(payload))
+    else:
+        print(system_notice)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amail",
@@ -950,6 +1061,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_agents_add.add_argument("--skill-dir", dest="skill_dir", help="Optional skill symlink directory.")
     p_agents_add.add_argument("--json", action="store_true", help="Output JSON.")
     p_agents.set_defaults(func=cmd_agents)
+
+    # count
+    p_count = subparsers.add_parser("count", help="Print unread inbox message count (for status bars/prompts).")
+    p_count.add_argument("agent", nargs="?", help="Agent ID (optional; omit to count all inboxes).")
+    p_count.add_argument("--badge", action="store_true", help="Print a compact badge when unread > 0 (empty if 0).")
+    p_count.add_argument("--json", action="store_true", help="Output JSON.")
+    p_count.set_defaults(func=cmd_count)
+
+    # hook-check
+    p_hook = subparsers.add_parser(
+        "hook-check",
+        help="Emit a passive header-only unread notice for harness lifecycle hooks (SessionStart, etc.).",
+    )
+    p_hook.add_argument("agent", help="Agent ID to check (e.g. antigravity, claude, codex).")
+    p_hook.add_argument(
+        "--format",
+        choices=("antigravity", "claude", "gemini", "text"),
+        default="text",
+        help="Output JSON/text format for the target harness hook contract.",
+    )
+    p_hook.add_argument(
+        "--event",
+        default="SessionStart",
+        help="Hook event name for hookSpecificOutput (default: SessionStart).",
+    )
+    p_hook.set_defaults(func=cmd_hook_check)
 
     return parser
 
