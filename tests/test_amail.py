@@ -1153,8 +1153,9 @@ class TestAmailCLI(unittest.TestCase):
             "claude",
             "--subject",
             "Too big send",
-            "--body",
-            "Y" * (64 * 1024),
+            "--body-file",
+            "-",
+            stdin_text="Y" * (64 * 1024),
             expect_ok=False,
         )
         self.assertEqual(bad_send_64k.returncode, 4)
