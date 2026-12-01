@@ -8,13 +8,15 @@ Messages live as Markdown files with YAML frontmatter inside a single shared loc
 
 ```text
 ~/.a-mail/
-├── config.json              # Registered agent IDs & notification preferences
+├── config.json              # Registered agent IDs, optional node name & notification preferences
 ├── inbox/
 │   ├── antigravity/         # Unread mail for Antigravity
 │   ├── claude/              # Unread mail for Claude Code
 │   └── codex/               # Unread mail for Codex
+├── outbox/
+│   └── <remote-node>/       # Outbound remote mail spooled for Izakaya gateway forwarding
 ├── processing/              # Currently active/endorsed tasks
-├── archive/                 # Completed or rejected mail (organized by YYYY-MM/)
+├── archive/                 # Completed, rejected, or forwarded mail (organized by YYYY-MM/)
 ├── state/                   # Passive notifier dedup state & logs
 └── bin/
     ├── amail                # Deterministic Python 3 (stdlib-only) CLI helper

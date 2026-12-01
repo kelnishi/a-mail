@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "node": null,
   "agents": {
     "antigravity": {
       "display_name": "Antigravity",

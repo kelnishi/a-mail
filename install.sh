@@ -137,6 +137,7 @@ run_cmd mkdir -p \
   "$AMAIL_HOME/inbox/antigravity" \
   "$AMAIL_HOME/inbox/claude" \
   "$AMAIL_HOME/inbox/codex" \
+  "$AMAIL_HOME/outbox" \
   "$AMAIL_HOME/processing" \
   "$AMAIL_HOME/archive" \
   "$AMAIL_HOME/bin" \

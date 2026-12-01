@@ -607,6 +607,149 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertEqual(m2["thread_name"], "review-z1-controller-pcb")
 
+    def test_federated_addressing_outbox_and_izakaya_receive(self) -> None:
+        # Simulate two separate machine buses: 'macbook' and 'gpu-box'
+        bus_a = (Path(self._tmpdir.name) / "bus-macbook").resolve()
+        bus_b = (Path(self._tmpdir.name) / "bus-gpubox").resolve()
+
+        def run_on(home_dir: Path, *args: str, stdin_text: str | None = None, expect_ok: bool = True):
+            return self.run_amail("--home", str(home_dir), *args, stdin_text=stdin_text, expect_ok=expect_ok)
+
+        run_on(bus_a, "init")
+        run_on(bus_b, "init")
+        run_on(bus_a, "node", "set", "macbook")
+        run_on(bus_b, "node", "set", "gpu-box")
+        self.assertEqual(json.loads(run_on(bus_a, "node", "--json").stdout)["node"], "macbook")
+
+        # 1. Addressing @macbook on macbook delivers locally to inbox/claude
+        local_self = json.loads(
+            run_on(
+                bus_a,
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude@macbook",
+                "--thread-name",
+                "local-qualified",
+                "--subject",
+                "Same machine",
+                "--body",
+                "Local check.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(local_self["delivery"], "local")
+        self.assertEqual(Path(local_self["path"]).parent, bus_a / "inbox" / "claude")
+
+        # 2. Addressing claude@gpu-box on macbook spools into outbox/gpu-box and auto-qualifies from/reply_to
+        outbound = json.loads(
+            run_on(
+                bus_a,
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude@gpu-box",
+                "--thread-name",
+                "izakaya-hop",
+                "--subject",
+                "Run GPU benchmark",
+                "--body",
+                "## Objective\nBenchmark CUDA kernel.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(outbound["delivery"], "outbox")
+        self.assertEqual(outbound["target_node"], "gpu-box")
+        self.assertEqual(outbound["from"], "antigravity@macbook")
+        self.assertEqual(outbound["reply_to"], "antigravity@macbook")
+        self.assertEqual(outbound["to"], "claude@gpu-box")
+        self.assertEqual(Path(outbound["path"]).parent, bus_a / "outbox" / "gpu-box")
+
+        # Verify list --state outbox shows it
+        outbox_rows = json.loads(run_on(bus_a, "list", "--state", "outbox", "--json").stdout)
+        self.assertEqual(len(outbox_rows), 1)
+        self.assertEqual(outbox_rows[0]["id"], outbound["id"])
+
+        # 3. Izakaya gateway forwards raw file to gpu-box via `amail receive --file -`
+        raw_payload = Path(outbound["path"]).read_text(encoding="utf-8")
+        delivered = json.loads(
+            run_on(
+                bus_b,
+                "receive",
+                "--file",
+                "-",
+                "--expected-node",
+                "gpu-box",
+                "--json",
+                stdin_text=raw_payload,
+            ).stdout
+        )
+        self.assertFalse(delivered["duplicate"])
+        self.assertEqual(delivered["agent"], "claude")
+        self.assertEqual(Path(delivered["path"]).parent, bus_b / "inbox" / "claude")
+
+        # Idempotent retry from Izakaya must not duplicate
+        retry = json.loads(
+            run_on(
+                bus_b,
+                "receive",
+                "--file",
+                "-",
+                "--expected-node",
+                "gpu-box",
+                "--json",
+                stdin_text=raw_payload,
+            ).stdout
+        )
+        self.assertTrue(retry["duplicate"])
+
+        # Mark forwarded copy archived on macbook
+        forwarded = json.loads(
+            run_on(bus_a, "move", outbound["id"], "archive", "--status", "forwarded", "--json").stdout
+        )
+        self.assertEqual(forwarded["status"], "forwarded")
+
+        # 4. Claude on gpu-box replies with --in-reply-to -> automatically routes to outbox/macbook!
+        reply = json.loads(
+            run_on(
+                bus_b,
+                "send",
+                "--from",
+                "claude",
+                "--in-reply-to",
+                outbound["id"],
+                "--subject",
+                "Re: Run GPU benchmark",
+                "--body",
+                "## Summary\nKernel ran in 1.2ms.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(reply["delivery"], "outbox")
+        self.assertEqual(reply["target_node"], "macbook")
+        self.assertEqual(reply["from"], "claude@gpu-box")
+        self.assertEqual(reply["to"], "antigravity@macbook")
+        self.assertEqual(reply["thread_name"], "izakaya-hop")
+        self.assertEqual(Path(reply["path"]).parent, bus_b / "outbox" / "macbook")
+
+        # 5. Reject traversal / malformed node addresses
+        bad_node = run_on(
+            bus_a,
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude@../evil",
+            "--subject",
+            "Bad",
+            "--body",
+            "nope",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_node.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,14 +14,16 @@ import json
 import os
 import re
 import secrets
+import socket
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
-VALID_ARCHIVE_STATUSES = ("completed", "rejected")
+VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 
 FRONTMATTER_KEY_ORDER = (
@@ -60,6 +62,50 @@ def validate_agent_name(name: str, field: str = "agent") -> str:
             "Must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase alphanumeric, hyphen, underscore)."
         )
     return cleaned
+
+
+def validate_node_name(name: str, field: str = "node") -> str:
+    cleaned = name.strip().lower()
+    if not cleaned or ".." in cleaned or not NODE_NAME_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} name {name!r}. "
+            "Must be a lowercase hostname/node label (letters, digits, hyphens, dots; no '..')."
+        )
+    return cleaned
+
+
+def parse_address(raw: str, field: str = "address") -> Tuple[str, Optional[str]]:
+    """Parse '<agent>' or '<agent>@<node>' into (agent, node_or_none)."""
+    text = raw.strip()
+    if "@" not in text:
+        return validate_agent_name(text, field=field), None
+    parts = text.split("@")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise AmailError(
+            f"Invalid {field} address {raw!r}. Expected '<agent>' or '<agent>@<node>'."
+        )
+    return validate_agent_name(parts[0], field=field), validate_node_name(parts[1], field=f"{field} node")
+
+
+def format_address(agent: str, node: Optional[str]) -> str:
+    return f"{agent}@{node}" if node else agent
+
+
+def bare_agent(address: Any) -> str:
+    text = str(address or "").strip().lower()
+    return text.split("@", 1)[0]
+
+
+def get_local_node(cfg: Dict[str, Any]) -> str:
+    env_node = os.environ.get("AMAIL_NODE")
+    if env_node and env_node.strip():
+        return validate_node_name(env_node, field="AMAIL_NODE")
+    cfg_node = cfg.get("node")
+    if isinstance(cfg_node, str) and cfg_node.strip():
+        return validate_node_name(cfg_node, field="config.node")
+    raw_host = socket.gethostname().split(".", 1)[0].lower()
+    sanitized = re.sub(r"[^a-z0-9-]+", "-", raw_host).strip("-")
+    return sanitized[:63].strip("-") or "localhost"
 
 
 def now_local() -> datetime.datetime:
@@ -233,6 +279,7 @@ def load_config(home: Path) -> Dict[str, Any]:
     if not cfg_path.exists():
         return {
             "version": 1,
+            "node": None,
             "agents": {a: {"display_name": a} for a in DEFAULT_AGENTS},
             "notifications": {
                 "enabled": True,
@@ -257,7 +304,7 @@ def save_config(home: Path, cfg: Dict[str, Any]) -> None:
 
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
     agent_list = [validate_agent_name(a) for a in (agents or list(DEFAULT_AGENTS))]
-    for sub in ("inbox", "processing", "archive", "bin", "state"):
+    for sub in ("inbox", "outbox", "processing", "archive", "bin", "state"):
         (home / sub).mkdir(parents=True, exist_ok=True)
     for agent in agent_list:
         (home / "inbox" / agent).mkdir(parents=True, exist_ok=True)
@@ -266,6 +313,7 @@ def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
     if not cfg_path.exists():
         cfg = {
             "version": 1,
+            "node": None,
             "agents": {
                 a: {"display_name": a.capitalize()}
                 for a in agent_list
@@ -401,6 +449,14 @@ def iter_state_files(
                 if sub.is_dir() and not sub.name.startswith("."):
                     collect_md(sub, f"inbox/{sub.name}")
 
+    if state in ("outbox", "all"):
+        outbox_root = home / "outbox"
+        if outbox_root.is_dir():
+            collect_md(outbox_root, "outbox")
+            for sub in sorted(outbox_root.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    collect_md(sub, f"outbox/{sub.name}")
+
     if state in ("processing", "all"):
         collect_md(home / "processing", "processing")
 
@@ -523,8 +579,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         except AmailError:
             continue
         if agent and state != "inbox":
-            # Filter processing/archive by recipient or sender matching agent
-            if meta.get("to") != agent and meta.get("from") != agent:
+            # Filter outbox/processing/archive by recipient or sender matching agent (with or without @node)
+            if bare_agent(meta.get("to")) != agent and bare_agent(meta.get("from")) != agent:
                 continue
         created_dt = parse_created_at(meta, path)
         rows.append(
@@ -634,7 +690,10 @@ def cmd_read(args: argparse.Namespace) -> int:
 
 def cmd_send(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    sender = validate_agent_name(args.sender, field="from")
+    cfg = load_config(home)
+    local_node = get_local_node(cfg)
+
+    sender_agent, sender_node = parse_address(args.sender, field="from")
     priority = args.priority.strip().lower()
     if priority not in VALID_PRIORITIES:
         raise AmailError(
@@ -666,8 +725,22 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     if not recipient_raw:
         raise AmailError("Recipient (--to) is required.")
-    recipient = validate_agent_name(recipient_raw, field="to")
-    reply_to = validate_agent_name(args.reply_to, field="reply-to") if args.reply_to else sender
+    to_agent, to_node = parse_address(recipient_raw, field="to")
+    is_remote = bool(to_node and to_node != local_node)
+
+    # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back via Izakaya.
+    if is_remote and not sender_node:
+        sender_node = local_node
+    sender = format_address(sender_agent, sender_node)
+    recipient = format_address(to_agent, to_node)
+
+    if args.reply_to:
+        rt_agent, rt_node = parse_address(args.reply_to, field="reply-to")
+        if is_remote and not rt_node:
+            rt_node = local_node
+        reply_to = format_address(rt_agent, rt_node)
+    else:
+        reply_to = sender
 
     if args.body_file is not None and args.body is not None:
         raise AmailError("Specify either --body-file or --body, not both.")
@@ -718,7 +791,6 @@ def cmd_send(args: argparse.Namespace) -> int:
             "or remove the inline Coda section to avoid duplication."
         )
 
-    cfg = load_config(home)
     coda_cfg = cfg.get("coda", {})
     auto_append_coda = bool(coda_cfg.get("enabled", True) and coda_cfg.get("always_append", True))
 
@@ -764,17 +836,22 @@ def cmd_send(args: argparse.Namespace) -> int:
     if resolved_tokens_total is not None:
         frontmatter["tokens_total"] = resolved_tokens_total
 
-    inbox_dir = home / "inbox" / recipient
-    inbox_dir.mkdir(parents=True, exist_ok=True)
+    if is_remote:
+        dest_dir = home / "outbox" / str(to_node)
+        delivery = "outbox"
+    else:
+        dest_dir = home / "inbox" / to_agent
+        delivery = "local"
+    dest_dir.mkdir(parents=True, exist_ok=True)
 
     slug = slugify(subject)
     stamp_file = dt.strftime("%Y%m%d-%H%M%S")
     filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}.md"
-    target = inbox_dir / filename
+    target = dest_dir / filename
     if target.exists():
         suffix = msg_id.rsplit("_", 1)[-1]
         filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}_{suffix}.md"
-        target = inbox_dir / filename
+        target = dest_dir / filename
 
     content = render_message(frontmatter, body)
     atomic_write_text(target, content)
@@ -790,6 +867,8 @@ def cmd_send(args: argparse.Namespace) -> int:
         "subject": subject,
         "priority": priority,
         "created_at": frontmatter["created_at"],
+        "delivery": delivery,
+        "target_node": to_node if is_remote else local_node,
         "path": str(target),
     }
     if args.model:
@@ -800,8 +879,127 @@ def cmd_send(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        print(f"Sent {msg_id} -> {target}")
+        route_note = f" (queued in outbox for {to_node})" if is_remote else ""
+        print(f"Sent {msg_id} -> {target}{route_note}")
         print(f"Thread: {thread_name} ({thread_id})")
+    return 0
+
+
+def cmd_receive(args: argparse.Namespace) -> int:
+    """Deliver an inbound forwarded a-mail (e.g. from an Izakaya gateway) atomically into inbox/<agent>/."""
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    local_node = get_local_node(cfg)
+
+    if args.file == "-":
+        raw_content = sys.stdin.read()
+        source_filename: Optional[str] = None
+    else:
+        src_path = Path(args.file).expanduser()
+        try:
+            raw_content = src_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise AmailError(f"Failed to read inbound file {src_path}: {exc}") from exc
+        source_filename = src_path.name
+
+    meta, _ = parse_message_text(raw_content)
+    msg_id = str(meta.get("id") or "").strip()
+    if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
+        raise AmailError(f"Inbound message has invalid or missing frontmatter 'id': {msg_id!r}")
+
+    to_raw = str(meta.get("to") or "").strip()
+    if not to_raw:
+        raise AmailError("Inbound message is missing frontmatter 'to' address.")
+    to_agent, to_node = parse_address(to_raw, field="to")
+
+    expected_node = validate_node_name(args.expected_node, field="expected-node") if args.expected_node else None
+    if expected_node and to_node and to_node != expected_node:
+        raise AmailError(
+            f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
+        )
+
+    # Idempotent delivery: if msg_id already exists anywhere in local bus, do not duplicate.
+    try:
+        existing_state, existing_path, _, _ = find_message(home, msg_id)
+        result = {
+            "id": msg_id,
+            "duplicate": True,
+            "state": existing_state,
+            "agent": to_agent,
+            "node": local_node,
+            "path": str(existing_path),
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Already delivered {msg_id} ({existing_state}): {existing_path}")
+        return 0
+    except AmailError:
+        pass
+
+    inbox_dir = home / "inbox" / to_agent
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+
+    if source_filename and source_filename.endswith(".md") and not source_filename.startswith("."):
+        filename = source_filename
+    else:
+        created_raw = str(meta.get("created_at") or "")
+        stamp_digits = re.sub(r"[^0-9]", "", created_raw)[:14]
+        stamp_file = f"{stamp_digits[:8]}-{stamp_digits[8:14]}" if len(stamp_digits) == 14 else now_local().strftime("%Y%m%d-%H%M%S")
+        from_raw = str(meta.get("from") or "unknown").strip()
+        from_agent, from_node = parse_address(from_raw, field="from")
+        from_addr = format_address(from_agent, from_node)
+        to_addr = format_address(to_agent, to_node)
+        slug = slugify(str(meta.get("subject") or "message"))
+        filename = f"{stamp_file}_{from_addr}_to_{to_addr}_{slug}.md"
+
+    target = inbox_dir / filename
+    if target.exists():
+        suffix = msg_id.rsplit("_", 1)[-1]
+        stem = target.stem
+        target = inbox_dir / f"{stem}_{suffix}.md"
+
+    atomic_write_text(target, raw_content)
+    result = {
+        "id": msg_id,
+        "duplicate": False,
+        "state": f"inbox/{to_agent}",
+        "agent": to_agent,
+        "node": local_node,
+        "path": str(target),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Delivered {msg_id} -> {target}")
+    return 0
+
+
+def cmd_node(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    if args.node_cmd == "set":
+        node_name = validate_node_name(args.name, field="node")
+        cfg["node"] = node_name
+        init_home(home)
+        save_config(home, cfg)
+        if args.json:
+            print(json.dumps({"node": node_name, "source": "config"}))
+        else:
+            print(f"Configured local node name: {node_name}")
+        return 0
+
+    resolved = get_local_node(cfg)
+    if os.environ.get("AMAIL_NODE"):
+        source = "env:AMAIL_NODE"
+    elif cfg.get("node"):
+        source = "config"
+    else:
+        source = "hostname"
+    if args.json:
+        print(json.dumps({"node": resolved, "source": source}))
+    else:
+        print(f"{resolved} ({source})")
     return 0
 
 
@@ -1059,7 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("agent", nargs="?", help="Agent ID (e.g. antigravity, claude, codex).")
     p_list.add_argument(
         "--state",
-        choices=("inbox", "processing", "archive", "all"),
+        choices=("inbox", "outbox", "processing", "archive", "all"),
         default="inbox",
         help="Message state to list (default: inbox).",
     )
@@ -1075,9 +1273,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # send
     p_send = subparsers.add_parser("send", help="Atomically compose and deliver an a-mail.")
-    p_send.add_argument("--from", dest="sender", required=True, help="Sender agent ID.")
-    p_send.add_argument("--to", dest="to", help="Recipient agent ID (optional if --in-reply-to is found).")
-    p_send.add_argument("--reply-to", dest="reply_to", help="Reply-to agent ID (defaults to --from).")
+    p_send.add_argument("--from", dest="sender", required=True, help="Sender address (<agent> or <agent>@<node>).")
+    p_send.add_argument("--to", dest="to", help="Recipient address (<agent> or <agent>@<node>; optional if --in-reply-to is found).")
+    p_send.add_argument("--reply-to", dest="reply_to", help="Reply-to address (defaults to --from).")
     p_send.add_argument("--subject", required=True, help="Message subject.")
     p_send.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")
     p_send.add_argument("--body", dest="body", help="Inline Markdown body text.")
@@ -1162,6 +1360,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hook event name for hookSpecificOutput (default: SessionStart).",
     )
     p_hook.set_defaults(func=cmd_hook_check)
+
+    # receive (Izakaya / gateway inbound delivery)
+    p_recv = subparsers.add_parser(
+        "receive",
+        help="Atomically deliver an inbound forwarded a-mail (e.g. from an Izakaya gateway) into inbox/<agent>/.",
+    )
+    p_recv.add_argument("--file", required=True, help="Path to inbound .md message file (or '-' for stdin).")
+    p_recv.add_argument("--expected-node", dest="expected_node", help="Optional node name guard.")
+    p_recv.add_argument("--json", action="store_true", help="Output JSON.")
+    p_recv.set_defaults(func=cmd_receive)
+
+    # node
+    p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
+    p_node.add_argument("--json", action="store_true", help="Output JSON.")
+    node_sub = p_node.add_subparsers(dest="node_cmd")
+    p_node_set = node_sub.add_parser("set", help="Persist this machine's node name in config.json.")
+    p_node_set.add_argument("name", help="Node name (lowercase hostname label, e.g. 'mac-studio').")
+    p_node_set.add_argument("--json", action="store_true", help="Output JSON.")
+    p_node.set_defaults(func=cmd_node)
 
     return parser
 

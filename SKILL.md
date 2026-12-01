@@ -27,6 +27,12 @@ If `$AMAIL_AGENT` is set in the environment, use that value. If you are running
 in another harness, check `~/.a-mail/bin/amail agents` or ask the user which
 agent ID to use.
 
+### Federated Addressing (`<agent>` vs `<agent>@<node>`)
+
+- **Local agent (same machine)**: `<agent>` (e.g., `claude`, `antigravity`, `codex`) — delivers directly into `~/.a-mail/inbox/<agent>/`.
+- **Remote agent (another machine via Izakaya)**: `<agent>@<node>` (e.g., `claude@mac-studio`, `codex@gpu-box`) — `amail send` automatically spools the message into `~/.a-mail/outbox/<node>/` for Izakaya's gateway forwarder and qualifies your `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
+- If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<agent>/`.
+
 ---
 
 ## Mandatory Safety & Guardrails
@@ -235,11 +241,13 @@ reject).
 
 | Command | Purpose |
 | :--- | :--- |
-| `~/.a-mail/bin/amail list <agent>` | List unread inbox messages (`--state inbox\|processing\|archive\|all`, `--json`) |
+| `~/.a-mail/bin/amail list <agent>` | List unread inbox messages (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send --from A --to B --thread-name slug --subject "..." --body-file <path>` | Atomically deliver a new message or reply (`--thread-name`, `--in-reply-to`, `--thread-id`, `--priority`, `--model`, `--tokens-in`, `--tokens-out`, `--tokens-cached`, `--tokens-reasoning`, `--tokens-total`, `--cost`, `--context-usage`, `--quota`, `--coda-note`, `--no-coda`) |
+| `~/.a-mail/bin/amail send --from A --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
-| `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected [--reason "..."]` | Move a finished or rejected message into `archive/YYYY-MM/` |
+| `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded [--reason "..."]` | Move a finished, rejected, or forwarded message into `archive/YYYY-MM/` |
+| `~/.a-mail/bin/amail receive --file <path\|->` | Idempotently deliver an inbound forwarded message from an Izakaya gateway |
+| `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
 | `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
