@@ -34,13 +34,18 @@ class TestAmailCLI(unittest.TestCase):
         stdin_text: str | None = None,
         expect_ok: bool = True,
     ) -> subprocess.CompletedProcess:
-        proc = subprocess.run(
+        raw_proc = subprocess.run(
             [sys.executable, str(AMAIL_BIN), *args],
-            input=stdin_text,
-            text=True,
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
             capture_output=True,
             env=self.env,
             check=False,
+        )
+        proc = subprocess.CompletedProcess(
+            args=raw_proc.args,
+            returncode=raw_proc.returncode,
+            stdout=raw_proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            stderr=raw_proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"),
         )
         if expect_ok and proc.returncode != 0:
             self.fail(
@@ -965,8 +970,9 @@ class TestAmailCLI(unittest.TestCase):
 
     def test_security_permissions_and_receive_hardening(self) -> None:
         self.run_amail("init")
-        self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((self.home / "config.json").stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((self.home / "config.json").stat().st_mode), 0o600)
 
         sent = json.loads(
             self.run_amail(
@@ -982,7 +988,8 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(stat.S_IMODE(Path(sent["path"]).stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(Path(sent["path"]).stat().st_mode), 0o600)
 
         # Strict --expected-node must reject inbound mail missing @<node>
         unqualified_mail = (
@@ -1025,7 +1032,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(bad_from.returncode, 0)
 
-        # Reject oversized inbound payload (> 2 MiB)
+        # Reject oversized inbound payload (> 64 KiB -> exit 4, nothing written)
         oversized = (
             "---\n"
             'id: "amail_20261201_120002_ab14"\n'
@@ -1033,7 +1040,7 @@ class TestAmailCLI(unittest.TestCase):
             'to: "claude@gpu-box"\n'
             'subject: "Too big"\n'
             "---\n\n"
-            + ("A" * (2 * 1024 * 1024 + 100))
+            + ("A" * (64 * 1024 + 1))
         )
         too_big = self.run_amail(
             "receive",
@@ -1044,7 +1051,177 @@ class TestAmailCLI(unittest.TestCase):
             stdin_text=oversized,
             expect_ok=False,
         )
-        self.assertNotEqual(too_big.returncode, 0)
+        self.assertEqual(too_big.returncode, 4)
+
+    def test_group_a_gateway_receive_and_send_contract(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        # A5: allow dot inside agent name (<harness>.<model>), reject leading/trailing/doubled dot
+        dotted = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity.neon-4/a-mail",
+                "--to",
+                "claude.fable-5-2/my-repo",
+                "--thread-name",
+                "dot-agent",
+                "--subject",
+                "Dotted agent",
+                "--body",
+                "Hello dotted model.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(dotted["from"], "antigravity.neon-4/a-mail")
+        self.assertEqual(dotted["to"], "claude.fable-5-2/my-repo")
+        self.assertEqual(Path(dotted["path"]).parent, self.home / "inbox" / "claude")
+        for bad_agent in (".claude", "claude.", "claude..fable"):
+            res = self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                bad_agent,
+                "--subject",
+                "Bad",
+                "--body",
+                "x",
+                expect_ok=False,
+            )
+            self.assertEqual(res.returncode, 1)
+
+        # A1: duplicate check matches id ONLY — incoming id equal to existing thread_name MUST deliver
+        same_as_thread = (
+            "---\n"
+            'id: "dot-agent"\n'
+            'thread_id: "thr_a10001"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "ID equals existing thread name"\n'
+            'created_at: "2026-12-01T12:05:00-08:00"\n'
+            "---\n\nShould deliver, not collide with thread_name.\n"
+        )
+        delivered = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=same_as_thread).stdout
+        )
+        self.assertFalse(delivered["duplicate"])
+
+        # A1: retry of same id returns duplicate=true; even if two copies exist on disk, still duplicate=true
+        delivered_path = Path(delivered["path"])
+        dup_copy = delivered_path.parent / "manual_dup_copy.md"
+        dup_copy.write_text(delivered_path.read_text(encoding="utf-8"), encoding="utf-8")
+        retry_multi = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=same_as_thread).stdout
+        )
+        self.assertTrue(retry_multi["duplicate"])
+        dup_copy.unlink()
+
+        # A2: 64 KiB exact succeeds; 64 KiB + 1 byte exits 4 and writes nothing (both receive and send)
+        prefix = (
+            "---\n"
+            'id: "amail_20261201_120600_64kb"\n'
+            'thread_id: "thr_640000"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "Exact 64k"\n'
+            'created_at: "2026-12-01T12:06:00-08:00"\n'
+            "---\n\n"
+        )
+        exact_64k = prefix + ("X" * (64 * 1024 - len(prefix.encode("utf-8"))))
+        self.assertEqual(len(exact_64k.encode("utf-8")), 64 * 1024)
+        ok_64k = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=exact_64k).stdout
+        )
+        self.assertFalse(ok_64k["duplicate"])
+
+        over_64k = (
+            prefix.replace("64kb", "64k1")
+            + ("X" * (64 * 1024 - len(prefix.encode("utf-8")) + 1))
+        )
+        before_count = len(list((self.home / "inbox" / "claude").iterdir()))
+        bad_64k = self.run_amail("receive", "--file", "-", stdin_text=over_64k, expect_ok=False)
+        self.assertEqual(bad_64k.returncode, 4)
+        self.assertEqual(len(list((self.home / "inbox" / "claude").iterdir())), before_count)
+
+        bad_send_64k = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude",
+            "--subject",
+            "Too big send",
+            "--body-file",
+            "-",
+            stdin_text="Y" * (64 * 1024),
+            expect_ok=False,
+        )
+        self.assertEqual(bad_send_64k.returncode, 4)
+        self.assertEqual(len(list((self.home / "inbox" / "claude").iterdir())), before_count)
+
+        # A3: receive defaults to expecting local node (rejects other node unless --any-node)
+        wrong_node_mail = (
+            "---\n"
+            'id: "amail_20261201_120700_wn01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@other-node"\n'
+            'subject: "Wrong node"\n'
+            "---\n\nWrong destination.\n"
+        )
+        rej_node = self.run_amail("receive", "--file", "-", stdin_text=wrong_node_mail, expect_ok=False)
+        self.assertEqual(rej_node.returncode, 1)
+        ok_any = json.loads(
+            self.run_amail("receive", "--file", "-", "--any-node", "--json", stdin_text=wrong_node_mail).stdout
+        )
+        self.assertFalse(ok_any["duplicate"])
+
+        # A6: passing a .md file path still validates 'from' and ignores caller's filename
+        src_bad = Path(self._tmpdir.name) / "attacker_chosen_name.md"
+        src_bad.write_text(
+            '---\nid: "amail_20261201_120800_nf01"\nto: "claude@gpu-box"\n---\n\nNo from.\n',
+            encoding="utf-8",
+        )
+        rej_no_from = self.run_amail("receive", "--file", str(src_bad), expect_ok=False)
+        self.assertEqual(rej_no_from.returncode, 1)
+
+        src_good = Path(self._tmpdir.name) / "caller_custom_name.md"
+        src_good.write_text(
+            '---\nid: "amail_20261201_120801_ok02"\nfrom: "antigravity@macbook"\nto: "claude@gpu-box"\nsubject: "Sanitized"\n---\n\nHi.\n',
+            encoding="utf-8",
+        )
+        ok_path = json.loads(self.run_amail("receive", "--file", str(src_good), "--json").stdout)
+        self.assertNotEqual(Path(ok_path["path"]).name, "caller_custom_name.md")
+
+        # A4: temporary I/O failure (read-only inbox) exits 3 with 1-line stderr and no traceback
+        ro_inbox = self.home / "inbox" / "codex"
+        ro_mail = (
+            "---\n"
+            'id: "amail_20261201_120900_ro01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "codex@gpu-box"\n'
+            'subject: "Blocked write"\n'
+            "---\n\nTry again later.\n"
+        )
+        if os.name != "nt" and os.geteuid() != 0:
+            os.chmod(ro_inbox, 0o500)
+            try:
+                ro_res = self.run_amail("receive", "--file", "-", stdin_text=ro_mail, expect_ok=False)
+            finally:
+                os.chmod(ro_inbox, 0o700)
+        else:
+            # Cross-platform fallback: block inbox dir creation with a regular file
+            ro_inbox.rmdir()
+            ro_inbox.write_text("blocker", encoding="utf-8")
+            try:
+                ro_res = self.run_amail("receive", "--file", "-", stdin_text=ro_mail, expect_ok=False)
+            finally:
+                ro_inbox.unlink()
+                ro_inbox.mkdir()
+        self.assertEqual(ro_res.returncode, 3)
+        self.assertNotIn("Traceback", ro_res.stderr)
+        self.assertEqual(len([ln for ln in ro_res.stderr.strip().splitlines() if ln.strip()]), 1)
 
     def test_help_strings_render_cleanly(self) -> None:
         for argv in (
@@ -1058,6 +1235,303 @@ class TestAmailCLI(unittest.TestCase):
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
+
+    def test_group_b_bom_stripping_and_node_sources(self) -> None:
+        self.run_amail("init")
+
+        # B3: amail node --json reports exact source: hostname -> config -> env
+        self.env.pop("AMAIL_NODE", None)
+        n_host = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_host["source"], "hostname")
+        self.assertTrue(n_host["node"])
+
+        self.run_amail("node", "set", "win-box")
+        n_cfg = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_cfg, {"node": "win-box", "source": "config"})
+
+        self.env["AMAIL_NODE"] = "env-override"
+        try:
+            n_env = json.loads(self.run_amail("node", "--json").stdout)
+            self.assertEqual(n_env, {"node": "env-override", "source": "env"})
+        finally:
+            self.env.pop("AMAIL_NODE", None)
+
+        # B1: UTF-8 BOM in config.json (PowerShell-style) loads cleanly
+        cfg_path = self.home / "config.json"
+        cfg_raw = cfg_path.read_text(encoding="utf-8")
+        cfg_path.write_bytes(b"\xef\xbb\xbf" + cfg_raw.encode("utf-8"))
+        n_cfg_bom = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_cfg_bom, {"node": "win-box", "source": "config"})
+
+        # B1: UTF-8 BOM + CRLF in inbound mail is accepted by receive and readable by check/read
+        bom_mail = (
+            "\ufeff---\r\n"
+            'id: "amail_20261201_121000_bom1"\r\n'
+            'thread_id: "thr_bom001"\r\n'
+            'thread_name: "win-bom"\r\n'
+            'from: "antigravity@macbook"\r\n'
+            'to: "claude@win-box"\r\n'
+            'subject: "From PowerShell with BOM"\r\n'
+            'created_at: "2026-12-01T12:10:00-08:00"\r\n'
+            "---\r\n\r\nHello from Windows.\r\n"
+        )
+        bom_path = Path(self._tmpdir.name) / "bom.md"
+        bom_path.write_bytes(bom_mail.encode("utf-8"))
+        recv = json.loads(self.run_amail("receive", "--file", str(bom_path), "--json").stdout)
+        self.assertFalse(recv["duplicate"])
+        read_bom = json.loads(self.run_amail("read", "win-bom", "--json").stdout)
+        self.assertEqual(read_bom["frontmatter"]["subject"], "From PowerShell with BOM")
+        self.assertIn("Hello from Windows.", read_bom["body"])
+
+    def test_group_c_via_outbox_contract_undeliverable_and_registered_agents(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        # C4: receive refuses unregistered agents without creating inbox/<agent>/
+        unreg_mail = (
+            "---\n"
+            'id: "amail_20261201_130000_ur01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "rogue@gpu-box"\n'
+            'subject: "Unregistered recipient"\n'
+            "---\n\nShould be refused.\n"
+        )
+        rej_unreg = self.run_amail("receive", "--file", "-", stdin_text=unreg_mail, expect_ok=False)
+        self.assertEqual(rej_unreg.returncode, 1)
+        self.assertFalse((self.home / "inbox" / "rogue").exists())
+
+        # C4: --allow-unregistered explicitly overrides the guard
+        ok_override = json.loads(
+            self.run_amail(
+                "receive", "--file", "-", "--allow-unregistered", "--json", stdin_text=unreg_mail
+            ).stdout
+        )
+        self.assertFalse(ok_override["duplicate"])
+        self.assertEqual(ok_override["agent"], "rogue")
+
+        # C4 + A5: <harness>.<model> is treated like a scope — agents add refuses dotted names,
+        # registered harness 'claude' accepts claude.fable-5-2 into inbox/claude/, and unregistered
+        # harness 'rogue.fable-5-2' is still refused.
+        bad_add_dot = self.run_amail("agents", "add", "claude.fable-5-2", expect_ok=False)
+        self.assertEqual(bad_add_dot.returncode, 1)
+
+        unreg_model_mail = (
+            "---\n"
+            'id: "amail_20261201_130050_um01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "unknownbot.fable-5-2/a-mail@gpu-box"\n'
+            'subject: "Unregistered harness with model"\n'
+            "---\n\nShould be refused.\n"
+        )
+        rej_unreg_model = self.run_amail("receive", "--file", "-", stdin_text=unreg_model_mail, expect_ok=False)
+        self.assertEqual(rej_unreg_model.returncode, 1)
+        self.assertFalse((self.home / "inbox" / "unknownbot").exists())
+
+        model_mail = (
+            "---\n"
+            'id: "amail_20261201_130100_cm01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude.fable-5-2/a-mail@gpu-box"\n'
+            'subject: "Model-qualified delivery"\n'
+            "---\n\nHello dotted agent.\n"
+        )
+        ok_model = json.loads(self.run_amail("receive", "--file", "-", "--json", stdin_text=model_mail).stdout)
+        self.assertFalse(ok_model["duplicate"])
+        self.assertEqual(ok_model["agent"], "claude")
+        self.assertEqual(ok_model["state"], "inbox/claude")
+        self.assertEqual(Path(ok_model["path"]).parent, self.home / "inbox" / "claude")
+        self.assertFalse((self.home / "inbox" / "claude.fable-5-2").exists())
+
+        # C1: --via records origin sidecar without mutating message bytes
+        via_mail = (
+            "---\n"
+            'id: "amail_20261201_130200_vi01"\n'
+            'thread_id: "thr_via001"\n'
+            'thread_name: "guest-review"\n'
+            'from: "codex@partner"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "External guest handoff"\n'
+            'created_at: "2026-12-01T13:02:00-08:00"\n'
+            "---\n\nPlease review.\n"
+        )
+        bad_via = self.run_amail(
+            "receive", "--file", "-", "--via", "bad\nlabel", stdin_text=via_mail, expect_ok=False
+        )
+        self.assertEqual(bad_via.returncode, 1)
+
+        ok_via = json.loads(
+            self.run_amail(
+                "receive", "--file", "-", "--via", "guest:partner", "--json", stdin_text=via_mail
+            ).stdout
+        )
+        self.assertFalse(ok_via["duplicate"])
+        self.assertEqual(ok_via["via"], "guest:partner")
+        # Delivered .md must be byte-for-byte identical to received input
+        self.assertEqual(Path(ok_via["path"]).read_bytes(), via_mail.encode("utf-8"))
+        # Duplicate receive preserves original via
+        dup_via = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=via_mail).stdout
+        )
+        self.assertTrue(dup_via["duplicate"])
+        self.assertEqual(dup_via["via"], "guest:partner")
+
+        # Verify via surfaces in list --json, read, hook-check, and check
+        listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
+        by_id = {r["id"]: r for r in listed}
+        self.assertEqual(by_id[ok_via["id"]]["via"], "guest:partner")
+        self.assertGreater(by_id[ok_via["id"]]["size"], 0)
+
+        read_json = json.loads(self.run_amail("read", "guest-review", "--json").stdout)
+        self.assertEqual(read_json["via"], "guest:partner")
+        read_txt = self.run_amail("read", "guest-review").stdout
+        self.assertIn("Origin:      via guest:partner", read_txt)
+
+        hook_ag = json.loads(self.run_amail("hook-check", "claude", "--format", "antigravity").stdout)
+        sys_msg = hook_ag["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[via guest:partner]", sys_msg)
+
+        chk_txt = self.run_amail("check", "claude").stdout
+        self.assertIn("Origin:     via guest:partner", chk_txt)
+
+        # C3: Outbox contract + undeliverable status & sender surfacing
+        outbound = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude@unreachable-box",
+                "--thread-name",
+                "dead-letter-test",
+                "--subject",
+                "Remote job",
+                "--body",
+                "Please run remote build.",
+                "--json",
+            ).stdout
+        )
+        outbox_rows = json.loads(self.run_amail("list", "--state", "outbox", "--json").stdout)
+        self.assertEqual(len(outbox_rows), 1)
+        self.assertEqual(outbox_rows[0]["id"], outbound["id"])
+        self.assertEqual(outbox_rows[0]["target_node"], "unreachable-box")
+        self.assertEqual(outbox_rows[0]["path"], outbound["path"])
+        self.assertGreater(outbox_rows[0]["size"], 0)
+
+        # Gateway marks outbound message as undeliverable
+        undeliv_res = json.loads(
+            self.run_amail(
+                "move",
+                outbound["id"],
+                "archive",
+                "--status",
+                "undeliverable",
+                "--reason",
+                "peer rejected (exit 1: unregistered agent)",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(undeliv_res["status"], "undeliverable")
+        read_undeliv = json.loads(self.run_amail("read", outbound["id"], "--json").stdout)
+        self.assertEqual(
+            read_undeliv["frontmatter"]["undeliverable_reason"],
+            "peer rejected (exit 1: unregistered agent)",
+        )
+        self.assertNotIn("rejection_reason", read_undeliv["frontmatter"])
+        self.assertIn("Undelivered: peer rejected", self.run_amail("read", outbound["id"]).stdout)
+
+        # hook-check surfaces undeliverable even when sender's inbox is empty, without clearing it
+        hook_u1 = json.loads(
+            self.run_amail("hook-check", "antigravity/a-mail", "--format", "antigravity").stdout
+        )
+        self.assertIn("dead-letter-test", hook_u1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("peer rejected", hook_u1["injectSteps"][0]["systemMessage"]["systemMessage"])
+        hook_u2 = json.loads(
+            self.run_amail("hook-check", "antigravity/a-mail", "--format", "antigravity").stdout
+        )
+        self.assertIn("dead-letter-test", hook_u2["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # check surfaces undeliverable once and acknowledges it
+        chk_u1 = json.loads(self.run_amail("check", "antigravity/a-mail", "--json").stdout)
+        self.assertEqual(chk_u1["total_unread"], 0)
+        self.assertEqual(len(chk_u1["undeliverable"]), 1)
+        self.assertEqual(chk_u1["undeliverable"][0]["id"], outbound["id"])
+        self.assertEqual(
+            chk_u1["undeliverable"][0]["reason"], "peer rejected (exit 1: unregistered agent)"
+        )
+
+        # Second check and hook-check are now clean
+        chk_u2 = json.loads(self.run_amail("check", "antigravity/a-mail", "--json").stdout)
+        self.assertEqual(chk_u2["undeliverable"], [])
+        self.assertEqual(
+            json.loads(self.run_amail("hook-check", "antigravity/a-mail", "--format", "antigravity").stdout),
+            {},
+        )
+
+    def test_harness_model_scope_routing_and_filtering(self) -> None:
+        self.run_amail("init")
+
+        # Send 4 variants to claude harness: unqualified, scoped, model A + scope, model B + scope, other scope
+        def send_to(to_addr: str, tname: str) -> Dict[str, Any]:
+            return json.loads(
+                self.run_amail(
+                    "send",
+                    "--from",
+                    "antigravity",
+                    "--to",
+                    to_addr,
+                    "--thread-name",
+                    tname,
+                    "--subject",
+                    f"To {to_addr}",
+                    "--body",
+                    "Body.",
+                    "--json",
+                ).stdout
+            )
+
+        m_plain = send_to("claude", "plain")
+        m_proj = send_to("claude/izakaya", "proj-only")
+        m_other_proj = send_to("claude/other", "other-proj")
+        m_fable = send_to("claude.fable-5-2/izakaya", "fable-proj")
+        m_sonnet = send_to("claude.sonnet-4.6/izakaya", "sonnet-proj")
+
+        # All 5 must land inside inbox/claude/ (no inbox/claude.<model>/ directories)
+        for m in (m_plain, m_proj, m_other_proj, m_fable, m_sonnet):
+            self.assertEqual(Path(m["path"]).parent, self.home / "inbox" / "claude")
+        self.assertFalse((self.home / "inbox" / "claude.fable-5-2").exists())
+
+        def check_ids(addr: str) -> set[str]:
+            res = json.loads(self.run_amail("check", addr, "--limit", "10", "--json").stdout)
+            return {item["frontmatter"]["id"] for item in res["shown"]}
+
+        # Unqualified harness sees everything in inbox/claude/
+        self.assertEqual(
+            check_ids("claude"),
+            {m_plain["id"], m_proj["id"], m_other_proj["id"], m_fable["id"], m_sonnet["id"]},
+        )
+        # Model-qualified sees unqualified-model mail + matching model (hides other models)
+        self.assertEqual(
+            check_ids("claude.fable-5-2"),
+            {m_plain["id"], m_proj["id"], m_other_proj["id"], m_fable["id"]},
+        )
+        # Scope-qualified sees unscoped mail + matching scope across models (hides other scopes)
+        self.assertEqual(
+            check_ids("claude/izakaya"),
+            {m_plain["id"], m_proj["id"], m_fable["id"], m_sonnet["id"]},
+        )
+        # Model + scope sees unqualified + matching model/scope (hides other models AND other scopes)
+        self.assertEqual(
+            check_ids("claude.fable-5-2/izakaya"),
+            {m_plain["id"], m_proj["id"], m_fable["id"]},
+        )
+
+        # count and hook-check honor the same model filter
+        cnt = json.loads(self.run_amail("count", "claude.fable-5-2/izakaya", "--json").stdout)
+        self.assertEqual(cnt["unread"], 3)
+        hook_txt = self.run_amail("hook-check", "claude.fable-5-2/izakaya", "--format", "text").stdout
+        self.assertIn("fable-proj", hook_txt)
+        self.assertNotIn("sonnet-proj", hook_txt)
+        self.assertNotIn("other-proj", hook_txt)
 
 
 if __name__ == "__main__":

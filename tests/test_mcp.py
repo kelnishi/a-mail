@@ -39,6 +39,7 @@ class TestAmailMCP(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             env=self.env,
             bufsize=1,
         )
@@ -205,6 +206,7 @@ class TestAmailMCP(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             cwd=str(sub_dir),
             env=env,
             bufsize=1,
@@ -280,6 +282,107 @@ class TestAmailMCP(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:
                 proc.stderr.close()
+
+    def test_mcp_group_c_via_outbox_and_undeliverable(self) -> None:
+        self.rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1.0"},
+            },
+        )
+        # Configure local node and deliver an inbound message with --via via CLI
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "node", "set", "gpu-box"],
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        raw_mail = (
+            "---\n"
+            'id: "amail_20261201_131000_mc01"\n'
+            'thread_id: "thr_mcpc01"\n'
+            'thread_name: "mcp-via"\n'
+            'from: "codex@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "MCP origin check"\n'
+            "---\n\nCheck origin.\n"
+        )
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "receive", "--file", "-", "--via", "gateway:macbook"],
+            input=raw_mail,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # MCP read and check surface via
+        read_res = self.call_tool("amail_read", {"id": "mcp-via"})
+        self.assertEqual(read_res["via"], "gateway:macbook")
+        chk_res = self.call_tool("amail_check", {"agent": "claude"})
+        self.assertEqual(chk_res["shown"][0]["via"], "gateway:macbook")
+
+        # Outbox send -> list outbox -> move undeliverable -> sender check surfaces once
+        out_res = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude@remote-box",
+                "thread_name": "mcp-dead-letter",
+                "subject": "Remote MCP send",
+                "body": "Hello remote.",
+            },
+        )
+        outbox = self.call_tool("amail_list", {"state": "outbox"})
+        self.assertEqual(outbox["count"], 1)
+        self.assertEqual(outbox["messages"][0]["target_node"], "remote-box")
+        self.assertGreater(outbox["messages"][0]["size"], 0)
+
+        mv = self.call_tool(
+            "amail_move",
+            {
+                "id": out_res["id"],
+                "destination": "archive",
+                "status": "undeliverable",
+                "reason": "no route to host",
+            },
+        )
+        self.assertEqual(mv["status"], "undeliverable")
+
+        u_chk1 = self.call_tool("amail_check", {"agent": "antigravity"})
+        self.assertEqual(len(u_chk1["undeliverable"]), 1)
+        self.assertEqual(u_chk1["undeliverable"][0]["reason"], "no route to host")
+        u_chk2 = self.call_tool("amail_check", {"agent": "antigravity"})
+        self.assertEqual(u_chk2["undeliverable"], [])
+
+        # Model-qualified <harness>.<model> routes into inbox/<harness>/ and filters like a scope
+        self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude.fable-5-2/a-mail",
+                "thread_name": "mcp-fable",
+                "subject": "For Fable",
+                "body": "Model scoped.",
+            },
+        )
+        self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude.other-1/a-mail",
+                "thread_name": "mcp-other",
+                "subject": "For Other",
+                "body": "Other model.",
+            },
+        )
+        chk_fable = self.call_tool("amail_check", {"agent": "claude.fable-5-2/a-mail"})
+        fable_threads = {item["frontmatter"]["thread_name"] for item in chk_fable["shown"]}
+        self.assertIn("mcp-via", fable_threads)
+        self.assertIn("mcp-fable", fable_threads)
+        self.assertNotIn("mcp-other", fable_threads)
 
 
 if __name__ == "__main__":
