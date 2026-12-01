@@ -28,7 +28,7 @@ SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
-VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded")
+VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
 
@@ -48,6 +48,7 @@ FRONTMATTER_KEY_ORDER = (
     "status",
     "archived_at",
     "rejection_reason",
+    "undeliverable_reason",
 )
 
 
@@ -379,6 +380,109 @@ def save_config(home: Path, cfg: Dict[str, Any]) -> None:
     atomic_write_text(home / "config.json", json.dumps(cfg, indent=2) + "\n")
 
 
+def validate_via_label(label: str) -> str:
+    cleaned = label.strip()
+    if not cleaned or len(cleaned) > 120 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise AmailError(
+            f"Invalid --via label {label!r}. Must be 1-120 printable characters (no newlines/control chars)."
+        )
+    return cleaned
+
+
+def _load_state_json(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+        if raw.startswith("\ufeff"):
+            raw = raw[1:]
+        loaded = json.loads(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def load_origins(home: Path) -> Dict[str, Dict[str, Any]]:
+    return _load_state_json(home / "state" / "origins.json")
+
+
+def get_message_via(home: Path, msg_id: Any, origins: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[str]:
+    key = str(msg_id or "").strip()
+    if not key:
+        return None
+    table = origins if origins is not None else load_origins(home)
+    entry = table.get(key)
+    if isinstance(entry, dict) and entry.get("via"):
+        return str(entry["via"])
+    return None
+
+
+def record_message_via(home: Path, msg_id: str, via: str) -> None:
+    origins_path = home / "state" / "origins.json"
+    table = load_origins(home)
+    table[msg_id] = {
+        "via": via,
+        "received_at": format_iso_timestamp(now_local()),
+    }
+    atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
+
+
+def load_undeliverable(home: Path) -> Dict[str, Dict[str, Any]]:
+    return _load_state_json(home / "state" / "undeliverable.json")
+
+
+def record_undeliverable(
+    home: Path,
+    msg_id: str,
+    meta: Dict[str, Any],
+    reason: Optional[str],
+    archived_path: Path,
+) -> None:
+    path = home / "state" / "undeliverable.json"
+    table = load_undeliverable(home)
+    table[msg_id] = {
+        "id": msg_id,
+        "from": str(meta.get("from") or ""),
+        "to": str(meta.get("to") or ""),
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "subject": str(meta.get("subject") or "(no subject)"),
+        "reason": reason or "Marked undeliverable by transport",
+        "archived_path": str(archived_path),
+        "recorded_at": format_iso_timestamp(now_local()),
+        "acknowledged": False,
+    }
+    atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+
+
+def get_undeliverable_for_sender(
+    home: Path,
+    agent: str,
+    scope: Optional[str] = None,
+    acknowledge: bool = False,
+) -> List[Dict[str, Any]]:
+    table = load_undeliverable(home)
+    matched: List[Dict[str, Any]] = []
+    changed = False
+    for msg_id, entry in table.items():
+        if not isinstance(entry, dict) or entry.get("acknowledged"):
+            continue
+        sender_raw = str(entry.get("from") or "")
+        if bare_agent(sender_raw) != agent:
+            continue
+        sender_scope = address_scope(sender_raw)
+        if scope and sender_scope is not None and sender_scope != scope:
+            continue
+        matched.append(dict(entry))
+        if acknowledge:
+            entry["acknowledged"] = True
+            changed = True
+    if acknowledge and changed:
+        atomic_write_text(home / "state" / "undeliverable.json", json.dumps(table, indent=2) + "\n")
+    matched.sort(key=lambda r: str(r.get("recorded_at") or ""))
+    return matched
+
+
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
     agent_list = [validate_agent_name(a) for a in (agents or list(DEFAULT_AGENTS))]
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -665,6 +769,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     state = args.state
 
     files = iter_state_files(home, state=state, agent=agent)
+    origins = load_origins(home)
     current = now_local()
     rows: List[Dict[str, Any]] = []
 
@@ -684,20 +789,33 @@ def cmd_list(args: argparse.Namespace) -> int:
             if not (to_match or from_match):
                 continue
         created_dt = parse_created_at(meta, path)
+        msg_id = meta.get("id") or path.stem
+        target_node: Optional[str] = None
+        if state_label.startswith("outbox/"):
+            target_node = state_label.split("/", 1)[1]
+        elif meta.get("to") and "@" in str(meta.get("to")):
+            target_node = str(meta.get("to")).rsplit("@", 1)[1].strip().lower() or None
+        try:
+            size_bytes = path.stat().st_size
+        except OSError:
+            size_bytes = 0
         rows.append(
             {
-                "id": meta.get("id") or path.stem,
+                "id": msg_id,
                 "thread_id": meta.get("thread_id"),
                 "thread_name": meta.get("thread_name"),
                 "in_reply_to": meta.get("in_reply_to"),
                 "from": meta.get("from") or "unknown",
                 "to": meta.get("to") or "unknown",
+                "target_node": target_node,
+                "via": get_message_via(home, msg_id, origins=origins),
                 "priority": meta.get("priority") or "normal",
                 "subject": meta.get("subject") or "(no subject)",
                 "created_at": meta.get("created_at") or format_iso_timestamp(created_dt),
                 "age": format_age(created_dt, ref=current),
                 "state": state_label,
                 "status": meta.get("status"),
+                "size": size_bytes,
                 "path": str(path),
                 "_sort_ts": created_dt.timestamp(),
             }
@@ -746,11 +864,13 @@ def cmd_read(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     state_label, path, meta, body = find_message(home, args.id)
     created_dt = parse_created_at(meta, path)
+    via = get_message_via(home, meta.get("id"))
 
     payload = {
         "state": state_label,
         "path": str(path),
         "age": format_age(created_dt),
+        "via": via,
         "frontmatter": meta,
     }
     if not args.headers_only:
@@ -770,6 +890,8 @@ def cmd_read(args: argparse.Namespace) -> int:
     print(f"From:        {meta.get('from')}")
     print(f"To:          {meta.get('to')}")
     print(f"Reply-To:    {meta.get('reply_to')}")
+    if via:
+        print(f"Origin:      via {via}")
     print(f"Priority:    {meta.get('priority', 'normal')}")
     print(f"Created-At:  {meta.get('created_at')} ({format_age(created_dt)} ago)")
     print(f"Subject:     {meta.get('subject')}")
@@ -781,6 +903,8 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(f"Status:      {meta.get('status')}")
     if meta.get("rejection_reason"):
         print(f"Rejection:   {meta.get('rejection_reason')}")
+    if meta.get("undeliverable_reason"):
+        print(f"Undelivered: {meta.get('undeliverable_reason')}")
 
     if not args.headers_only:
         print("\n" + wrap_untrusted_body(body))
@@ -1002,6 +1126,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     agent, scope, _ = parse_address(args.agent, field="agent")
     display_addr = format_address(agent, scope)
     files = iter_state_files(home, state="inbox", agent=agent)
+    origins = load_origins(home)
     current = now_local()
 
     entries: List[Dict[str, Any]] = []
@@ -1018,6 +1143,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                 "state": state_label,
                 "path": str(path),
                 "age": format_age(created_dt, ref=current),
+                "via": get_message_via(home, meta.get("id"), origins=origins),
                 "frontmatter": meta,
                 "body": body,
                 "_sort_ts": created_dt.timestamp(),
@@ -1027,6 +1153,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     entries.sort(key=lambda e: e["_sort_ts"])
     for e in entries:
         e.pop("_sort_ts", None)
+
+    undeliverable = get_undeliverable_for_sender(home, agent, scope=scope, acknowledge=True)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -1046,36 +1174,48 @@ def cmd_check(args: argparse.Namespace) -> int:
                     "total_unread": len(entries),
                     "shown": out,
                     "omitted": len(remaining),
+                    "undeliverable": undeliverable,
                 },
                 indent=2,
             )
         )
         return 0
 
-    if not entries:
+    if not entries and not undeliverable:
         print(f"Inbox for {display_addr} is empty.")
         return 0
 
-    plural = "message" if len(entries) == 1 else "messages"
-    print(f"=== {len(entries)} unread {plural} for {display_addr} ===")
-    for idx, e in enumerate(shown, start=1):
-        meta = e["frontmatter"]
-        tname = meta.get("thread_name") or meta.get("thread_id") or "-"
-        print(f"\n[{idx}/{len(entries)}] {tname}  ({meta.get('id')} | {meta.get('thread_id')})")
-        print(f"From:       {meta.get('from')}  ->  To: {meta.get('to')}  (Reply-To: {meta.get('reply_to')})")
-        print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
-        print(f"Subject:    {meta.get('subject')}")
-        if meta.get("model"):
-            tok_part = f" | Tokens: {format_token_value(meta['tokens_total'])}" if meta.get("tokens_total") is not None else ""
-            print(f"Model:      {meta.get('model')}{tok_part}")
-        if not args.headers_only:
-            print(wrap_untrusted_body(e["body"]))
+    if entries:
+        plural = "message" if len(entries) == 1 else "messages"
+        print(f"=== {len(entries)} unread {plural} for {display_addr} ===")
+        for idx, e in enumerate(shown, start=1):
+            meta = e["frontmatter"]
+            tname = meta.get("thread_name") or meta.get("thread_id") or "-"
+            print(f"\n[{idx}/{len(entries)}] {tname}  ({meta.get('id')} | {meta.get('thread_id')})")
+            print(f"From:       {meta.get('from')}  ->  To: {meta.get('to')}  (Reply-To: {meta.get('reply_to')})")
+            if e.get("via"):
+                print(f"Origin:     via {e['via']}")
+            print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
+            print(f"Subject:    {meta.get('subject')}")
+            if meta.get("model"):
+                tok_part = f" | Tokens: {format_token_value(meta['tokens_total'])}" if meta.get("tokens_total") is not None else ""
+                print(f"Model:      {meta.get('model')}{tok_part}")
+            if not args.headers_only:
+                print(wrap_untrusted_body(e["body"]))
 
-    if remaining:
-        print(f"\n... +{len(remaining)} more unread message(s) omitted (use --limit {len(entries)} or `amail list {agent}`):")
-        for e in remaining:
-            m = e["frontmatter"]
-            print(f"  - {m.get('id')}  [{m.get('thread_name') or m.get('thread_id')}]  from {m.get('from')}: {m.get('subject')}")
+        if remaining:
+            print(f"\n... +{len(remaining)} more unread message(s) omitted (use --limit {len(entries)} or `amail list {agent}`):")
+            for e in remaining:
+                m = e["frontmatter"]
+                print(f"  - {m.get('id')}  [{m.get('thread_name') or m.get('thread_id')}]  from {m.get('from')}: {m.get('subject')}")
+    else:
+        print(f"Inbox for {display_addr} is empty.")
+
+    if undeliverable:
+        print(f"\n=== {len(undeliverable)} undeliverable outbound message(s) ===")
+        for u in undeliverable:
+            tlabel = u.get("thread_name") or u.get("id")
+            print(f"  - [{tlabel}] ({u['id']}) to {u['to']}: {u['subject']} — reason: {u['reason']}")
     return 0
 
 
@@ -1210,6 +1350,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
     if args.any_node and args.expected_node:
         raise AmailError("Cannot combine --any-node with --expected-node.")
+    via = validate_via_label(args.via) if args.via else None
     if not args.any_node:
         expected_node = (
             validate_node_name(args.expected_node, field="expected-node")
@@ -1221,6 +1362,13 @@ def cmd_receive(args: argparse.Namespace) -> int:
                 f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
             )
 
+    registered_agents = set((cfg.get("agents") or {}).keys())
+    if not args.allow_unregistered and to_agent not in registered_agents:
+        raise AmailError(
+            f"Inbound message addressed to unregistered agent {to_agent!r}. "
+            f"Register it via 'amail agents add {to_agent}' or pass --allow-unregistered."
+        )
+
     # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate).
     id_matches = find_messages_by_id(home, msg_id)
     if id_matches:
@@ -1231,6 +1379,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
             "state": existing_state,
             "agent": to_agent,
             "node": local_node,
+            "via": get_message_via(home, msg_id),
             "path": str(existing_path),
         }
         if args.json:
@@ -1262,6 +1411,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
     try:
         atomic_write_text(target, raw_content)
+        if via:
+            record_message_via(home, msg_id, via)
     except OSError as exc:
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
     result = {
@@ -1270,6 +1421,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
         "state": f"inbox/{to_agent}",
         "agent": to_agent,
         "node": local_node,
+        "via": via,
         "path": str(target),
     }
     if args.json:
@@ -1350,14 +1502,26 @@ def _move_core(
         dest_path = dest_dir / source_path.name
 
         if status or reason:
-            meta["status"] = status or ("rejected" if reason else "completed")
+            resolved_status = status or ("rejected" if reason else "completed")
+            meta["status"] = resolved_status
             meta["archived_at"] = format_iso_timestamp(now_local())
             if reason:
-                meta["rejection_reason"] = reason
+                if resolved_status == "undeliverable":
+                    meta["undeliverable_reason"] = reason
+                else:
+                    meta["rejection_reason"] = reason
             updated = render_message(meta, body)
             atomic_write_text(dest_path, updated)
             if dest_path.resolve() != source_path.resolve() and source_path.exists():
                 source_path.unlink()
+            if resolved_status == "undeliverable":
+                record_undeliverable(
+                    home,
+                    str(meta.get("id") or source_path.stem),
+                    meta,
+                    reason,
+                    dest_path,
+                )
         else:
             if dest_path.resolve() != source_path.resolve():
                 os.replace(source_path, dest_path)
@@ -1437,6 +1601,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
 
 def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None) -> List[Dict[str, Any]]:
     files = iter_state_files(home, state="inbox", agent=agent)
+    origins = load_origins(home)
     current = now_local()
     rows: List[Dict[str, Any]] = []
     for _, path in files:
@@ -1447,12 +1612,14 @@ def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None)
         if not matches_inbox_filter(meta, scope):
             continue
         created_dt = parse_created_at(meta, path)
+        msg_id = str(meta.get("id") or path.stem)
         rows.append(
             {
-                "id": str(meta.get("id") or path.stem),
+                "id": msg_id,
                 "thread_name": str(meta.get("thread_name") or ""),
                 "from": str(meta.get("from") or "unknown"),
                 "to": str(meta.get("to") or agent),
+                "via": get_message_via(home, msg_id, origins=origins),
                 "priority": str(meta.get("priority") or "normal"),
                 "subject": str(meta.get("subject") or "(no subject)"),
                 "age": format_age(created_dt, ref=current),
@@ -1494,42 +1661,72 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     agent, scope, _ = parse_address(args.agent, field="agent")
     display_addr = format_address(agent, scope)
     rows = _collect_unread_headers(home, agent, scope=scope)
+    undeliverable = get_undeliverable_for_sender(home, agent, scope=scope, acknowledge=False)
     fmt = args.format
 
-    if not rows:
+    if not rows and not undeliverable:
         if fmt == "antigravity":
             print("{}")
         return 0
 
-    count = len(rows)
-    plural = "message" if count == 1 else "messages"
-    previews: List[str] = []
-    md_items: List[str] = []
-    for r in rows[:5]:
-        subj = r["subject"]
-        if len(subj) > 70:
-            subj = subj[:67] + "..."
-        pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
-        tname = r.get("thread_name") or r["id"]
-        to_tag = f" -> {r['to']}" if address_scope(r.get("to")) else ""
-        previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{pri_tag}: \"{subj}\"")
-        md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{pri_tag}: *{subj}*")
-    if count > 5:
-        previews.append(f"(+{count - 5} more)")
-        md_items.append(f"(+{count - 5} more)")
+    system_parts: List[str] = []
+    user_parts: List[str] = []
 
-    header_summary = "; ".join(previews)
-    system_notice = (
-        f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{agent}/): "
-        f"{header_summary}. "
-        f"Briefly inform the user (including each thread name) and wait for their explicit "
-        f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
-    )
-    user_md = (
-        f"📬 **a-mail**: {count} unread {plural} for `{display_addr}` — "
-        + " · ".join(md_items)
-        + " *(run `/a-mail` or ask to check mail when ready)*"
-    )
+    if rows:
+        count = len(rows)
+        plural = "message" if count == 1 else "messages"
+        previews: List[str] = []
+        md_items: List[str] = []
+        for r in rows[:5]:
+            subj = r["subject"]
+            if len(subj) > 70:
+                subj = subj[:67] + "..."
+            pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
+            via_tag = f" [via {r['via']}]" if r.get("via") else ""
+            tname = r.get("thread_name") or r["id"]
+            to_tag = f" -> {r['to']}" if address_scope(r.get("to")) else ""
+            previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{via_tag}{pri_tag}: \"{subj}\"")
+            md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{via_tag}{pri_tag}: *{subj}*")
+        if count > 5:
+            previews.append(f"(+{count - 5} more)")
+            md_items.append(f"(+{count - 5} more)")
+
+        header_summary = "; ".join(previews)
+        system_parts.append(
+            f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{agent}/): "
+            f"{header_summary}. "
+            f"Briefly inform the user (including each thread name and origin if remote/guest) and wait for their explicit "
+            f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
+        )
+        user_parts.append(
+            f"📬 **a-mail**: {count} unread {plural} for `{display_addr}` — "
+            + " · ".join(md_items)
+            + " *(run `/a-mail` or ask to check mail when ready)*"
+        )
+
+    if undeliverable:
+        ucount = len(undeliverable)
+        uplural = "message" if ucount == 1 else "messages"
+        upreviews: List[str] = []
+        umd_items: List[str] = []
+        for u in undeliverable[:5]:
+            tlabel = u.get("thread_name") or u["id"]
+            upreviews.append(f"[{tlabel}] ({u['id']}) to {u['to']} (reason: {u['reason']})")
+            umd_items.append(f"`{tlabel}` to `{u['to']}` ({u['reason']})")
+        if ucount > 5:
+            upreviews.append(f"(+{ucount - 5} more)")
+            umd_items.append(f"(+{ucount - 5} more)")
+        system_parts.append(
+            f"[a-mail] {ucount} outbound {uplural} sent by {display_addr} could not be delivered: "
+            + "; ".join(upreviews)
+            + ". Inform the user and run /a-mail (or amail check) to inspect and clear this notice."
+        )
+        user_parts.append(
+            f"⚠️ **a-mail undeliverable**: {ucount} outbound {uplural} — " + " · ".join(umd_items)
+        )
+
+    system_notice = " ".join(system_parts)
+    user_md = "\n".join(user_parts)
 
     if fmt == "antigravity":
         payload = {
@@ -1715,9 +1912,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_move.add_argument(
         "--status",
         choices=VALID_ARCHIVE_STATUSES,
-        help="Archive status (completed or rejected).",
+        help="Archive status (completed, rejected, forwarded, or undeliverable).",
     )
-    p_move.add_argument("--reason", help="Rejection or archival note stored in frontmatter.")
+    p_move.add_argument("--reason", help="Rejection, undeliverable, or archival note stored in frontmatter.")
     p_move.add_argument("--json", action="store_true", help="Output JSON.")
     p_move.set_defaults(func=cmd_move)
 
@@ -1726,7 +1923,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agents.add_argument("--json", action="store_true", help="Output JSON.")
     agents_sub = p_agents.add_subparsers(dest="agents_cmd")
     p_agents_add = agents_sub.add_parser("add", help="Register a new agent and create its inbox.")
-    p_agents_add.add_argument("name", help="Agent ID (lowercase alphanumeric, hyphen, underscore).")
+    p_agents_add.add_argument("name", help="Agent ID (lowercase alphanumeric, hyphen, underscore, or dot).")
     p_agents_add.add_argument("--display-name", dest="display_name", help="Human-friendly name.")
     p_agents_add.add_argument("--skill-dir", dest="skill_dir", help="Optional skill symlink directory.")
     p_agents_add.add_argument("--json", action="store_true", help="Output JSON.")
@@ -1774,6 +1971,17 @@ def build_parser() -> argparse.ArgumentParser:
         dest="any_node",
         action="store_true",
         help="Accept mail regardless of destination @<node> (overrides default local-node check).",
+    )
+    p_recv.add_argument(
+        "--via",
+        dest="via",
+        help="Optional transport origin label stored in state/origins.json (e.g. 'gateway:peer-node' or 'guest:partner').",
+    )
+    p_recv.add_argument(
+        "--allow-unregistered",
+        dest="allow_unregistered",
+        action="store_true",
+        help="Allow delivery to an agent not yet registered in config.json.",
     )
     p_recv.add_argument("--json", action="store_true", help="Output JSON.")
     p_recv.set_defaults(func=cmd_receive)

@@ -7,9 +7,13 @@ All notable changes to **a-mail** are documented in this file.
 ### Breaking Changes
 - **`amail receive` exit codes**: Exit codes now distinguish permanent rejection (`1`), bad CLI arguments (`2`), temporary I/O failures safe to retry (`3`, single-line stderr with no traceback), and oversized messages (`4`, > 64 KiB).
 - **`amail receive` default node check**: `receive` now expects `to`'s `@<node>` to match the local node by default (previously accepted any `@<node>` unless `--expected-node` was passed). Pass `--any-node` to explicitly bypass the node check.
+- **`amail receive` registered agent guard**: `receive` now refuses inbound mail addressed to agents not registered in `config.json` (exit `1`, without creating `inbox/<agent>/`), unless `--allow-unregistered` is passed.
 - **64 KiB message ceiling**: Both `amail send` and `amail receive` now refuse messages exceeding `65536` UTF-8 bytes with exit code `4`.
 
 ### Added / Changed
+- **Origin provenance (`--via <label>`)**: `amail receive --via <label>` stores transport origin in `state/origins.json` while keeping the `.md` file untouched byte-for-byte; surfaced in `list --json`, `read`, `check`, `hook-check`, and MCP tools.
+- **Outbox & `undeliverable` contract**: `amail list --state outbox --json` now includes `target_node`, `via`, and `size`; `amail move <id> archive --status undeliverable --reason "..."` archives failed outbound mail with `undeliverable_reason` and surfaces the failure once to the original sender on their next `check` (and non-destructively in `hook-check`).
+- **Trust-boundary prompts in `SKILL.md`**: Approval summaries now show `Origin` (`local` vs `via gateway:...` / `via guest:...`), and outbound workflows warn the user in plain words before sending mail to another node or an external guest.
 - **ID-only duplicate detection** in `amail receive`: matches exact frontmatter `id` only (never `thread_name` or filename) and treats multiple existing matches as a duplicate.
 - **Canonical `<harness>.<model>` agent names**: dots are now allowed inside agent names (never leading, trailing, or doubled), supporting `<agent>/<project>@<node>`.
 - **Unconditional `from` validation & filename sanitization** in `amail receive`: always validates `from` and derives inbox filenames from validated frontmatter regardless of `--file` source.

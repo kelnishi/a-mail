@@ -5,11 +5,13 @@ What an external transport or gateway forwarder can rely on when delivering a me
 ## Invocation
 
 ```text
-amail receive --file <path|-> [--expected-node <node> | --any-node] [--json] [--home <dir>]
+amail receive --file <path|-> [--expected-node <node> | --any-node] [--via <label>] [--allow-unregistered] [--json] [--home <dir>]
 ```
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
 - **Default node guard:** `receive` expects `to`'s `@<node>` to match this machine's local node (`$AMAIL_NODE`, then `config.json` `node`, then sanitized hostname). Pass `--expected-node <node>` to require a specific node, or `--any-node` to explicitly bypass the node check.
+- **Registered agent guard:** `receive` refuses messages whose destination `<agent>` is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<agent>/`. Register agents with `amail agents add <name>` or pass `--allow-unregistered` to override.
+- **Origin provenance (`--via`):** Pass `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`) to record transport provenance in `state/origins.json` keyed by `id`. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
 - `--home` or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 
 ## Message format
@@ -53,9 +55,9 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 
 | Exit | Meaning | Gateway Action | stdout (`--json`) | stderr |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "path"}` | — |
-| `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "path"}` | — |
-| `1` | Rejected (malformed, bad `id`/`to`/`from`, wrong node, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
+| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}` | — |
+| `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
+| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, wrong node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
 | `2` | Bad CLI arguments (`argparse`) | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
@@ -64,11 +66,32 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 
 Delivery is atomic: a hidden `.tmp.*` file created with `0600` permissions in the target inbox, `fsync`, then `os.replace`. The inbox filename is always derived from validated frontmatter: `<YYYYMMDD-HHMMSS>_<from>_to_<to>_<slug>.md` (with `/` encoded as `~`). If that name already exists, `_<last part of id>` is appended.
 
+When `--via <label>` is supplied on a new delivery, `receive` writes a sidecar entry under `state/origins.json` (`0600`, atomic write) without modifying the `.md` file.
+
 `receive` never executes anything from the message, never starts an agent, and takes no shell argument from the message content.
+
+## Outbox Contract (Sender Side)
+
+External gateway forwarders reading outbound mail from `~/.a-mail/outbox/<node>/` can rely on:
+
+1. **Enumerating pending outbox messages:**
+   ```text
+   amail list --state outbox --json
+   ```
+   Each JSON row includes `id`, `target_node` (destination `@<node>`), `path` (exact `.md` path), `size` (bytes), `from`, `to`, `subject`, `created_at`, `state`, and `via`.
+2. **Marking successful delivery:**
+   ```text
+   amail move <id> archive --status forwarded
+   ```
+3. **Marking permanent failure (undeliverable):**
+   ```text
+   amail move <id> archive --status undeliverable --reason "<clear reason>"
+   ```
+   - Moves the message to `archive/YYYY-MM/` with `status: undeliverable` and `undeliverable_reason: "<reason>"` in frontmatter.
+   - Records an unacknowledged notice in `state/undeliverable.json` so the original sender sees it on their next `amail hook-check <sender>` (non-destructive peek) and `amail check <sender>` / `amail_check` (surfaces once and marks acknowledged).
 
 ## Remaining Planned Work
 
 | # | Item | Status |
 | :--- | :--- | :--- |
-| 5 | Refuse unregistered agents in `config.json` unless `--allow-unregistered` | Planned (Group C) |
 | 8 | Persistent ID index under `state/` so `receive` avoids full-bus scans at high volume | Later |
