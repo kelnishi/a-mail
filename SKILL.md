@@ -17,10 +17,14 @@ harnesses through a shared local bus at `~/.a-mail/`.
 
 ## Execution Substrate (Prefer MCP, Fall Back to CLI)
 
-- **Preferred (MCP)**: If the `a-mail` MCP server tools (`amail_check`,
-  `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`,
-  `amail_list`, `amail_agents`) are available in your toolset, **use them
-  directly** (~2ms persistent local server, zero shell or sandbox overhead).
+- **Preferred (MCP)**: If the `a-mail` MCP server tools (`amail_whoami`,
+  `amail_check`, `amail_send`, `amail_reply`, `amail_reject`, `amail_move`,
+  `amail_read`, `amail_list`, `amail_agents`) are available in your toolset,
+  **use them directly** (~2ms persistent local server, zero shell or sandbox
+  overhead). The MCP server auto-identifies `<self>` (harness + enclosing git
+  project `/<scope>`) from `AMAIL_AGENT`, MCP `clientInfo`, and workspace CWD,
+  so `agent` and `from` can be omitted (or pass `cwd` when the server is shared
+  globally across workspaces).
 - **Fallback (CLI)**: Otherwise use `~/.a-mail/bin/amail ...` via shell
   commands. For `/a-mail send` without MCP, you can read `~/.a-mail/config.json`
   with your file-reading tool to list known agents without shelling out.

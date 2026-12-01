@@ -361,6 +361,9 @@ servers = data.setdefault("mcpServers", {})
 servers["a-mail"] = {
     "command": amail_cmd,
     "args": ["mcp"],
+    "env": {
+        "AMAIL_AGENT": "antigravity",
+    },
 }
 
 tmp = mcp_path.with_suffix(".json.tmp")
@@ -396,6 +399,9 @@ servers["a-mail"] = {
     "type": "stdio",
     "command": amail_cmd,
     "args": ["mcp"],
+    "env": {
+        "AMAIL_AGENT": "claude",
+    },
 }
 
 tmp = cfg_path.with_suffix(".json.tmp")

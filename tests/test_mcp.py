@@ -188,6 +188,98 @@ class TestAmailMCP(unittest.TestCase):
         # Server is still alive and responds to ping
         self.assertEqual(self.rpc("ping")["result"], {})
 
+    def test_mcp_auto_self_identification_from_client_and_git_repo(self) -> None:
+        # Create a fake git repo 'izakaya' and launch a fresh MCP server with cwd inside it
+        repo_dir = (Path(self._tmpdir.name) / "izakaya").resolve()
+        (repo_dir / ".git").mkdir(parents=True)
+        sub_dir = repo_dir / "src" / "gateway"
+        sub_dir.mkdir(parents=True)
+
+        env = self.env.copy()
+        env.pop("AMAIL_AGENT", None)
+        env.pop("AMAIL_SCOPE", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(sub_dir),
+            env=env,
+            bufsize=1,
+        )
+        try:
+            def rpc_local(req_id: int, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+                req: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    req["params"] = params
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+
+            def call_local(req_id: int, tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+                r = rpc_local(req_id, "tools/call", {"name": tool, "arguments": args})
+                self.assertFalse(r["result"].get("isError"), f"{tool} failed: {r}")
+                return json.loads(r["result"]["content"][0]["text"])
+
+            # Initialize as Claude Code without AMAIL_AGENT env var
+            rpc_local(
+                1,
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "2.0"},
+                },
+            )
+
+            # amail_whoami should auto-identify as 'claude/izakaya' from clientInfo + .git root!
+            who = call_local(2, "amail_whoami", {})
+            self.assertEqual(who["address"], "claude/izakaya")
+            self.assertEqual(who["agent"], "claude")
+            self.assertEqual(who["scope"], "izakaya")
+            self.assertEqual(who["sources"]["agent"], "clientInfo:claude-code")
+            self.assertTrue(str(who["sources"]["scope"]).startswith("git_root:"))
+
+            # amail_send omitting 'from' auto-fills 'claude/izakaya'
+            sent = call_local(
+                3,
+                "amail_send",
+                {
+                    "to": "claude/izakaya",
+                    "thread_name": "self-id-check",
+                    "subject": "Self-identified send",
+                    "body": "Sent without passing from.",
+                },
+            )
+            self.assertEqual(sent["from"], "claude/izakaya")
+
+            # amail_check omitting 'agent' auto-checks 'claude/izakaya'
+            chk = call_local(4, "amail_check", {})
+            self.assertEqual(chk["agent"], "claude/izakaya")
+            self.assertEqual(chk["total_unread"], 1)
+
+            # amail_reply omitting 'from' auto-fills 'claude/izakaya'
+            rep = call_local(
+                5,
+                "amail_reply",
+                {
+                    "target": "self-id-check",
+                    "body": "Replied without passing from.",
+                },
+            )
+            self.assertEqual(rep["reply"]["from"], "claude/izakaya")
+            self.assertEqual(rep["reply"]["to"], "claude/izakaya")
+        finally:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()
