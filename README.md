@@ -171,6 +171,8 @@ python3 -m unittest discover -s tests -v
 bash tests/test_notify.sh
 ```
 
+> **CI note:** GitHub Actions runs the Python unit tests on `ubuntu-latest` and `windows-latest`, and runs `tests/test_notify.sh` on `ubuntu-latest` (which covers steps 1–5 and 7–8). Step 6 of `tests/test_notify.sh` (macOS LaunchAgent `.plist` validation) runs locally on macOS rather than in CI to avoid macOS runner billing multipliers.
+
 ---
 
 ## Contributing & Security

@@ -10,7 +10,7 @@ amail receive --file <path|-> [--expected-node <node> | --any-node] [--via <labe
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
 - **Default node guard:** `receive` expects `to`'s `@<node>` to match this machine's local node (`$AMAIL_NODE`, then `config.json` `node`, then sanitized hostname). Pass `--expected-node <node>` to require a specific node, or `--any-node` to explicitly bypass the node check.
-- **Registered agent guard:** `receive` refuses messages whose destination `<agent>` is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<agent>/`. Register agents with `amail agents add <name>` or pass `--allow-unregistered` to override.
+- **Registered agent guard:** `receive` refuses messages whose destination `<harness>` (the part before any `.<model>`, `/<project>`, or `@<node>`) is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<harness>/`. Register harnesses with `amail agents add <harness>` (dots are not allowed in registered harness names) or pass `--allow-unregistered` to override.
 - **Origin provenance (`--via`):** Pass `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`) to record transport provenance in `state/origins.json` keyed by `id`. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
 - `--home` or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 
@@ -35,11 +35,15 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 
 ### Address Patterns (lowercased before matching)
 
-Canonical format: `<agent>[/<project>][@<node>]`, where `<agent>` may be `<harness>` or `<harness>.<model>`.
+Canonical format: `<harness>[.<model>][/<project>][@<node>]`.
+
+- **`<harness>`** owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`.
+- **`.<model>`** is an optional preference filter within `inbox/<harness>/` (like `/<project>`): mail to `claude.fable-5-2/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, and `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail.
 
 | Part | Pattern | Extra Rules |
 | :--- | :--- | :--- |
-| `<agent>` | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` (allows `claude.fable-5-2`) |
+| `<harness>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | No dots (`agents add` enforces this) |
+| `<model>` *(after first `.`)* | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` (e.g. `fable-5-2`, `sonnet-4.6`) |
 | `<project>` (scope) | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
 | `<node>` | `^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
 

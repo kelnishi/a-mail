@@ -59,12 +59,13 @@ If `$AMAIL_AGENT` is set in the environment (including a scoped address like
 `claude/my-repo`), use that value. If you are running in another harness, check
 `~/.a-mail/bin/amail agents` or ask the user which agent ID to use.
 
-### Scoped & Federated Addressing (`<agent>[/<scope>][@<node>]`)
+### Scoped & Federated Addressing (`<harness>[.<model>][/<scope>][@<node>]`)
 
-- **Local harness**: `<agent>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<agent>/`.
-- **Scoped session (same machine)**: `<agent>/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<agent>/` with `to: "<agent>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
-- **Remote machine (via external gateway forwarder)**: `<agent>[/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
-- If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<agent>/`.
+- **Local harness**: `<harness>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<harness>/`.
+- **Model preference (optional)**: `<harness>.<model>` (e.g., `claude.fable-5-2`, `claude.sonnet-4.6/my-repo`) — behaves like a scope within `inbox/<harness>/`. It delivers to `~/.a-mail/inbox/<harness>/` with the full `to` preserved; `amail check claude` sees it, while `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail (hiding other models).
+- **Scoped session (same machine)**: `<harness>[.<model>]/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<harness>/` with `to: "<harness>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
+- **Remote machine (via external gateway forwarder)**: `<harness>[.<model>][/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude.fable-5-2/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
+- If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<harness>/`.
 
 ---
 

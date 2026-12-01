@@ -21,9 +21,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 VERSION = "0.2.0"
 
-# Canonical address format: <agent>[/<project>][@<node>]
-# <agent> may be <harness> or <harness>.<model> (dots allowed inside, never leading/trailing/doubled).
-AGENT_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
+# Canonical address format: <harness>[.<model>][/<project>][@<node>]
+# <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
+# <model> is an optional preference filter within that harness's inbox (like /<project>).
+HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
@@ -69,15 +71,40 @@ def get_amail_home(override: Optional[str] = None) -> Path:
     return Path(raw).expanduser().resolve()
 
 
-def validate_agent_name(name: str, field: str = "agent") -> str:
+def validate_harness_name(name: str, field: str = "agent") -> str:
     cleaned = name.strip().lower()
-    if not cleaned or ".." in cleaned or not AGENT_NAME_RE.match(cleaned):
+    if not cleaned or not HARNESS_NAME_RE.match(cleaned):
         raise AmailError(
-            f"Invalid {field} name {name!r}. "
-            "Must match ^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$ with no '..' "
-            "(supports <harness> or <harness>.<model>)."
+            f"Invalid {field} harness name {name!r}. "
+            "Must match ^[a-z0-9][a-z0-9_-]{0,31}$ (no dots; '.<model>' is a routing filter, not a separate agent)."
         )
     return cleaned
+
+
+def validate_model_name(name: str, field: str = "model") -> str:
+    cleaned = name.strip().lower()
+    if not cleaned or ".." in cleaned or not MODEL_NAME_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} name {name!r}. "
+            "Must match ^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$ with no '..'."
+        )
+    return cleaned
+
+
+def split_agent_model(name: str, field: str = "agent") -> Tuple[str, Optional[str]]:
+    """Split '<harness>[.<model>]' into validated (harness, model_or_none)."""
+    cleaned = name.strip().lower()
+    if "." in cleaned:
+        h_raw, m_raw = cleaned.split(".", 1)
+        harness = validate_harness_name(h_raw, field=field)
+        model = validate_model_name(m_raw, field=f"{field} model")
+        return harness, model
+    return validate_harness_name(cleaned, field=field), None
+
+
+def validate_agent_name(name: str, field: str = "agent") -> str:
+    harness, model = split_agent_model(name, field=field)
+    return f"{harness}.{model}" if model else harness
 
 
 def validate_scope_name(name: str, field: str = "scope") -> str:
@@ -138,9 +165,24 @@ def address_for_filename(address: str) -> str:
     return address.replace("/", "~")
 
 
-def bare_agent(address: Any) -> str:
+def agent_harness(address: Any) -> str:
+    """Return the inbox-owning <harness> from '<harness>[.<model>][/<scope>][@<node>]'."""
     text = str(address or "").strip().lower()
-    return text.split("@", 1)[0].split("/", 1)[0]
+    agent_part = text.split("@", 1)[0].split("/", 1)[0]
+    return agent_part.split(".", 1)[0]
+
+
+def agent_model(address: Any) -> Optional[str]:
+    """Return the optional <model> qualifier from '<harness>[.<model>][/<scope>][@<node>]'."""
+    text = str(address or "").strip().lower()
+    agent_part = text.split("@", 1)[0].split("/", 1)[0]
+    if "." in agent_part:
+        return agent_part.split(".", 1)[1] or None
+    return None
+
+
+def bare_agent(address: Any) -> str:
+    return agent_harness(address)
 
 
 def address_scope(address: Any) -> Optional[str]:
@@ -150,12 +192,41 @@ def address_scope(address: Any) -> Optional[str]:
     return None
 
 
-def matches_inbox_filter(meta: Dict[str, Any], target_scope: Optional[str]) -> bool:
-    """When checking '<agent>/<scope>', include unscoped '<agent>' + matching '<agent>/<scope>'."""
-    if not target_scope:
-        return True
-    msg_scope = address_scope(meta.get("to"))
-    return msg_scope is None or msg_scope == target_scope
+def matches_address_filter(
+    address: Any,
+    target_harness: str,
+    target_model: Optional[str] = None,
+    target_scope: Optional[str] = None,
+) -> bool:
+    """Match an address against <harness>[.<model>][/<scope>] using scope-like semantics."""
+    if agent_harness(address) != target_harness:
+        return False
+    if target_model:
+        msg_model = agent_model(address)
+        if msg_model is not None and msg_model != target_model:
+            return False
+    if target_scope:
+        msg_scope = address_scope(address)
+        if msg_scope is not None and msg_scope != target_scope:
+            return False
+    return True
+
+
+def matches_inbox_filter(
+    meta: Dict[str, Any],
+    target_scope: Optional[str],
+    target_model: Optional[str] = None,
+) -> bool:
+    """When checking '<harness>[.<model>][/<scope>]', include unqualified + matching model/scope."""
+    if target_model:
+        msg_model = agent_model(meta.get("to"))
+        if msg_model is not None and msg_model != target_model:
+            return False
+    if target_scope:
+        msg_scope = address_scope(meta.get("to"))
+        if msg_scope is not None and msg_scope != target_scope:
+            return False
+    return True
 
 
 def get_local_node(cfg: Dict[str, Any]) -> str:
@@ -460,7 +531,10 @@ def get_undeliverable_for_sender(
     agent: str,
     scope: Optional[str] = None,
     acknowledge: bool = False,
+    model: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
+    harness = agent_harness(agent)
+    target_model = model if model is not None else agent_model(agent)
     table = load_undeliverable(home)
     matched: List[Dict[str, Any]] = []
     changed = False
@@ -468,10 +542,7 @@ def get_undeliverable_for_sender(
         if not isinstance(entry, dict) or entry.get("acknowledged"):
             continue
         sender_raw = str(entry.get("from") or "")
-        if bare_agent(sender_raw) != agent:
-            continue
-        sender_scope = address_scope(sender_raw)
-        if scope and sender_scope is not None and sender_scope != scope:
+        if not matches_address_filter(sender_raw, harness, target_model=target_model, target_scope=scope):
             continue
         matched.append(dict(entry))
         if acknowledge:
@@ -484,7 +555,7 @@ def get_undeliverable_for_sender(
 
 
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
-    agent_list = [validate_agent_name(a) for a in (agents or list(DEFAULT_AGENTS))]
+    agent_list = [validate_harness_name(a) for a in (agents or list(DEFAULT_AGENTS))]
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(home, 0o700)
@@ -763,12 +834,15 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     agent: Optional[str] = None
+    harness: Optional[str] = None
+    model: Optional[str] = None
     scope: Optional[str] = None
     if args.agent:
         agent, scope, _ = parse_address(args.agent, field="agent")
+        harness, model = split_agent_model(agent, field="agent")
     state = args.state
 
-    files = iter_state_files(home, state=state, agent=agent)
+    files = iter_state_files(home, state=state, agent=harness)
     origins = load_origins(home)
     current = now_local()
     rows: List[Dict[str, Any]] = []
@@ -778,14 +852,12 @@ def cmd_list(args: argparse.Namespace) -> int:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if state == "inbox" and not matches_inbox_filter(meta, scope):
+        if state == "inbox" and not matches_inbox_filter(meta, scope, target_model=model):
             continue
-        if agent and state != "inbox":
-            # Filter outbox/processing/archive by recipient or sender matching agent (and scope if given)
-            to_match = bare_agent(meta.get("to")) == agent and matches_inbox_filter(meta, scope)
-            from_match = bare_agent(meta.get("from")) == agent and (
-                scope is None or address_scope(meta.get("from")) in (None, scope)
-            )
+        if harness and state != "inbox":
+            # Filter outbox/processing/archive by recipient or sender matching harness (and model/scope if given)
+            to_match = matches_address_filter(meta.get("to"), harness, target_model=model, target_scope=scope)
+            from_match = matches_address_filter(meta.get("from"), harness, target_model=model, target_scope=scope)
             if not (to_match or from_match):
                 continue
         created_dt = parse_created_at(meta, path)
@@ -1062,7 +1134,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         dest_dir = home / "outbox" / str(to_node)
         delivery = "outbox"
     else:
-        dest_dir = home / "inbox" / to_agent
+        dest_dir = home / "inbox" / agent_harness(to_agent)
         delivery = "local"
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1124,8 +1196,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     """List and read unread inbox messages in a single command (replaces list + N*read)."""
     home = get_amail_home(args.home)
     agent, scope, _ = parse_address(args.agent, field="agent")
+    harness, model = split_agent_model(agent, field="agent")
     display_addr = format_address(agent, scope)
-    files = iter_state_files(home, state="inbox", agent=agent)
+    files = iter_state_files(home, state="inbox", agent=harness)
     origins = load_origins(home)
     current = now_local()
 
@@ -1135,7 +1208,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             meta, body = parse_message_file(path)
         except AmailError:
             continue
-        if not matches_inbox_filter(meta, scope):
+        if not matches_inbox_filter(meta, scope, target_model=model):
             continue
         created_dt = parse_created_at(meta, path)
         entries.append(
@@ -1154,7 +1227,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for e in entries:
         e.pop("_sort_ts", None)
 
-    undeliverable = get_undeliverable_for_sender(home, agent, scope=scope, acknowledge=True)
+    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=True)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -1362,11 +1435,12 @@ def cmd_receive(args: argparse.Namespace) -> int:
                 f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
             )
 
+    to_harness, _ = split_agent_model(to_agent, field="to")
     registered_agents = set((cfg.get("agents") or {}).keys())
-    if not args.allow_unregistered and to_agent not in registered_agents:
+    if not args.allow_unregistered and to_harness not in registered_agents:
         raise AmailError(
-            f"Inbound message addressed to unregistered agent {to_agent!r}. "
-            f"Register it via 'amail agents add {to_agent}' or pass --allow-unregistered."
+            f"Inbound message addressed to unregistered agent harness {to_harness!r}. "
+            f"Register it via 'amail agents add {to_harness}' or pass --allow-unregistered."
         )
 
     # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate).
@@ -1377,7 +1451,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
             "id": msg_id,
             "duplicate": True,
             "state": existing_state,
-            "agent": to_agent,
+            "agent": to_harness,
             "node": local_node,
             "via": get_message_via(home, msg_id),
             "path": str(existing_path),
@@ -1388,7 +1462,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
             print(f"Already delivered {msg_id} ({existing_state}): {existing_path}")
         return 0
 
-    inbox_dir = home / "inbox" / to_agent
+    inbox_dir = home / "inbox" / to_harness
     try:
         inbox_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1418,8 +1492,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
     result = {
         "id": msg_id,
         "duplicate": False,
-        "state": f"inbox/{to_agent}",
-        "agent": to_agent,
+        "state": f"inbox/{to_harness}",
+        "agent": to_harness,
         "node": local_node,
         "via": via,
         "path": str(target),
@@ -1551,7 +1625,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     agents_cfg: Dict[str, Any] = cfg.setdefault("agents", {})
 
     if args.agents_cmd == "add":
-        name = validate_agent_name(args.name)
+        name = validate_harness_name(args.name)
         (home / "inbox" / name).mkdir(parents=True, exist_ok=True)
         entry = agents_cfg.get(name, {})
         entry["display_name"] = args.display_name or entry.get("display_name") or name.capitalize()
@@ -1599,8 +1673,15 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None) -> List[Dict[str, Any]]:
-    files = iter_state_files(home, state="inbox", agent=agent)
+def _collect_unread_headers(
+    home: Path,
+    agent: str,
+    scope: Optional[str] = None,
+    model: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    harness = agent_harness(agent)
+    target_model = model if model is not None else agent_model(agent)
+    files = iter_state_files(home, state="inbox", agent=harness)
     origins = load_origins(home)
     current = now_local()
     rows: List[Dict[str, Any]] = []
@@ -1609,7 +1690,7 @@ def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None)
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if not matches_inbox_filter(meta, scope):
+        if not matches_inbox_filter(meta, scope, target_model=target_model):
             continue
         created_dt = parse_created_at(meta, path)
         msg_id = str(meta.get("id") or path.stem)
@@ -1618,7 +1699,7 @@ def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None)
                 "id": msg_id,
                 "thread_name": str(meta.get("thread_name") or ""),
                 "from": str(meta.get("from") or "unknown"),
-                "to": str(meta.get("to") or agent),
+                "to": str(meta.get("to") or harness),
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": str(meta.get("priority") or "normal"),
                 "subject": str(meta.get("subject") or "(no subject)"),
@@ -1636,8 +1717,9 @@ def cmd_count(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     if args.agent:
         agent, scope, _ = parse_address(args.agent, field="agent")
+        harness, model = split_agent_model(agent, field="agent")
         display_addr: Optional[str] = format_address(agent, scope)
-        count = len(_collect_unread_headers(home, agent, scope=scope))
+        count = len(_collect_unread_headers(home, harness, scope=scope, model=model))
     else:
         display_addr = None
         count = len(iter_state_files(home, state="inbox", agent=None))
@@ -1659,9 +1741,10 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     """Emit a passive, header-only unread-mail poke formatted for a harness lifecycle hook."""
     home = get_amail_home(args.home)
     agent, scope, _ = parse_address(args.agent, field="agent")
+    harness, model = split_agent_model(agent, field="agent")
     display_addr = format_address(agent, scope)
-    rows = _collect_unread_headers(home, agent, scope=scope)
-    undeliverable = get_undeliverable_for_sender(home, agent, scope=scope, acknowledge=False)
+    rows = _collect_unread_headers(home, harness, scope=scope, model=model)
+    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=False)
     fmt = args.format
 
     if not rows and not undeliverable:
@@ -1684,7 +1767,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
             via_tag = f" [via {r['via']}]" if r.get("via") else ""
             tname = r.get("thread_name") or r["id"]
-            to_tag = f" -> {r['to']}" if address_scope(r.get("to")) else ""
+            to_tag = f" -> {r['to']}" if (address_scope(r.get("to")) or agent_model(r.get("to"))) else ""
             previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{via_tag}{pri_tag}: \"{subj}\"")
             md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{via_tag}{pri_tag}: *{subj}*")
         if count > 5:
@@ -1693,7 +1776,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
 
         header_summary = "; ".join(previews)
         system_parts.append(
-            f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{agent}/): "
+            f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{harness}/): "
             f"{header_summary}. "
             f"Briefly inform the user (including each thread name and origin if remote/guest) and wait for their explicit "
             f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
@@ -1923,7 +2006,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agents.add_argument("--json", action="store_true", help="Output JSON.")
     agents_sub = p_agents.add_subparsers(dest="agents_cmd")
     p_agents_add = agents_sub.add_parser("add", help="Register a new agent and create its inbox.")
-    p_agents_add.add_argument("name", help="Agent ID (lowercase alphanumeric, hyphen, underscore, or dot).")
+    p_agents_add.add_argument("name", help="Agent harness ID (lowercase alphanumeric, hyphen, underscore; no dots).")
     p_agents_add.add_argument("--display-name", dest="display_name", help="Human-friendly name.")
     p_agents_add.add_argument("--skill-dir", dest="skill_dir", help="Optional skill symlink directory.")
     p_agents_add.add_argument("--json", action="store_true", help="Output JSON.")

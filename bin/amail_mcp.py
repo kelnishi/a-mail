@@ -503,14 +503,16 @@ def _dispatch_tool(
 
     if name == "amail_list":
         agent_raw = arguments.get("agent")
-        agent = None
+        harness = None
+        model = None
         scope = None
         if agent_raw:
             agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
+            harness, model = core.split_agent_model(agent, field="agent")
         state = str(arguments.get("state") or "inbox")
         if state not in ("inbox", "outbox", "processing", "archive", "all"):
             raise core.AmailError(f"Invalid state {state!r}.")
-        files = core.iter_state_files(home, state=state, agent=agent)
+        files = core.iter_state_files(home, state=state, agent=harness)
         origins = core.load_origins(home)
         current = core.now_local()
         rows = []
@@ -519,13 +521,11 @@ def _dispatch_tool(
                 meta, _ = core.parse_message_file(path)
             except core.AmailError:
                 continue
-            if state == "inbox" and not core.matches_inbox_filter(meta, scope):
+            if state == "inbox" and not core.matches_inbox_filter(meta, scope, target_model=model):
                 continue
-            if agent and state != "inbox":
-                to_match = core.bare_agent(meta.get("to")) == agent and core.matches_inbox_filter(meta, scope)
-                from_match = core.bare_agent(meta.get("from")) == agent and (
-                    scope is None or core.address_scope(meta.get("from")) in (None, scope)
-                )
+            if harness and state != "inbox":
+                to_match = core.matches_address_filter(meta.get("to"), harness, target_model=model, target_scope=scope)
+                from_match = core.matches_address_filter(meta.get("from"), harness, target_model=model, target_scope=scope)
                 if not (to_match or from_match):
                     continue
             created_dt = core.parse_created_at(meta, path)
@@ -575,10 +575,11 @@ def _dispatch_tool(
                 "Could not auto-identify agent; pass 'agent' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
         agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
+        harness, model = core.split_agent_model(agent, field="agent")
         display_addr = core.format_address(agent, scope)
         limit = max(1, int(arguments.get("limit") or 5))
         headers_only = bool(arguments.get("headers_only", False))
-        files = core.iter_state_files(home, state="inbox", agent=agent)
+        files = core.iter_state_files(home, state="inbox", agent=harness)
         origins = core.load_origins(home)
         current = core.now_local()
         entries = []
@@ -587,7 +588,7 @@ def _dispatch_tool(
                 meta, body = core.parse_message_file(path)
             except core.AmailError:
                 continue
-            if not core.matches_inbox_filter(meta, scope):
+            if not core.matches_inbox_filter(meta, scope, target_model=model):
                 continue
             created_dt = core.parse_created_at(meta, path)
             item: Dict[str, Any] = {
@@ -604,7 +605,7 @@ def _dispatch_tool(
         entries.sort(key=lambda e: e["_sort_ts"])
         for e in entries:
             e.pop("_sort_ts", None)
-        undeliverable = core.get_undeliverable_for_sender(home, agent, scope=scope, acknowledge=True)
+        undeliverable = core.get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=True)
         return {
             "agent": display_addr,
             "total_unread": len(entries),

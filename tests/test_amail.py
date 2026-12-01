@@ -1071,6 +1071,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertEqual(dotted["from"], "antigravity.neon-4/a-mail")
         self.assertEqual(dotted["to"], "claude.fable-5-2/my-repo")
+        self.assertEqual(Path(dotted["path"]).parent, self.home / "inbox" / "claude")
         for bad_agent in (".claude", "claude.", "claude..fable"):
             res = self.run_amail(
                 "send",
@@ -1302,8 +1303,24 @@ class TestAmailCLI(unittest.TestCase):
         self.assertFalse(ok_override["duplicate"])
         self.assertEqual(ok_override["agent"], "rogue")
 
-        # C4 + A5: registering a <harness>.<model> agent allows delivery without --allow-unregistered
-        self.run_amail("agents", "add", "claude.fable-5-2")
+        # C4 + A5: <harness>.<model> is treated like a scope — agents add refuses dotted names,
+        # registered harness 'claude' accepts claude.fable-5-2 into inbox/claude/, and unregistered
+        # harness 'rogue.fable-5-2' is still refused.
+        bad_add_dot = self.run_amail("agents", "add", "claude.fable-5-2", expect_ok=False)
+        self.assertEqual(bad_add_dot.returncode, 1)
+
+        unreg_model_mail = (
+            "---\n"
+            'id: "amail_20261201_130050_um01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "unknownbot.fable-5-2/a-mail@gpu-box"\n'
+            'subject: "Unregistered harness with model"\n'
+            "---\n\nShould be refused.\n"
+        )
+        rej_unreg_model = self.run_amail("receive", "--file", "-", stdin_text=unreg_model_mail, expect_ok=False)
+        self.assertEqual(rej_unreg_model.returncode, 1)
+        self.assertFalse((self.home / "inbox" / "unknownbot").exists())
+
         model_mail = (
             "---\n"
             'id: "amail_20261201_130100_cm01"\n'
@@ -1314,7 +1331,10 @@ class TestAmailCLI(unittest.TestCase):
         )
         ok_model = json.loads(self.run_amail("receive", "--file", "-", "--json", stdin_text=model_mail).stdout)
         self.assertFalse(ok_model["duplicate"])
-        self.assertEqual(ok_model["agent"], "claude.fable-5-2")
+        self.assertEqual(ok_model["agent"], "claude")
+        self.assertEqual(ok_model["state"], "inbox/claude")
+        self.assertEqual(Path(ok_model["path"]).parent, self.home / "inbox" / "claude")
+        self.assertFalse((self.home / "inbox" / "claude.fable-5-2").exists())
 
         # C1: --via records origin sidecar without mutating message bytes
         via_mail = (
@@ -1351,8 +1371,9 @@ class TestAmailCLI(unittest.TestCase):
 
         # Verify via surfaces in list --json, read, hook-check, and check
         listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
-        self.assertEqual(listed[0]["via"], "guest:partner")
-        self.assertGreater(listed[0]["size"], 0)
+        by_id = {r["id"]: r for r in listed}
+        self.assertEqual(by_id[ok_via["id"]]["via"], "guest:partner")
+        self.assertGreater(by_id[ok_via["id"]]["size"], 0)
 
         read_json = json.loads(self.run_amail("read", "guest-review", "--json").stdout)
         self.assertEqual(read_json["via"], "guest:partner")
@@ -1439,6 +1460,72 @@ class TestAmailCLI(unittest.TestCase):
             json.loads(self.run_amail("hook-check", "antigravity/a-mail", "--format", "antigravity").stdout),
             {},
         )
+
+    def test_harness_model_scope_routing_and_filtering(self) -> None:
+        self.run_amail("init")
+
+        # Send 4 variants to claude harness: unqualified, scoped, model A + scope, model B + scope, other scope
+        def send_to(to_addr: str, tname: str) -> Dict[str, Any]:
+            return json.loads(
+                self.run_amail(
+                    "send",
+                    "--from",
+                    "antigravity",
+                    "--to",
+                    to_addr,
+                    "--thread-name",
+                    tname,
+                    "--subject",
+                    f"To {to_addr}",
+                    "--body",
+                    "Body.",
+                    "--json",
+                ).stdout
+            )
+
+        m_plain = send_to("claude", "plain")
+        m_proj = send_to("claude/izakaya", "proj-only")
+        m_other_proj = send_to("claude/other", "other-proj")
+        m_fable = send_to("claude.fable-5-2/izakaya", "fable-proj")
+        m_sonnet = send_to("claude.sonnet-4.6/izakaya", "sonnet-proj")
+
+        # All 5 must land inside inbox/claude/ (no inbox/claude.<model>/ directories)
+        for m in (m_plain, m_proj, m_other_proj, m_fable, m_sonnet):
+            self.assertEqual(Path(m["path"]).parent, self.home / "inbox" / "claude")
+        self.assertFalse((self.home / "inbox" / "claude.fable-5-2").exists())
+
+        def check_ids(addr: str) -> set[str]:
+            res = json.loads(self.run_amail("check", addr, "--limit", "10", "--json").stdout)
+            return {item["frontmatter"]["id"] for item in res["shown"]}
+
+        # Unqualified harness sees everything in inbox/claude/
+        self.assertEqual(
+            check_ids("claude"),
+            {m_plain["id"], m_proj["id"], m_other_proj["id"], m_fable["id"], m_sonnet["id"]},
+        )
+        # Model-qualified sees unqualified-model mail + matching model (hides other models)
+        self.assertEqual(
+            check_ids("claude.fable-5-2"),
+            {m_plain["id"], m_proj["id"], m_other_proj["id"], m_fable["id"]},
+        )
+        # Scope-qualified sees unscoped mail + matching scope across models (hides other scopes)
+        self.assertEqual(
+            check_ids("claude/izakaya"),
+            {m_plain["id"], m_proj["id"], m_fable["id"], m_sonnet["id"]},
+        )
+        # Model + scope sees unqualified + matching model/scope (hides other models AND other scopes)
+        self.assertEqual(
+            check_ids("claude.fable-5-2/izakaya"),
+            {m_plain["id"], m_proj["id"], m_fable["id"]},
+        )
+
+        # count and hook-check honor the same model filter
+        cnt = json.loads(self.run_amail("count", "claude.fable-5-2/izakaya", "--json").stdout)
+        self.assertEqual(cnt["unread"], 3)
+        hook_txt = self.run_amail("hook-check", "claude.fable-5-2/izakaya", "--format", "text").stdout
+        self.assertIn("fable-proj", hook_txt)
+        self.assertNotIn("sonnet-proj", hook_txt)
+        self.assertNotIn("other-proj", hook_txt)
 
 
 if __name__ == "__main__":

@@ -355,6 +355,33 @@ class TestAmailMCP(unittest.TestCase):
         u_chk2 = self.call_tool("amail_check", {"agent": "antigravity"})
         self.assertEqual(u_chk2["undeliverable"], [])
 
+        # Model-qualified <harness>.<model> routes into inbox/<harness>/ and filters like a scope
+        self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude.fable-5-2/a-mail",
+                "thread_name": "mcp-fable",
+                "subject": "For Fable",
+                "body": "Model scoped.",
+            },
+        )
+        self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity",
+                "to": "claude.other-1/a-mail",
+                "thread_name": "mcp-other",
+                "subject": "For Other",
+                "body": "Other model.",
+            },
+        )
+        chk_fable = self.call_tool("amail_check", {"agent": "claude.fable-5-2/a-mail"})
+        fable_threads = {item["frontmatter"]["thread_name"] for item in chk_fable["shown"]}
+        self.assertIn("mcp-via", fable_threads)
+        self.assertIn("mcp-fable", fable_threads)
+        self.assertNotIn("mcp-other", fable_threads)
+
 
 if __name__ == "__main__":
     unittest.main()
