@@ -1,6 +1,12 @@
-# a-mail
+<p align="center">
+  <img src="assets/logo.svg" alt="a-mail logo" width="120" height="120" />
+</p>
 
-Local-first async messaging (`SKILL.md`, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and ToS-safe.
+<h1 align="center">a-mail</h1>
+
+<p align="center">
+  Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and ToS-safe.
+</p>
 
 Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard or Model Context Protocol (MCP).
 
@@ -139,6 +145,8 @@ Every JSON config edit preserves existing file permissions (such as `0600` on `~
 
 ## Multi-Machine Forwarding (`@<node>`)
 
+> **Status:** No public gateway forwarder exists yet, though one is planned. Today, `a-mail` provides the local outbox spooling and `amail receive` contract so you can plug in or build your own transport.
+
 Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g., `claude/my-repo@gpu-box`) for plugging in an external transport or gateway forwarder:
 
 1. Configure this machine's node name with `~/.a-mail/bin/amail node set <node-name>` (or `$AMAIL_NODE`; defaults to hostname).
@@ -169,3 +177,11 @@ bash tests/test_notify.sh
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for design invariants, dev workflow, and PR guidelines.
 - See [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
 - Licensed under the [MIT License](LICENSE).
+
+---
+
+## Support
+
+If **a-mail** saves you time juggling multiple AI coding agents, consider giving the repo a ⭐ on [GitHub](https://github.com/kelnishi/a-mail) — it helps others discover the project!
+
+If you'd like to support ongoing maintenance and new integrations, you can also sponsor the project via [GitHub Sponsors](https://github.com/sponsors/kelnishi). Thank you!

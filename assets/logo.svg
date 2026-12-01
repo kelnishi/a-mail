@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="a-mail logo">
+  <defs>
+    <!-- Robot head gradient -->
+    <linearGradient id="robotHeadGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6266F1"/>
+      <stop offset="100%" stop-color="#4547D6"/>
+    </linearGradient>
+
+    <!-- Visor gradient -->
+    <linearGradient id="visorGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2D3166"/>
+      <stop offset="100%" stop-color="#1E214D"/>
+    </linearGradient>
+
+    <!-- Eye glow -->
+    <radialGradient id="eyeGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6BFBD4" stop-opacity="0.85"/>
+      <stop offset="55%" stop-color="#34D399" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Amber unread dot gradient -->
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+
+    <!-- Clip inside the outer envelope silhouette -->
+    <clipPath id="envelopeClip">
+      <path d="M 232 68
+               Q 256 48 280 68
+               L 426 184
+               Q 444 198 444 222
+               L 444 404
+               Q 444 440 408 440
+               L 104 440
+               Q 68 440 68 404
+               L 68 222
+               Q 68 198 86 184
+               Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Envelope base fill (white + cool-gray inner pocket) -->
+  <g clip-path="url(#envelopeClip)">
+    <!-- White outer flap rim -->
+    <rect x="48" y="40" width="416" height="416" fill="#FFFFFF"/>
+
+    <!-- Soft cool-gray inner envelope cavity -->
+    <path d="M 240 94
+             Q 256 81 272 94
+             L 450 236
+             L 450 420
+             L 62 420
+             L 62 236
+             Z"
+          fill="#DCE3EE"/>
+
+    <!-- Robot side ear-caps -->
+    <rect x="134" y="210" width="42" height="58" rx="20"
+          fill="#4A4DE0" stroke="#2A2D64" stroke-width="11"/>
+    <rect x="336" y="210" width="42" height="58" rx="20"
+          fill="#4A4DE0" stroke="#2A2D64" stroke-width="11"/>
+    <!-- Ear-cap highlights -->
+    <rect x="145" y="220" width="10" height="24" rx="5" fill="#7D81FA" opacity="0.7"/>
+    <rect x="357" y="220" width="10" height="24" rx="5" fill="#7D81FA" opacity="0.7"/>
+
+    <!-- Robot head peeking out of envelope -->
+    <rect x="164" y="138" width="184" height="196" rx="44"
+          fill="url(#robotHeadGrad)" stroke="#2A2D64" stroke-width="12"/>
+    <!-- Subtle top highlight arc on head -->
+    <path d="M 184 166 Q 190 150 210 150 L 302 150 Q 322 150 328 166"
+          fill="none" stroke="#898DFB" stroke-width="7" stroke-linecap="round" opacity="0.7"/>
+
+    <!-- Dark visor -->
+    <rect x="192" y="198" width="128" height="66" rx="33"
+          fill="url(#visorGrad)" stroke="#1B1E46" stroke-width="4"/>
+    <!-- Visor subtle top reflection -->
+    <path d="M 218 206 L 294 206"
+          fill="none" stroke="#4D5291" stroke-width="4" stroke-linecap="round" opacity="0.55"/>
+
+    <!-- Glowing mint-cyan eyes -->
+    <circle cx="226" cy="231" r="24" fill="url(#eyeGlow)"/>
+    <circle cx="286" cy="231" r="24" fill="url(#eyeGlow)"/>
+    <circle cx="226" cy="231" r="13.5" fill="#63FBD2"/>
+    <circle cx="286" cy="231" r="13.5" fill="#63FBD2"/>
+
+    <!-- Front envelope side & bottom flaps (covering lower robot body) -->
+    <!-- Left front wing -->
+    <path d="M 62 204 L 234 316 L 84 446 L 62 446 Z" fill="#FFFFFF"/>
+    <!-- Right front wing -->
+    <path d="M 450 204 L 278 316 L 428 446 L 450 446 Z" fill="#FFFFFF"/>
+
+    <!-- Bottom front flap with subtle rounded peak -->
+    <path d="M 76 446
+             L 234 316
+             Q 256 298 278 316
+             L 436 446
+             Z"
+          fill="#FFFFFF"/>
+
+    <!-- Subtle inner bottom shadow lip -->
+    <path d="M 88 422 L 424 422 L 434 444 L 78 444 Z" fill="#DCE3EE"/>
+
+    <!-- Crisp cool-gray envelope fold creases -->
+    <path d="M 68 206 L 234 316"
+          fill="none" stroke="#B2BECF" stroke-width="11" stroke-linecap="round"/>
+    <path d="M 444 206 L 278 316"
+          fill="none" stroke="#B2BECF" stroke-width="11" stroke-linecap="round"/>
+    <path d="M 82 436 L 234 316 Q 256 298 278 316 L 430 436"
+          fill="none" stroke="#B2BECF" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Clean dark accent along the V-pocket where robot tucks in -->
+    <path d="M 164 270 L 234 316 Q 256 298 278 316 L 348 270"
+          fill="none" stroke="#2A2D64" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Crisp outer envelope outline -->
+  <path d="M 232 68
+           Q 256 48 280 68
+           L 426 184
+           Q 444 198 444 222
+           L 444 404
+           Q 444 440 408 440
+           L 104 440
+           Q 68 440 68 404
+           L 68 222
+           Q 68 198 86 184
+           Z"
+        fill="none" stroke="#2A2D64" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>
+
+  <!-- Warm amber unread notification badge with clean white halo -->
+  <circle cx="384" cy="136" r="34" fill="#FFFFFF"/>
+  <circle cx="384" cy="136" r="21" fill="url(#amberGrad)"/>
+</svg>
