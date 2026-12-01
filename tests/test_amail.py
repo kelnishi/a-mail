@@ -847,6 +847,119 @@ class TestAmailCLI(unittest.TestCase):
         read_rej = json.loads(self.run_amail("read", m2["id"], "--json").stdout)
         self.assertEqual(read_rej["frontmatter"]["rejection_reason"], "Duplicate")
 
+    def test_scoped_addressing_and_filtering(self) -> None:
+        self.run_amail("init")
+        # 1. Broadcast (unscoped) to claude
+        bcast = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--thread-name",
+                "all-claude",
+                "--subject",
+                "Broadcast",
+                "--body",
+                "Any claude session.",
+                "--json",
+            ).stdout
+        )
+        # 2. Scoped to claude/izakaya
+        iza = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude/izakaya",
+                "--thread-name",
+                "iza-proposal",
+                "--subject",
+                "Izakaya proposal",
+                "--body",
+                "For izakaya only.",
+                "--json",
+            ).stdout
+        )
+        # 3. Scoped to claude/dotcom
+        dot = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude/dotcom",
+                "--thread-name",
+                "dotcom-fix",
+                "--subject",
+                "Dotcom fix",
+                "--body",
+                "For dotcom only.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(iza["to"], "claude/izakaya")
+        self.assertEqual(Path(iza["path"]).parent, self.home / "inbox" / "claude")
+        self.assertIn("claude~izakaya", Path(iza["path"]).name)
+
+        # Unscoped `check claude` sees all 3
+        all_chk = json.loads(self.run_amail("check", "claude", "--json").stdout)
+        self.assertEqual(all_chk["total_unread"], 3)
+
+        # Scoped `check claude/izakaya` sees broadcast + izakaya (2), NOT dotcom
+        iza_chk = json.loads(self.run_amail("check", "claude/izakaya", "--json").stdout)
+        self.assertEqual(iza_chk["total_unread"], 2)
+        iza_ids = {item["frontmatter"]["id"] for item in iza_chk["shown"]}
+        self.assertEqual(iza_ids, {bcast["id"], iza["id"]})
+        self.assertNotIn(dot["id"], iza_ids)
+
+        # Scoped count and hook-check match the same filter
+        self.assertEqual(self.run_amail("count", "claude/izakaya").stdout.strip(), "2")
+        hook = json.loads(self.run_amail("hook-check", "claude/izakaya", "--format", "claude").stdout)
+        ctx = hook["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("iza-proposal", ctx)
+        self.assertNotIn("dotcom-fix", ctx)
+
+        # Combined scoped + remote node: claude/izakaya@gpu-box
+        self.run_amail("node", "set", "macbook")
+        remote_scoped = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude/izakaya@gpu-box",
+                "--thread-name",
+                "remote-iza",
+                "--subject",
+                "Remote scoped",
+                "--body",
+                "Cross-node scoped mail.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(remote_scoped["delivery"], "outbox")
+        self.assertEqual(remote_scoped["from"], "antigravity/a-mail@macbook")
+        self.assertEqual(remote_scoped["to"], "claude/izakaya@gpu-box")
+        self.assertEqual(Path(remote_scoped["path"]).parent, self.home / "outbox" / "gpu-box")
+
+        # Reject path traversal in scope
+        bad_scope = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude/../evil",
+            "--subject",
+            "Bad",
+            "--body",
+            "nope",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_scope.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

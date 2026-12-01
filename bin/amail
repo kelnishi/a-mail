@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
@@ -64,6 +65,16 @@ def validate_agent_name(name: str, field: str = "agent") -> str:
     return cleaned
 
 
+def validate_scope_name(name: str, field: str = "scope") -> str:
+    cleaned = name.strip().lower()
+    if not cleaned or ".." in cleaned or not SCOPE_NAME_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} name {name!r}. "
+            "Must be lowercase alphanumeric/hyphen/underscore/dot (no '..' or slashes)."
+        )
+    return cleaned
+
+
 def validate_node_name(name: str, field: str = "node") -> str:
     cleaned = name.strip().lower()
     if not cleaned or ".." in cleaned or not NODE_NAME_RE.match(cleaned):
@@ -74,26 +85,62 @@ def validate_node_name(name: str, field: str = "node") -> str:
     return cleaned
 
 
-def parse_address(raw: str, field: str = "address") -> Tuple[str, Optional[str]]:
-    """Parse '<agent>' or '<agent>@<node>' into (agent, node_or_none)."""
+def parse_address(raw: str, field: str = "address") -> Tuple[str, Optional[str], Optional[str]]:
+    """Parse '<agent>[/<scope>][@<node>]' into (agent, scope_or_none, node_or_none)."""
     text = raw.strip()
-    if "@" not in text:
-        return validate_agent_name(text, field=field), None
-    parts = text.split("@")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise AmailError(
-            f"Invalid {field} address {raw!r}. Expected '<agent>' or '<agent>@<node>'."
-        )
-    return validate_agent_name(parts[0], field=field), validate_node_name(parts[1], field=f"{field} node")
+    if "@" in text:
+        parts = text.split("@")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise AmailError(
+                f"Invalid {field} address {raw!r}. Expected '<agent>[/<scope>][@<node>]'."
+            )
+        left, node_raw = parts[0], parts[1]
+        node = validate_node_name(node_raw, field=f"{field} node")
+    else:
+        left, node = text, None
+
+    if "/" in left:
+        sparts = left.split("/")
+        if len(sparts) != 2 or not sparts[0] or not sparts[1]:
+            raise AmailError(
+                f"Invalid {field} address {raw!r}. Expected '<agent>[/<scope>][@<node>]'."
+            )
+        agent = validate_agent_name(sparts[0], field=field)
+        scope: Optional[str] = validate_scope_name(sparts[1], field=f"{field} scope")
+    else:
+        agent = validate_agent_name(left, field=field)
+        scope = None
+
+    return agent, scope, node
 
 
-def format_address(agent: str, node: Optional[str]) -> str:
-    return f"{agent}@{node}" if node else agent
+def format_address(agent: str, scope: Optional[str] = None, node: Optional[str] = None) -> str:
+    base = f"{agent}/{scope}" if scope else agent
+    return f"{base}@{node}" if node else base
+
+
+def address_for_filename(address: str) -> str:
+    return address.replace("/", "~")
 
 
 def bare_agent(address: Any) -> str:
     text = str(address or "").strip().lower()
-    return text.split("@", 1)[0]
+    return text.split("@", 1)[0].split("/", 1)[0]
+
+
+def address_scope(address: Any) -> Optional[str]:
+    text = str(address or "").strip().lower().split("@", 1)[0]
+    if "/" in text:
+        return text.split("/", 1)[1] or None
+    return None
+
+
+def matches_inbox_filter(meta: Dict[str, Any], target_scope: Optional[str]) -> bool:
+    """When checking '<agent>/<scope>', include unscoped '<agent>' + matching '<agent>/<scope>'."""
+    if not target_scope:
+        return True
+    msg_scope = address_scope(meta.get("to"))
+    return msg_scope is None or msg_scope == target_scope
 
 
 def get_local_node(cfg: Dict[str, Any]) -> str:
@@ -563,11 +610,11 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    agent = validate_agent_name(args.agent) if args.agent else None
+    agent: Optional[str] = None
+    scope: Optional[str] = None
+    if args.agent:
+        agent, scope, _ = parse_address(args.agent, field="agent")
     state = args.state
-    if state == "inbox" and not agent:
-        # Allow listing all inboxes if no agent provided and --all-agents or default
-        pass
 
     files = iter_state_files(home, state=state, agent=agent)
     current = now_local()
@@ -578,9 +625,15 @@ def cmd_list(args: argparse.Namespace) -> int:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
+        if state == "inbox" and not matches_inbox_filter(meta, scope):
+            continue
         if agent and state != "inbox":
-            # Filter outbox/processing/archive by recipient or sender matching agent (with or without @node)
-            if bare_agent(meta.get("to")) != agent and bare_agent(meta.get("from")) != agent:
+            # Filter outbox/processing/archive by recipient or sender matching agent (and scope if given)
+            to_match = bare_agent(meta.get("to")) == agent and matches_inbox_filter(meta, scope)
+            from_match = bare_agent(meta.get("from")) == agent and (
+                scope is None or address_scope(meta.get("from")) in (None, scope)
+            )
+            if not (to_match or from_match):
                 continue
         created_dt = parse_created_at(meta, path)
         rows.append(
@@ -692,7 +745,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_config(home)
     local_node = get_local_node(cfg)
 
-    sender_agent, sender_node = parse_address(args.sender, field="from")
+    sender_agent, sender_scope, sender_node = parse_address(args.sender, field="from")
     priority = args.priority.strip().lower()
     if priority not in VALID_PRIORITIES:
         raise AmailError(
@@ -724,20 +777,20 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
 
     if not recipient_raw:
         raise AmailError("Recipient (--to) is required.")
-    to_agent, to_node = parse_address(recipient_raw, field="to")
+    to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
     is_remote = bool(to_node and to_node != local_node)
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back via Izakaya.
     if is_remote and not sender_node:
         sender_node = local_node
-    sender = format_address(sender_agent, sender_node)
-    recipient = format_address(to_agent, to_node)
+    sender = format_address(sender_agent, sender_scope, sender_node)
+    recipient = format_address(to_agent, to_scope, to_node)
 
     if args.reply_to:
-        rt_agent, rt_node = parse_address(args.reply_to, field="reply-to")
+        rt_agent, rt_scope, rt_node = parse_address(args.reply_to, field="reply-to")
         if is_remote and not rt_node:
             rt_node = local_node
-        reply_to = format_address(rt_agent, rt_node)
+        reply_to = format_address(rt_agent, rt_scope, rt_node)
     else:
         reply_to = sender
 
@@ -845,11 +898,13 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
 
     slug = slugify(subject)
     stamp_file = dt.strftime("%Y%m%d-%H%M%S")
-    filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}.md"
+    fn_from = address_for_filename(sender)
+    fn_to = address_for_filename(recipient)
+    filename = f"{stamp_file}_{fn_from}_to_{fn_to}_{slug}.md"
     target = dest_dir / filename
     if target.exists():
         suffix = msg_id.rsplit("_", 1)[-1]
-        filename = f"{stamp_file}_{sender}_to_{recipient}_{slug}_{suffix}.md"
+        filename = f"{stamp_file}_{fn_from}_to_{fn_to}_{slug}_{suffix}.md"
         target = dest_dir / filename
 
     content = render_message(frontmatter, body)
@@ -893,7 +948,8 @@ def cmd_send(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     """List and read unread inbox messages in a single command (replaces list + N*read)."""
     home = get_amail_home(args.home)
-    agent = validate_agent_name(args.agent)
+    agent, scope, _ = parse_address(args.agent, field="agent")
+    display_addr = format_address(agent, scope)
     files = iter_state_files(home, state="inbox", agent=agent)
     current = now_local()
 
@@ -902,6 +958,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         try:
             meta, body = parse_message_file(path)
         except AmailError:
+            continue
+        if not matches_inbox_filter(meta, scope):
             continue
         created_dt = parse_created_at(meta, path)
         entries.append(
@@ -933,7 +991,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "agent": agent,
+                    "agent": display_addr,
                     "total_unread": len(entries),
                     "shown": out,
                     "omitted": len(remaining),
@@ -944,16 +1002,16 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
 
     if not entries:
-        print(f"Inbox for {agent} is empty.")
+        print(f"Inbox for {display_addr} is empty.")
         return 0
 
     plural = "message" if len(entries) == 1 else "messages"
-    print(f"=== {len(entries)} unread {plural} in inbox/{agent} ===")
+    print(f"=== {len(entries)} unread {plural} for {display_addr} ===")
     for idx, e in enumerate(shown, start=1):
         meta = e["frontmatter"]
         tname = meta.get("thread_name") or meta.get("thread_id") or "-"
         print(f"\n[{idx}/{len(entries)}] {tname}  ({meta.get('id')} | {meta.get('thread_id')})")
-        print(f"From:       {meta.get('from')}  (Reply-To: {meta.get('reply_to')})")
+        print(f"From:       {meta.get('from')}  ->  To: {meta.get('to')}  (Reply-To: {meta.get('reply_to')})")
         print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
         print(f"Subject:    {meta.get('subject')}")
         if meta.get("model"):
@@ -1067,7 +1125,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
     to_raw = str(meta.get("to") or "").strip()
     if not to_raw:
         raise AmailError("Inbound message is missing frontmatter 'to' address.")
-    to_agent, to_node = parse_address(to_raw, field="to")
+    to_agent, to_scope, to_node = parse_address(to_raw, field="to")
 
     expected_node = validate_node_name(args.expected_node, field="expected-node") if args.expected_node else None
     if expected_node and to_node and to_node != expected_node:
@@ -1104,9 +1162,9 @@ def cmd_receive(args: argparse.Namespace) -> int:
         stamp_digits = re.sub(r"[^0-9]", "", created_raw)[:14]
         stamp_file = f"{stamp_digits[:8]}-{stamp_digits[8:14]}" if len(stamp_digits) == 14 else now_local().strftime("%Y%m%d-%H%M%S")
         from_raw = str(meta.get("from") or "unknown").strip()
-        from_agent, from_node = parse_address(from_raw, field="from")
-        from_addr = format_address(from_agent, from_node)
-        to_addr = format_address(to_agent, to_node)
+        from_agent, from_scope, from_node = parse_address(from_raw, field="from")
+        from_addr = address_for_filename(format_address(from_agent, from_scope, from_node))
+        to_addr = address_for_filename(format_address(to_agent, to_scope, to_node))
         slug = slugify(str(meta.get("subject") or "message"))
         filename = f"{stamp_file}_{from_addr}_to_{to_addr}_{slug}.md"
 
@@ -1189,7 +1247,12 @@ def _move_core(
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
         if dest_path.resolve() != source_path.resolve():
-            os.replace(source_path, dest_path)
+            try:
+                os.replace(source_path, dest_path)
+            except FileNotFoundError as exc:
+                raise AmailError(
+                    f"Message {meta.get('id') or identifier} was already claimed or moved by another session."
+                ) from exc
     else:
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -1283,7 +1346,7 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_unread_headers(home: Path, agent: str) -> List[Dict[str, Any]]:
+def _collect_unread_headers(home: Path, agent: str, scope: Optional[str] = None) -> List[Dict[str, Any]]:
     files = iter_state_files(home, state="inbox", agent=agent)
     current = now_local()
     rows: List[Dict[str, Any]] = []
@@ -1292,12 +1355,15 @@ def _collect_unread_headers(home: Path, agent: str) -> List[Dict[str, Any]]:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
+        if not matches_inbox_filter(meta, scope):
+            continue
         created_dt = parse_created_at(meta, path)
         rows.append(
             {
                 "id": str(meta.get("id") or path.stem),
                 "thread_name": str(meta.get("thread_name") or ""),
                 "from": str(meta.get("from") or "unknown"),
+                "to": str(meta.get("to") or agent),
                 "priority": str(meta.get("priority") or "normal"),
                 "subject": str(meta.get("subject") or "(no subject)"),
                 "age": format_age(created_dt, ref=current),
@@ -1312,15 +1378,20 @@ def _collect_unread_headers(home: Path, agent: str) -> List[Dict[str, Any]]:
 
 def cmd_count(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    agent = validate_agent_name(args.agent) if args.agent else None
-    count = len(iter_state_files(home, state="inbox", agent=agent))
+    if args.agent:
+        agent, scope, _ = parse_address(args.agent, field="agent")
+        display_addr: Optional[str] = format_address(agent, scope)
+        count = len(_collect_unread_headers(home, agent, scope=scope))
+    else:
+        display_addr = None
+        count = len(iter_state_files(home, state="inbox", agent=None))
 
     if args.json:
-        print(json.dumps({"agent": agent, "unread": count}))
+        print(json.dumps({"agent": display_addr, "unread": count}))
         return 0
     if args.badge:
         if count > 0:
-            label = f"{agent}:{count}" if agent else str(count)
+            label = f"{display_addr}:{count}" if display_addr else str(count)
             print(f"📬 {label} a-mail")
         return 0
 
@@ -1331,8 +1402,9 @@ def cmd_count(args: argparse.Namespace) -> int:
 def cmd_hook_check(args: argparse.Namespace) -> int:
     """Emit a passive, header-only unread-mail poke formatted for a harness lifecycle hook."""
     home = get_amail_home(args.home)
-    agent = validate_agent_name(args.agent)
-    rows = _collect_unread_headers(home, agent)
+    agent, scope, _ = parse_address(args.agent, field="agent")
+    display_addr = format_address(agent, scope)
+    rows = _collect_unread_headers(home, agent, scope=scope)
     fmt = args.format
 
     if not rows:
@@ -1350,21 +1422,22 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             subj = subj[:67] + "..."
         pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
         tname = r.get("thread_name") or r["id"]
-        previews.append(f"[{tname}] ({r['id']}) from {r['from']}{pri_tag}: \"{subj}\"")
-        md_items.append(f"`{tname}` from `{r['from']}`{pri_tag}: *{subj}*")
+        to_tag = f" -> {r['to']}" if address_scope(r.get("to")) else ""
+        previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{pri_tag}: \"{subj}\"")
+        md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{pri_tag}: *{subj}*")
     if count > 5:
         previews.append(f"(+{count - 5} more)")
         md_items.append(f"(+{count - 5} more)")
 
     header_summary = "; ".join(previews)
     system_notice = (
-        f"[a-mail] You have {count} unread {plural} in ~/.a-mail/inbox/{agent}/: "
+        f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{agent}/): "
         f"{header_summary}. "
         f"Briefly inform the user (including each thread name) and wait for their explicit "
         f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
     )
     user_md = (
-        f"📬 **a-mail**: {count} unread {plural} for `{agent}` — "
+        f"📬 **a-mail**: {count} unread {plural} for `{display_addr}` — "
         + " · ".join(md_items)
         + " *(run `/a-mail` or ask to check mail when ready)*"
     )

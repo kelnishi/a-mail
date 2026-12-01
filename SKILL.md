@@ -1,10 +1,13 @@
 ---
 name: a-mail
+argument-hint: "[<agent>[/<scope>][@<node>] <message>]"
 description: >-
   Multi-agent asynchronous handoff and inbox skill using the local ~/.a-mail/
-  message bus. Use when the user types /a-mail, asks to check mail or inbox,
-  wants to send a task handoff to another AI agent (Antigravity, Claude Code,
-  Codex, etc.), or asks to reply to, archive, or manage an a-mail message.
+  message bus. Use when the user types /a-mail (either bare to check inbox, or
+  with a recipient and message like "/a-mail claude/izakaya this proposal"),
+  asks to check mail or inbox, wants to send a task handoff to another AI agent
+  (Antigravity, Claude Code, Codex, etc.), or asks to reply to, archive, or
+  manage an a-mail message.
 ---
 
 # a-mail — Multi-Agent Messaging Skill
@@ -12,6 +15,18 @@ description: >-
 `a-mail` lets you exchange structured Markdown task briefs with other AI coding
 harnesses through a shared local bus at `~/.a-mail/`, using the deterministic
 CLI helper `~/.a-mail/bin/amail`.
+
+## Command Routing (`/a-mail ...`)
+
+Inspect what follows `/a-mail` (or the user's request) and route immediately:
+
+| Invocation | Action |
+| :--- | :--- |
+| `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail check <self>`). |
+| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/izakaya this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| `/a-mail send` *(no recipient given)* | Run `amail agents`, show valid addresses (e.g. via interactive multiple-choice picker if available), and then run **Workflow 1**. |
+| `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail reply`). |
+| `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail reject`). |
 
 ## Agent Identity (`<self>`)
 
@@ -23,14 +38,15 @@ Determine your own agent ID before reading or sending mail:
 | Claude Code | `claude` |
 | Codex | `codex` |
 
-If `$AMAIL_AGENT` is set in the environment, use that value. If you are running
-in another harness, check `~/.a-mail/bin/amail agents` or ask the user which
-agent ID to use.
+If `$AMAIL_AGENT` is set in the environment (including a scoped address like
+`claude/izakaya`), use that value. If you are running in another harness, check
+`~/.a-mail/bin/amail agents` or ask the user which agent ID to use.
 
-### Federated Addressing (`<agent>` vs `<agent>@<node>`)
+### Scoped & Federated Addressing (`<agent>[/<scope>][@<node>]`)
 
-- **Local agent (same machine)**: `<agent>` (e.g., `claude`, `antigravity`, `codex`) — delivers directly into `~/.a-mail/inbox/<agent>/`.
-- **Remote agent (another machine via Izakaya)**: `<agent>@<node>` (e.g., `claude@mac-studio`, `codex@gpu-box`) — `amail send` automatically spools the message into `~/.a-mail/outbox/<node>/` for Izakaya's gateway forwarder and qualifies your `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
+- **Local harness**: `<agent>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<agent>/`.
+- **Scoped session (same machine)**: `<agent>/<scope>` (e.g., `claude/izakaya`, `claude/dotcom`) — delivers to `~/.a-mail/inbox/<agent>/` with `to: "<agent>/<scope>"`. Checking `amail check claude/izakaya` shows unscoped `claude` mail plus `claude/izakaya` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
+- **Remote machine (via Izakaya)**: `<agent>[/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude/izakaya@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for Izakaya's gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
 - If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<agent>/`.
 
 ---
