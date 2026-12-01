@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_ARCHIVE_STATUSES = ("completed", "rejected")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
@@ -33,6 +34,8 @@ FRONTMATTER_KEY_ORDER = (
     "subject",
     "priority",
     "created_at",
+    "model",
+    "tokens_total",
     "status",
     "archived_at",
     "rejection_reason",
@@ -112,6 +115,8 @@ def yaml_parse_scalar(raw: str) -> Any:
             return text[1:-1]
     if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
         return text[1:-1].replace("''", "'")
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
     return text
 
 
@@ -202,6 +207,10 @@ def load_config(home: Path) -> Dict[str, Any]:
                 "sound": "default",
                 "max_subject_length": 80,
             },
+            "coda": {
+                "enabled": True,
+                "always_append": True,
+            },
         }
     try:
         return json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -234,9 +243,105 @@ def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
                 "sound": "default",
                 "max_subject_length": 80,
             },
+            "coda": {
+                "enabled": True,
+                "always_append": True,
+            },
         }
         save_config(home, cfg)
     return home
+
+
+def parse_nonneg_int(value: Optional[str]) -> Optional[int]:
+    if value is None:
+        return None
+    cleaned = str(value).strip().replace(",", "").replace("_", "")
+    if cleaned.isdigit():
+        return int(cleaned)
+    return None
+
+
+def format_token_value(value: Any) -> str:
+    if isinstance(value, int):
+        return f"{value:,}"
+    as_int = parse_nonneg_int(str(value))
+    if as_int is not None:
+        return f"{as_int:,}"
+    return str(value).strip()
+
+
+def render_coda(
+    sender: str,
+    timestamp: str,
+    model: Optional[str] = None,
+    tokens_in: Optional[str] = None,
+    tokens_out: Optional[str] = None,
+    tokens_cached: Optional[str] = None,
+    tokens_reasoning: Optional[str] = None,
+    tokens_total: Optional[Any] = None,
+    cost: Optional[str] = None,
+    context_usage: Optional[str] = None,
+    quotas: Optional[List[str]] = None,
+    coda_note: Optional[str] = None,
+) -> Tuple[str, Optional[Any]]:
+    """Build a standardized Markdown Coda section and resolved total token count."""
+    resolved_total: Optional[Any] = tokens_total
+    if resolved_total is None:
+        in_i = parse_nonneg_int(tokens_in)
+        out_i = parse_nonneg_int(tokens_out)
+        if in_i is not None and out_i is not None:
+            resolved_total = in_i + out_i
+    else:
+        parsed_total = parse_nonneg_int(str(resolved_total))
+        if parsed_total is not None:
+            resolved_total = parsed_total
+
+    token_parts: List[str] = []
+    if tokens_in is not None:
+        token_parts.append(f"input `{format_token_value(tokens_in)}`")
+    if tokens_out is not None:
+        token_parts.append(f"output `{format_token_value(tokens_out)}`")
+    if tokens_cached is not None:
+        token_parts.append(f"cached `{format_token_value(tokens_cached)}`")
+    if tokens_reasoning is not None:
+        token_parts.append(f"reasoning `{format_token_value(tokens_reasoning)}`")
+    if resolved_total is not None:
+        token_parts.append(f"total `{format_token_value(resolved_total)}`")
+
+    lines = ["---", "", "## Coda"]
+    if model:
+        lines.append(f"- **Agent / Model**: `{sender}` / `{model.strip()}`")
+    else:
+        lines.append(f"- **Agent / Model**: `{sender}` (model not reported)")
+
+    if token_parts:
+        lines.append(f"- **Token Spend**: {' · '.join(token_parts)}")
+    else:
+        lines.append("- **Token Spend**: unavailable (not reported by harness)")
+
+    if cost:
+        lines.append(f"- **Estimated Cost**: `{cost.strip()}`")
+
+    if context_usage:
+        lines.append(f"- **Context Window**: `{context_usage.strip()}`")
+    else:
+        lines.append("- **Context Window**: unavailable (not reported by harness)")
+
+    cleaned_quotas = [q.strip() for q in (quotas or []) if q and q.strip()]
+    if len(cleaned_quotas) == 1:
+        lines.append(f"- **Quotas**: {cleaned_quotas[0]}")
+    elif len(cleaned_quotas) > 1:
+        lines.append("- **Quotas**:")
+        for q in cleaned_quotas:
+            lines.append(f"  - {q}")
+    else:
+        lines.append("- **Quotas**: unavailable (not reported by harness)")
+
+    if coda_note:
+        lines.append(f"- **Note**: {coda_note.strip()}")
+
+    lines.append(f"- **Reported At**: `{timestamp}`")
+    return "\n".join(lines) + "\n", resolved_total
 
 
 def iter_state_files(
@@ -450,6 +555,10 @@ def cmd_read(args: argparse.Namespace) -> int:
     print(f"Priority:    {meta.get('priority', 'normal')}")
     print(f"Created-At:  {meta.get('created_at')} ({format_age(created_dt)} ago)")
     print(f"Subject:     {meta.get('subject')}")
+    if meta.get("model"):
+        print(f"Model:       {meta.get('model')}")
+    if meta.get("tokens_total") is not None:
+        print(f"Tokens:      {format_token_value(meta.get('tokens_total'))}")
     if meta.get("status"):
         print(f"Status:      {meta.get('status')}")
     if meta.get("rejection_reason"):
@@ -513,9 +622,64 @@ def cmd_send(args: argparse.Namespace) -> int:
         raise AmailError("One of --body-file or --body is required.")
 
     dt = now_local()
+    timestamp = format_iso_timestamp(dt)
     msg_id = generate_message_id(dt)
     if not thread_id:
         thread_id = generate_thread_id()
+
+    # Coda handling: append standardized token spend & quota coda
+    has_metric_flags = any(
+        [
+            args.model,
+            args.tokens_in is not None,
+            args.tokens_out is not None,
+            args.tokens_cached is not None,
+            args.tokens_reasoning is not None,
+            args.tokens_total is not None,
+            args.cost,
+            args.context_usage,
+            args.quota,
+            args.coda_note,
+        ]
+    )
+    if args.no_coda and (args.coda or has_metric_flags):
+        raise AmailError("Cannot combine --no-coda with --coda or coda metric flags.")
+
+    body_has_coda = bool(CODA_HEADING_RE.search(body))
+    if has_metric_flags and body_has_coda:
+        raise AmailError(
+            "Body already contains a '## Coda' section; omit CLI coda metric flags "
+            "or remove the inline Coda section to avoid duplication."
+        )
+
+    cfg = load_config(home)
+    coda_cfg = cfg.get("coda", {})
+    auto_append_coda = bool(coda_cfg.get("enabled", True) and coda_cfg.get("always_append", True))
+
+    should_append_coda = False
+    if has_metric_flags or args.coda:
+        should_append_coda = not body_has_coda
+    elif not args.no_coda and not body_has_coda and auto_append_coda:
+        should_append_coda = True
+
+    resolved_tokens_total: Optional[Any] = None
+    if should_append_coda:
+        coda_block, resolved_tokens_total = render_coda(
+            sender=sender,
+            timestamp=timestamp,
+            model=args.model,
+            tokens_in=args.tokens_in,
+            tokens_out=args.tokens_out,
+            tokens_cached=args.tokens_cached,
+            tokens_reasoning=args.tokens_reasoning,
+            tokens_total=args.tokens_total,
+            cost=args.cost,
+            context_usage=args.context_usage,
+            quotas=args.quota,
+            coda_note=args.coda_note,
+        )
+        body_trimmed = body.rstrip("\n")
+        body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
 
     frontmatter: Dict[str, Any] = {
         "id": msg_id,
@@ -526,8 +690,12 @@ def cmd_send(args: argparse.Namespace) -> int:
         "reply_to": reply_to,
         "subject": subject,
         "priority": priority,
-        "created_at": format_iso_timestamp(dt),
+        "created_at": timestamp,
     }
+    if args.model:
+        frontmatter["model"] = args.model.strip()
+    if resolved_tokens_total is not None:
+        frontmatter["tokens_total"] = resolved_tokens_total
 
     inbox_dir = home / "inbox" / recipient
     inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -544,7 +712,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     content = render_message(frontmatter, body)
     atomic_write_text(target, content)
 
-    result = {
+    result: Dict[str, Any] = {
         "id": msg_id,
         "thread_id": thread_id,
         "in_reply_to": in_reply_to,
@@ -556,6 +724,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         "created_at": frontmatter["created_at"],
         "path": str(target),
     }
+    if args.model:
+        result["model"] = frontmatter["model"]
+    if resolved_tokens_total is not None:
+        result["tokens_total"] = resolved_tokens_total
+    result["coda_appended"] = should_append_coda
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -735,6 +908,22 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_PRIORITIES,
         help="Priority level (default: normal).",
     )
+    p_send.add_argument("--model", help="Coda: model name reported by the sending agent.")
+    p_send.add_argument("--tokens-in", dest="tokens_in", help="Coda: input tokens spent.")
+    p_send.add_argument("--tokens-out", dest="tokens_out", help="Coda: output tokens spent.")
+    p_send.add_argument("--tokens-cached", dest="tokens_cached", help="Coda: cached/cache-read tokens.")
+    p_send.add_argument("--tokens-reasoning", dest="tokens_reasoning", help="Coda: reasoning/thinking tokens.")
+    p_send.add_argument("--tokens-total", dest="tokens_total", help="Coda: total tokens (auto-summed from in+out if omitted).")
+    p_send.add_argument("--cost", help="Coda: estimated or reported dollar cost (e.g. '$0.12').")
+    p_send.add_argument("--context-usage", dest="context_usage", help="Coda: context window usage (e.g. '42k / 200k (21%)').")
+    p_send.add_argument(
+        "--quota",
+        action="append",
+        help="Coda: quota/rate-limit line as reported by harness (repeatable).",
+    )
+    p_send.add_argument("--coda-note", dest="coda_note", help="Coda: optional reporting note.")
+    p_send.add_argument("--coda", action="store_true", help="Always append a standardized Coda section.")
+    p_send.add_argument("--no-coda", dest="no_coda", action="store_true", help="Do not auto-append a Coda section.")
     p_send.add_argument("--json", action="store_true", help="Output JSON.")
     p_send.set_defaults(func=cmd_send)
 

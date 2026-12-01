@@ -119,12 +119,128 @@ class TestAmailCLI(unittest.TestCase):
         leftovers = [p for p in path.parent.iterdir() if p.name.startswith(".tmp")]
         self.assertEqual(leftovers, [])
 
-        # Verify read round-trip
+        # Verify read round-trip (auto-appends standardized Coda by default)
         read_proc = self.run_amail("read", sent["id"], "--json")
         read_data = json.loads(read_proc.stdout)
         self.assertEqual(read_data["frontmatter"]["id"], sent["id"])
         self.assertEqual(read_data["frontmatter"]["in_reply_to"], None)
-        self.assertEqual(read_data["body"], body_text)
+        self.assertTrue(read_data["body"].startswith(body_text))
+        self.assertIn("## Coda", read_data["body"])
+        self.assertIn("unavailable (not reported by harness)", read_data["body"])
+
+    def test_send_coda_with_full_metrics_and_quotas(self) -> None:
+        self.run_amail("init")
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude",
+                "--to",
+                "antigravity",
+                "--subject",
+                "Metrics handoff",
+                "--model",
+                "Claude Sonnet 4",
+                "--tokens-in",
+                "14200",
+                "--tokens-out",
+                "2850",
+                "--tokens-cached",
+                "9100",
+                "--cost",
+                "$0.08",
+                "--context-usage",
+                "42k / 200k (21%)",
+                "--quota",
+                "5h window: 18% used",
+                "--quota",
+                "weekly: 9% used",
+                "--coda-note",
+                "Session cumulative",
+                "--body",
+                "## Objective\nCheck metrics.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(sent["model"], "Claude Sonnet 4")
+        self.assertEqual(sent["tokens_total"], 17050)
+        self.assertTrue(sent["coda_appended"])
+
+        read_data = json.loads(self.run_amail("read", sent["id"], "--json").stdout)
+        self.assertEqual(read_data["frontmatter"]["model"], "Claude Sonnet 4")
+        self.assertEqual(read_data["frontmatter"]["tokens_total"], 17050)
+        body = read_data["body"]
+        self.assertIn("## Coda", body)
+        self.assertIn("`claude` / `Claude Sonnet 4`", body)
+        self.assertIn("input `14,200` · output `2,850` · cached `9,100` · total `17,050`", body)
+        self.assertIn("**Estimated Cost**: `$0.08`", body)
+        self.assertIn("**Context Window**: `42k / 200k (21%)`", body)
+        self.assertIn("  - 5h window: 18% used", body)
+        self.assertIn("  - weekly: 9% used", body)
+        self.assertIn("**Note**: Session cumulative", body)
+
+        read_human = self.run_amail("read", sent["id"]).stdout
+        self.assertIn("Model:       Claude Sonnet 4", read_human)
+        self.assertIn("Tokens:      17,050", read_human)
+
+    def test_send_coda_preserves_inline_and_supports_no_coda(self) -> None:
+        self.run_amail("init")
+        inline_body = "## Objective\nPing.\n\n## Coda\n- Custom inline coda\n"
+        sent_inline = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Inline coda",
+                "--body",
+                inline_body,
+                "--json",
+            ).stdout
+        )
+        self.assertFalse(sent_inline["coda_appended"])
+        read_inline = json.loads(self.run_amail("read", sent_inline["id"], "--json").stdout)
+        self.assertEqual(read_inline["body"].count("## Coda"), 1)
+
+        # Combining inline ## Coda with CLI metric flags should fail cleanly
+        conflict = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude",
+            "--subject",
+            "Conflict",
+            "--model",
+            "Test",
+            "--body",
+            inline_body,
+            expect_ok=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+
+        # --no-coda skips auto-appending
+        sent_plain = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "No coda",
+                "--no-coda",
+                "--body",
+                "## Objective\nPlain body.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertFalse(sent_plain["coda_appended"])
+        read_plain = json.loads(self.run_amail("read", sent_plain["id"], "--json").stdout)
+        self.assertEqual(read_plain["body"], "## Objective\nPlain body.\n")
+        self.assertNotIn("## Coda", read_plain["body"])
 
     def test_send_stdin_and_special_subject_characters(self) -> None:
         self.run_amail("init")

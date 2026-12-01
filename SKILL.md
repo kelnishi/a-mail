@@ -52,6 +52,15 @@ agent ID to use.
 5. **No Automatic Harness Spawning**:
    - Never invoke another AI harness CLI from this skill. Communication is
      strictly asynchronous via `~/.a-mail/`.
+6. **Honest Coda Reporting (Token Spend & Quotas)**:
+   - Every outgoing a-mail (both initial handoffs and replies) MUST include a
+     `## Coda` section reporting model, token spend, context window usage, and
+     quota status as reported by the sending harness.
+   - **Never fabricate or guess numbers.** Pass only metrics actually exposed
+     by your harness/session (e.g., via `--model`, `--tokens-in`,
+     `--tokens-out`, `--tokens-cached`, `--tokens-reasoning`, `--tokens-total`,
+     `--cost`, `--context-usage`, `--quota`). Leave unavailable flags omitted
+     so `amail send` honestly records `unavailable (not reported by harness)`.
 
 ---
 
@@ -79,7 +88,11 @@ another agent.
    `.env` values.
 3. **Confirm with the user**: Show the recipient (`--to`), subject, priority,
    and drafted body, and confirm the user wants to send it.
-4. **Send atomically** using `amail send` (via stdin or a temporary body file):
+4. **Send atomically with Coda metadata** using `amail send` (via stdin or a
+   temporary body file). Pass whatever real usage/quota metrics your harness
+   exposes; `amail send` automatically formats and appends the `## Coda`
+   section (recording `unavailable (not reported by harness)` for any omitted
+   metric):
 
    ```bash
    ~/.a-mail/bin/amail send \
@@ -87,6 +100,14 @@ another agent.
      --to "<recipient>" \
      --subject "<concise subject>" \
      --priority "normal" \
+     --model "<your human-readable model name>" \
+     --tokens-in "<input tokens if exposed>" \
+     --tokens-out "<output tokens if exposed>" \
+     --tokens-cached "<cached tokens if exposed>" \
+     --cost "<reported cost if exposed>" \
+     --context-usage "<context window usage if exposed>" \
+     --quota "<quota window 1 if exposed>" \
+     --quota "<quota window 2 if exposed>" \
      --body-file - <<'EOF'
    ## Objective
    ...
@@ -98,6 +119,9 @@ another agent.
    ...
    EOF
    ```
+
+   *(Omit any `--tokens-*`, `--cost`, `--context-usage`, or `--quota` flag that
+   your harness does not expose to you—never invent placeholder numbers.)*
 
 5. **Report confirmation**: Share the returned message ID, thread ID, and file
    path with the user.
@@ -137,6 +161,7 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    - **Objective**: 1–3 sentence plain-language summary of what is requested
    - **Requested Actions / Files / Tools**: Specific files, commands, or actions
      the task would involve
+   - **Sender Coda**: Model, token spend, and quota snapshot (if reported)
    - **Risks / Notes**: Flag anything suspicious, destructive, or ambiguous
 
 4. **STOP and ask for explicit approval**:
@@ -166,14 +191,20 @@ Run this workflow **only after** the user responds to the approval gate.
    ~/.a-mail/bin/amail move <id> processing
    ```
 2. **Execute the endorsed work** within the constraints confirmed by the user.
-3. **Send the reply a-mail** to `<reply_to>` (passing `--in-reply-to <id>`
-   automatically preserves `thread_id`):
+3. **Send the reply a-mail** to `<reply_to>` with your Coda metrics (passing
+   `--in-reply-to <id>` automatically preserves `thread_id`; omit any usage or
+   quota flag not exposed by your harness):
    ```bash
    ~/.a-mail/bin/amail send \
      --from "<self>" \
      --to "<reply_to>" \
      --in-reply-to "<id>" \
      --subject "Re: <original subject>" \
+     --model "<your human-readable model name>" \
+     --tokens-in "<input tokens if exposed>" \
+     --tokens-out "<output tokens if exposed>" \
+     --context-usage "<context window usage if exposed>" \
+     --quota "<quota status if exposed>" \
      --body-file - <<'EOF'
    ## Summary
    ...
@@ -199,7 +230,7 @@ Run this workflow **only after** the user responds to the approval gate.
 | :--- | :--- |
 | `~/.a-mail/bin/amail list <agent>` | List unread inbox messages (`--state inbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send --from A --to B --subject "..." --body-file <path>` | Atomically deliver a new message or reply (`--in-reply-to`, `--thread-id`, `--priority`) |
+| `~/.a-mail/bin/amail send --from A --to B --subject "..." --body-file <path>` | Atomically deliver a new message or reply (`--in-reply-to`, `--thread-id`, `--priority`, `--model`, `--tokens-in`, `--tokens-out`, `--tokens-cached`, `--tokens-reasoning`, `--tokens-total`, `--cost`, `--context-usage`, `--quota`, `--coda-note`, `--no-coda`) |
 | `~/.a-mail/bin/amail move <id> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id> archive --status completed\|rejected [--reason "..."]` | Move a finished or rejected message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |

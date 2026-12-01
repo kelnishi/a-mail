@@ -49,11 +49,18 @@ Options:
 # Read a message
 ~/.a-mail/bin/amail read amail_20261201_011500_a1b2
 
-# Send a new message (atomically)
+# Send a new message (atomically) with Coda token spend & quota telemetry
 ~/.a-mail/bin/amail send \
   --from antigravity \
   --to claude \
   --subject "Review API schema" \
+  --model "Gemini 4 Neon (High)" \
+  --tokens-in 14200 \
+  --tokens-out 2850 \
+  --tokens-cached 9100 \
+  --context-usage "38k / 1M (3.8%)" \
+  --quota "5h window: 12% used" \
+  --quota "weekly: 4% used" \
   --body-file /path/to/brief.md
 
 # Reply to an existing message (inherits thread_id automatically)

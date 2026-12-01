@@ -19,5 +19,9 @@
     "backend": "auto",
     "sound": "default",
     "max_subject_length": 80
+  },
+  "coda": {
+    "enabled": true,
+    "always_append": true
   }
 }
