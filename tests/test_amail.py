@@ -965,8 +965,9 @@ class TestAmailCLI(unittest.TestCase):
 
     def test_security_permissions_and_receive_hardening(self) -> None:
         self.run_amail("init")
-        self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((self.home / "config.json").stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((self.home / "config.json").stat().st_mode), 0o600)
 
         sent = json.loads(
             self.run_amail(
@@ -982,7 +983,8 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(stat.S_IMODE(Path(sent["path"]).stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(Path(sent["path"]).stat().st_mode), 0o600)
 
         # Strict --expected-node must reject inbound mail missing @<node>
         unqualified_mail = (
@@ -1226,6 +1228,53 @@ class TestAmailCLI(unittest.TestCase):
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
+
+    def test_group_b_bom_stripping_and_node_sources(self) -> None:
+        self.run_amail("init")
+
+        # B3: amail node --json reports exact source: hostname -> config -> env
+        self.env.pop("AMAIL_NODE", None)
+        n_host = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_host["source"], "hostname")
+        self.assertTrue(n_host["node"])
+
+        self.run_amail("node", "set", "win-box")
+        n_cfg = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_cfg, {"node": "win-box", "source": "config"})
+
+        self.env["AMAIL_NODE"] = "env-override"
+        try:
+            n_env = json.loads(self.run_amail("node", "--json").stdout)
+            self.assertEqual(n_env, {"node": "env-override", "source": "env"})
+        finally:
+            self.env.pop("AMAIL_NODE", None)
+
+        # B1: UTF-8 BOM in config.json (PowerShell-style) loads cleanly
+        cfg_path = self.home / "config.json"
+        cfg_raw = cfg_path.read_text(encoding="utf-8")
+        cfg_path.write_bytes(b"\xef\xbb\xbf" + cfg_raw.encode("utf-8"))
+        n_cfg_bom = json.loads(self.run_amail("node", "--json").stdout)
+        self.assertEqual(n_cfg_bom, {"node": "win-box", "source": "config"})
+
+        # B1: UTF-8 BOM + CRLF in inbound mail is accepted by receive and readable by check/read
+        bom_mail = (
+            "\ufeff---\r\n"
+            'id: "amail_20261201_121000_bom1"\r\n'
+            'thread_id: "thr_bom001"\r\n'
+            'thread_name: "win-bom"\r\n'
+            'from: "antigravity@macbook"\r\n'
+            'to: "claude@win-box"\r\n'
+            'subject: "From PowerShell with BOM"\r\n'
+            'created_at: "2026-12-01T12:10:00-08:00"\r\n'
+            "---\r\n\r\nHello from Windows.\r\n"
+        )
+        bom_path = Path(self._tmpdir.name) / "bom.md"
+        bom_path.write_bytes(bom_mail.encode("utf-8"))
+        recv = json.loads(self.run_amail("receive", "--file", str(bom_path), "--json").stdout)
+        self.assertFalse(recv["duplicate"])
+        read_bom = json.loads(self.run_amail("read", "win-bom", "--json").stdout)
+        self.assertEqual(read_bom["frontmatter"]["subject"], "From PowerShell with BOM")
+        self.assertIn("Hello from Windows.", read_bom["body"])
 
 
 if __name__ == "__main__":

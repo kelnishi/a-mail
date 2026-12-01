@@ -13,6 +13,8 @@ All notable changes to **a-mail** are documented in this file.
 - **ID-only duplicate detection** in `amail receive`: matches exact frontmatter `id` only (never `thread_name` or filename) and treats multiple existing matches as a duplicate.
 - **Canonical `<harness>.<model>` agent names**: dots are now allowed inside agent names (never leading, trailing, or doubled), supporting `<agent>/<project>@<node>`.
 - **Unconditional `from` validation & filename sanitization** in `amail receive`: always validates `from` and derives inbox filenames from validated frontmatter regardless of `--file` source.
+- **Windows / UTF-8 BOM support**: strip leading `U+FEFF` before parsing in `receive`, message reads, `config.json`, `amail_json_cfg.py`, and `amail-notify.sh`; added `windows-latest` to GitHub Actions CI.
+- **Normalized `amail node --json` source field**: reports `"env"`, `"config"`, or `"hostname"`.
 - Added `--version` flag to `amail` and `docs/RECEIVE-CONTRACT.md`.
 
 ## [0.1.0] - 2026-12-01

@@ -280,6 +280,8 @@ def render_message(frontmatter: Dict[str, Any], body: str) -> str:
 
 
 def parse_message_text(text: str) -> Tuple[Dict[str, Any], str]:
+    if text.startswith("\ufeff"):
+        text = text[1:]
     normalized = text.replace("\r\n", "\n")
     lines = normalized.split("\n")
     if not lines or lines[0].strip() != "---":
@@ -365,7 +367,10 @@ def load_config(home: Path) -> Dict[str, Any]:
             },
         }
     try:
-        return json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg = cfg_path.read_text(encoding="utf-8")
+        if raw_cfg.startswith("\ufeff"):
+            raw_cfg = raw_cfg[1:]
+        return json.loads(raw_cfg)
     except (OSError, json.JSONDecodeError) as exc:
         raise AmailError(f"Failed to load {cfg_path}: {exc}") from exc
 
@@ -1289,9 +1294,9 @@ def cmd_node(args: argparse.Namespace) -> int:
         return 0
 
     resolved = get_local_node(cfg)
-    if os.environ.get("AMAIL_NODE"):
-        source = "env:AMAIL_NODE"
-    elif cfg.get("node"):
+    if os.environ.get("AMAIL_NODE", "").strip():
+        source = "env"
+    elif isinstance(cfg.get("node"), str) and cfg.get("node", "").strip():
         source = "config"
     else:
         source = "hostname"

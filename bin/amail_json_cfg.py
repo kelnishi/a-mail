@@ -60,7 +60,10 @@ def update_json_file(
         st = path.stat()
         orig_mode = stat.S_IMODE(st.st_mode)
         raw_bytes = path.read_bytes()
-        text = raw_bytes.decode("utf-8").strip()
+        text = raw_bytes.decode("utf-8")
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        text = text.strip()
         if text:
             loaded = json.loads(text)
             if not isinstance(loaded, dict):
@@ -80,11 +83,17 @@ def update_json_file(
     fd, tmp_name = tempfile.mkstemp(prefix=".amail-tmp-", suffix=".json", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, orig_mode)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, orig_mode)
         with os.fdopen(fd, "wb") as fh:
             fh.write(rendered)
             fh.flush()
             os.fsync(fh.fileno())
+        if not hasattr(os, "fchmod"):
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
         os.replace(tmp_path, path)
     except Exception:
         try:

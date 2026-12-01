@@ -119,6 +119,7 @@ extract_frontmatter_field() {
   local key="$2"
   awk -v k="$key" '
     NR == 1 {
+      sub(/^\xef\xbb\xbf/, "", $0)
       sub(/\r$/, "", $0)
       if ($0 != "---") exit
       in_fm = 1

@@ -15,9 +15,10 @@ Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI codin
 ## Requirements
 
 - **Python 3.9+** (standard library only — zero third-party runtime dependencies)
-- **macOS or Linux**:
-  - CLI (`amail`), stdio MCP server (`amail mcp`), `SKILL.md`, and Tier 2 `SessionStart` hooks work on both **macOS and Linux**.
-  - Passive desktop notifications (`launchd` `WatchPaths` / `osascript`) are **macOS-only** (`install.sh` automatically skips the LaunchAgent on Linux).
+- **macOS, Linux, or Windows**:
+  - **CLI (`bin/amail`)**, **stdio MCP server (`amail mcp`)**, **`amail receive`**, and **`SKILL.md`** work across **macOS, Linux, and Windows** (default bus at `~/.a-mail/`, i.e. `%USERPROFILE%\.a-mail\` on Windows; leading UTF-8 BOMs written by PowerShell/Windows editors are stripped automatically).
+  - **`install.sh`** and Tier 2 `SessionStart` hooks are provided for **macOS and Linux**.
+  - Passive desktop notifications (`launchd` `WatchPaths` / `osascript`) are **macOS-only** and harmlessly skipped/absent on Linux and Windows.
 
 ---
 

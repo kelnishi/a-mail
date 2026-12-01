@@ -16,6 +16,7 @@ amail receive --file <path|-> [--expected-node <node> | --any-node] [--json] [--
 
 UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Markdown body.
 
+- A leading UTF-8 byte-order mark (`U+FEFF`, commonly written by PowerShell and Windows editors) is stripped before parsing in `receive`, `read`/`list`/`check`, `config.json` loading, and `amail-notify.sh`.
 - CRLF is accepted for parsing. The message is stored **byte-for-byte as received** (`receive` never rewrites frontmatter).
 - Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
 
@@ -69,6 +70,5 @@ Delivery is atomic: a hidden `.tmp.*` file created with `0600` permissions in th
 
 | # | Item | Status |
 | :--- | :--- | :--- |
-| 4 | Strip leading UTF-8 BOM (`U+FEFF`) before parsing | Planned (Group B) |
 | 5 | Refuse unregistered agents in `config.json` unless `--allow-unregistered` | Planned (Group C) |
 | 8 | Persistent ID index under `state/` so `receive` avoids full-bus scans at high volume | Later |
