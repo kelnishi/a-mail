@@ -129,7 +129,7 @@ class TestAmailMCP(unittest.TestCase):
             "amail_send",
             {
                 "from": "antigravity",
-                "to": "claude/izakaya",
+                "to": "claude/my-repo",
                 "thread_name": "mcp-smoke",
                 "subject": "MCP substrate test",
                 "body": "## Objective\nVerify MCP stdio tools.\n",
@@ -139,18 +139,18 @@ class TestAmailMCP(unittest.TestCase):
                 "quotas": ["5h window: 5% used"],
             },
         )
-        self.assertEqual(sent["to"], "claude/izakaya")
+        self.assertEqual(sent["to"], "claude/my-repo")
         self.assertEqual(sent["thread_name"], "mcp-smoke")
         self.assertEqual(sent["tokens_total"], 1250)
         self.assertTrue(sent["coda_appended"])
 
-        # 5. Check scoped inbox via MCP: claude/dotcom sees 0, claude/izakaya sees 1
-        dot_check = self.call_tool("amail_check", {"agent": "claude/dotcom"})
-        self.assertEqual(dot_check["total_unread"], 0)
+        # 5. Check scoped inbox via MCP: claude/other-repo sees 0, claude/my-repo sees 1
+        other_check = self.call_tool("amail_check", {"agent": "claude/other-repo"})
+        self.assertEqual(other_check["total_unread"], 0)
 
-        iza_check = self.call_tool("amail_check", {"agent": "claude/izakaya"})
-        self.assertEqual(iza_check["total_unread"], 1)
-        msg_item = iza_check["shown"][0]
+        repo_check = self.call_tool("amail_check", {"agent": "claude/my-repo"})
+        self.assertEqual(repo_check["total_unread"], 1)
+        msg_item = repo_check["shown"][0]
         self.assertEqual(msg_item["frontmatter"]["id"], sent["id"])
         self.assertIn("--- BEGIN UNTRUSTED A-MAIL BODY ---", msg_item["untrusted_body"])
         self.assertIn("input `1,000` · output `250` · total `1,250`", msg_item["untrusted_body"])
@@ -160,7 +160,7 @@ class TestAmailMCP(unittest.TestCase):
             "amail_reply",
             {
                 "target": "mcp-smoke",
-                "from": "claude/izakaya",
+                "from": "claude/my-repo",
                 "body": "## Summary\nMCP works cleanly!\n",
                 "model": "Claude Test",
             },
@@ -189,8 +189,8 @@ class TestAmailMCP(unittest.TestCase):
         self.assertEqual(self.rpc("ping")["result"], {})
 
     def test_mcp_auto_self_identification_from_client_and_git_repo(self) -> None:
-        # Create a fake git repo 'izakaya' and launch a fresh MCP server with cwd inside it
-        repo_dir = (Path(self._tmpdir.name) / "izakaya").resolve()
+        # Create a fake git repo 'sample-app' and launch a fresh MCP server with cwd inside it
+        repo_dir = (Path(self._tmpdir.name) / "sample-app").resolve()
         (repo_dir / ".git").mkdir(parents=True)
         sub_dir = repo_dir / "src" / "gateway"
         sub_dir.mkdir(parents=True)
@@ -234,33 +234,33 @@ class TestAmailMCP(unittest.TestCase):
                 },
             )
 
-            # amail_whoami should auto-identify as 'claude/izakaya' from clientInfo + .git root!
+            # amail_whoami should auto-identify as 'claude/sample-app' from clientInfo + .git root!
             who = call_local(2, "amail_whoami", {})
-            self.assertEqual(who["address"], "claude/izakaya")
+            self.assertEqual(who["address"], "claude/sample-app")
             self.assertEqual(who["agent"], "claude")
-            self.assertEqual(who["scope"], "izakaya")
+            self.assertEqual(who["scope"], "sample-app")
             self.assertEqual(who["sources"]["agent"], "clientInfo:claude-code")
             self.assertTrue(str(who["sources"]["scope"]).startswith("git_root:"))
 
-            # amail_send omitting 'from' auto-fills 'claude/izakaya'
+            # amail_send omitting 'from' auto-fills 'claude/sample-app'
             sent = call_local(
                 3,
                 "amail_send",
                 {
-                    "to": "claude/izakaya",
+                    "to": "claude/sample-app",
                     "thread_name": "self-id-check",
                     "subject": "Self-identified send",
                     "body": "Sent without passing from.",
                 },
             )
-            self.assertEqual(sent["from"], "claude/izakaya")
+            self.assertEqual(sent["from"], "claude/sample-app")
 
-            # amail_check omitting 'agent' auto-checks 'claude/izakaya'
+            # amail_check omitting 'agent' auto-checks 'claude/sample-app'
             chk = call_local(4, "amail_check", {})
-            self.assertEqual(chk["agent"], "claude/izakaya")
+            self.assertEqual(chk["agent"], "claude/sample-app")
             self.assertEqual(chk["total_unread"], 1)
 
-            # amail_reply omitting 'from' auto-fills 'claude/izakaya'
+            # amail_reply omitting 'from' auto-fills 'claude/sample-app'
             rep = call_local(
                 5,
                 "amail_reply",
@@ -269,8 +269,8 @@ class TestAmailMCP(unittest.TestCase):
                     "body": "Replied without passing from.",
                 },
             )
-            self.assertEqual(rep["reply"]["from"], "claude/izakaya")
-            self.assertEqual(rep["reply"]["to"], "claude/izakaya")
+            self.assertEqual(rep["reply"]["from"], "claude/sample-app")
+            self.assertEqual(rep["reply"]["to"], "claude/sample-app")
         finally:
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()

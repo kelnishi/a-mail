@@ -4,7 +4,7 @@ argument-hint: "[<agent>[/<scope>][@<node>] <message>]"
 description: >-
   Multi-agent asynchronous handoff and inbox skill using the local ~/.a-mail/
   message bus. Use when the user types /a-mail (either bare to check inbox, or
-  with a recipient and message like "/a-mail claude/izakaya this proposal"),
+  with a recipient and message like "/a-mail claude/my-repo this proposal"),
   asks to check mail or inbox, wants to send a task handoff to another AI agent
   (Antigravity, Claude Code, Codex, etc.), or asks to reply to, archive, or
   manage an a-mail message.
@@ -40,7 +40,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | Invocation | Action |
 | :--- | :--- |
 | `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
-| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/izakaya this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/my-repo this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
@@ -56,14 +56,14 @@ Determine your own agent ID before reading or sending mail:
 | Codex | `codex` |
 
 If `$AMAIL_AGENT` is set in the environment (including a scoped address like
-`claude/izakaya`), use that value. If you are running in another harness, check
+`claude/my-repo`), use that value. If you are running in another harness, check
 `~/.a-mail/bin/amail agents` or ask the user which agent ID to use.
 
 ### Scoped & Federated Addressing (`<agent>[/<scope>][@<node>]`)
 
 - **Local harness**: `<agent>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<agent>/`.
-- **Scoped session (same machine)**: `<agent>/<scope>` (e.g., `claude/izakaya`, `claude/dotcom`) — delivers to `~/.a-mail/inbox/<agent>/` with `to: "<agent>/<scope>"`. Checking `amail check claude/izakaya` shows unscoped `claude` mail plus `claude/izakaya` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
-- **Remote machine (via Izakaya)**: `<agent>[/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude/izakaya@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for Izakaya's gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
+- **Scoped session (same machine)**: `<agent>/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<agent>/` with `to: "<agent>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
+- **Remote machine (via external gateway forwarder)**: `<agent>[/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
 - If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<agent>/`.
 
 ---
@@ -277,7 +277,7 @@ reject).
 | `~/.a-mail/bin/amail send --from A --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded [--reason "..."]` | Move a finished, rejected, or forwarded message into `archive/YYYY-MM/` |
-| `~/.a-mail/bin/amail receive --file <path\|->` | Idempotently deliver an inbound forwarded message from an Izakaya gateway |
+| `~/.a-mail/bin/amail receive --file <path\|->` | Idempotently deliver an inbound forwarded message from an external gateway |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |

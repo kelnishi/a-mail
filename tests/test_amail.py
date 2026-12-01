@@ -78,8 +78,8 @@ class TestAmailCLI(unittest.TestCase):
         self.run_amail("init")
         body_file = Path(self._tmpdir.name) / "brief.md"
         body_text = (
-            "## Objective\nReview PCB layout constraints.\n\n"
-            "## Context & Constraints\n- /abs/path/to/board.kicad_pcb\n\n"
+            "## Objective\nReview API rate-limit constraints.\n\n"
+            "## Context & Constraints\n- /abs/path/to/router.py\n\n"
             "## Expected Deliverable\nShort critique.\n"
         )
         body_file.write_text(body_text, encoding="utf-8")
@@ -91,7 +91,7 @@ class TestAmailCLI(unittest.TestCase):
             "--to",
             "claude",
             "--subject",
-            "Review PCB layout constraints for Z1 controller",
+            "Review API rate-limit constraints for gateway",
             "--priority",
             "high",
             "--body-file",
@@ -112,7 +112,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(path.parent, self.home / "inbox" / "claude")
         self.assertRegex(
             path.name,
-            r"^\d{8}-\d{6}_antigravity_to_claude_review-pcb-layout-constraints-for-z1-con\.md$",
+            r"^\d{8}-\d{6}_antigravity_to_claude_review-api-rate-limit-constraints-for-ga\.md$",
         )
 
         # Ensure no leftover .tmp files exist in inbox
@@ -599,15 +599,15 @@ class TestAmailCLI(unittest.TestCase):
                 "--to",
                 "claude",
                 "--subject",
-                "Review Z1 controller PCB constraints",
+                "Review API router timeout settings",
                 "--body",
-                "## Objective\nCheck traces.\n",
+                "## Objective\nCheck timeouts.\n",
                 "--json",
             ).stdout
         )
-        self.assertEqual(m2["thread_name"], "review-z1-controller-pcb")
+        self.assertEqual(m2["thread_name"], "review-api-router-timeout")
 
-    def test_federated_addressing_outbox_and_izakaya_receive(self) -> None:
+    def test_federated_addressing_outbox_and_gateway_receive(self) -> None:
         # Simulate two separate machine buses: 'macbook' and 'gpu-box'
         bus_a = (Path(self._tmpdir.name) / "bus-macbook").resolve()
         bus_b = (Path(self._tmpdir.name) / "bus-gpubox").resolve()
@@ -652,7 +652,7 @@ class TestAmailCLI(unittest.TestCase):
                 "--to",
                 "claude@gpu-box",
                 "--thread-name",
-                "izakaya-hop",
+                "gateway-hop",
                 "--subject",
                 "Run GPU benchmark",
                 "--body",
@@ -672,7 +672,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(len(outbox_rows), 1)
         self.assertEqual(outbox_rows[0]["id"], outbound["id"])
 
-        # 3. Izakaya gateway forwards raw file to gpu-box via `amail receive --file -`
+        # 3. External gateway forwards raw file to gpu-box via `amail receive --file -`
         raw_payload = Path(outbound["path"]).read_text(encoding="utf-8")
         delivered = json.loads(
             run_on(
@@ -690,7 +690,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(delivered["agent"], "claude")
         self.assertEqual(Path(delivered["path"]).parent, bus_b / "inbox" / "claude")
 
-        # Idempotent retry from Izakaya must not duplicate
+        # Idempotent retry from gateway must not duplicate
         retry = json.loads(
             run_on(
                 bus_b,
@@ -731,7 +731,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(reply["target_node"], "macbook")
         self.assertEqual(reply["from"], "claude@gpu-box")
         self.assertEqual(reply["to"], "antigravity@macbook")
-        self.assertEqual(reply["thread_name"], "izakaya-hop")
+        self.assertEqual(reply["thread_name"], "gateway-hop")
         self.assertEqual(Path(reply["path"]).parent, bus_b / "outbox" / "macbook")
 
         # 5. Reject traversal / malformed node addresses
@@ -866,63 +866,63 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        # 2. Scoped to claude/izakaya
-        iza = json.loads(
+        # 2. Scoped to claude/backend
+        scoped_be = json.loads(
             self.run_amail(
                 "send",
                 "--from",
                 "antigravity",
                 "--to",
-                "claude/izakaya",
+                "claude/backend",
                 "--thread-name",
-                "iza-proposal",
+                "be-proposal",
                 "--subject",
-                "Izakaya proposal",
+                "Backend proposal",
                 "--body",
-                "For izakaya only.",
+                "For backend only.",
                 "--json",
             ).stdout
         )
-        # 3. Scoped to claude/dotcom
-        dot = json.loads(
+        # 3. Scoped to claude/frontend
+        scoped_fe = json.loads(
             self.run_amail(
                 "send",
                 "--from",
                 "antigravity",
                 "--to",
-                "claude/dotcom",
+                "claude/frontend",
                 "--thread-name",
-                "dotcom-fix",
+                "fe-fix",
                 "--subject",
-                "Dotcom fix",
+                "Frontend fix",
                 "--body",
-                "For dotcom only.",
+                "For frontend only.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(iza["to"], "claude/izakaya")
-        self.assertEqual(Path(iza["path"]).parent, self.home / "inbox" / "claude")
-        self.assertIn("claude~izakaya", Path(iza["path"]).name)
+        self.assertEqual(scoped_be["to"], "claude/backend")
+        self.assertEqual(Path(scoped_be["path"]).parent, self.home / "inbox" / "claude")
+        self.assertIn("claude~backend", Path(scoped_be["path"]).name)
 
         # Unscoped `check claude` sees all 3
         all_chk = json.loads(self.run_amail("check", "claude", "--json").stdout)
         self.assertEqual(all_chk["total_unread"], 3)
 
-        # Scoped `check claude/izakaya` sees broadcast + izakaya (2), NOT dotcom
-        iza_chk = json.loads(self.run_amail("check", "claude/izakaya", "--json").stdout)
-        self.assertEqual(iza_chk["total_unread"], 2)
-        iza_ids = {item["frontmatter"]["id"] for item in iza_chk["shown"]}
-        self.assertEqual(iza_ids, {bcast["id"], iza["id"]})
-        self.assertNotIn(dot["id"], iza_ids)
+        # Scoped `check claude/backend` sees broadcast + backend (2), NOT frontend
+        be_chk = json.loads(self.run_amail("check", "claude/backend", "--json").stdout)
+        self.assertEqual(be_chk["total_unread"], 2)
+        be_ids = {item["frontmatter"]["id"] for item in be_chk["shown"]}
+        self.assertEqual(be_ids, {bcast["id"], scoped_be["id"]})
+        self.assertNotIn(scoped_fe["id"], be_ids)
 
         # Scoped count and hook-check match the same filter
-        self.assertEqual(self.run_amail("count", "claude/izakaya").stdout.strip(), "2")
-        hook = json.loads(self.run_amail("hook-check", "claude/izakaya", "--format", "claude").stdout)
+        self.assertEqual(self.run_amail("count", "claude/backend").stdout.strip(), "2")
+        hook = json.loads(self.run_amail("hook-check", "claude/backend", "--format", "claude").stdout)
         ctx = hook["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("iza-proposal", ctx)
-        self.assertNotIn("dotcom-fix", ctx)
+        self.assertIn("be-proposal", ctx)
+        self.assertNotIn("fe-fix", ctx)
 
-        # Combined scoped + remote node: claude/izakaya@gpu-box
+        # Combined scoped + remote node: claude/backend@gpu-box
         self.run_amail("node", "set", "macbook")
         remote_scoped = json.loads(
             self.run_amail(
@@ -930,9 +930,9 @@ class TestAmailCLI(unittest.TestCase):
                 "--from",
                 "antigravity/a-mail",
                 "--to",
-                "claude/izakaya@gpu-box",
+                "claude/backend@gpu-box",
                 "--thread-name",
-                "remote-iza",
+                "remote-be",
                 "--subject",
                 "Remote scoped",
                 "--body",
@@ -942,7 +942,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertEqual(remote_scoped["delivery"], "outbox")
         self.assertEqual(remote_scoped["from"], "antigravity/a-mail@macbook")
-        self.assertEqual(remote_scoped["to"], "claude/izakaya@gpu-box")
+        self.assertEqual(remote_scoped["to"], "claude/backend@gpu-box")
         self.assertEqual(Path(remote_scoped["path"]).parent, self.home / "outbox" / "gpu-box")
 
         # Reject path traversal in scope

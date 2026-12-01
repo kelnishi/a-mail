@@ -229,7 +229,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Optional agent address (<agent> or <agent>/<scope>); defaults to auto-identified self.",
+                    "description": "Optional agent address (<agent> or <agent>/<scope>, e.g. 'claude/my-repo'); defaults to auto-identified self.",
                 },
                 "cwd": {
                     "type": "string",
@@ -297,7 +297,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Atomically compose and deliver an a-mail to <agent>[/<scope>][@<node>]. "
             "Local recipients deliver to inbox/<agent>/; remote @<node> recipients spool "
-            "to outbox/<node>/ for Izakaya gateway forwarding. Never embed secrets."
+            "to outbox/<node>/ for an external gateway forwarder. Never embed secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -558,7 +558,7 @@ def _dispatch_tool(
             agent_raw = resolved.get("address")
         if not agent_raw:
             raise core.AmailError(
-                "Could not auto-identify agent; pass 'agent' (e.g. 'antigravity' or 'claude/izakaya') or set AMAIL_AGENT."
+                "Could not auto-identify agent; pass 'agent' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
         agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
         display_addr = core.format_address(agent, scope)
@@ -633,7 +633,7 @@ def _dispatch_tool(
             sender_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
         if not sender_raw:
             raise core.AmailError(
-                "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/izakaya') or set AMAIL_AGENT."
+                "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
         send_ns = argparse.Namespace(
             sender=str(sender_raw),
@@ -670,7 +670,7 @@ def _dispatch_tool(
             sender_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
         if not sender_raw:
             raise core.AmailError(
-                "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/izakaya') or set AMAIL_AGENT."
+                "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
         target = str(arguments["target"])
         parent_state, _, parent_meta, _ = core.find_message(home, target)

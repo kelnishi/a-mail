@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # install.sh — Idempotent installer for the a-mail multi-agent messaging system.
 #
-# Creates ~/.a-mail/ layout, symlinks bin/amail & bin/amail-notify.sh, symlinks
-# SKILL.md into installed AI harness skill directories, and optionally installs
-# the passive macOS LaunchAgent notifier.
+# Creates ~/.a-mail/ layout, installs a fast direct-Python amail launcher,
+# symlinks SKILL.md into installed AI harness skill directories, merges Tier 2
+# SessionStart hooks and stdio MCP configs while preserving file permissions,
+# and installs the passive macOS LaunchAgent notifier.
 
 set -euo pipefail
 
@@ -20,9 +21,12 @@ ALL_HARNESSES=0
 DRY_RUN=0
 EXTRA_HARNESS_DIRS=()
 
-PLIST_LABEL="com.user.amail.notifier"
+PLIST_LABEL="io.github.kelnishi.amail.notifier"
+LEGACY_PLIST_LABEL="com.user.amail.notifier"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_DEST="$LAUNCH_AGENTS_DIR/${PLIST_LABEL}.plist"
+LEGACY_PLIST_DEST="$LAUNCH_AGENTS_DIR/${LEGACY_PLIST_LABEL}.plist"
+JSON_CFG_HELPER="$REPO_DIR/bin/amail_json_cfg.py"
 
 usage() {
   cat <<'EOF'
@@ -173,7 +177,7 @@ echo "==> Installing a-mail from $REPO_DIR"
 echo "    AMAIL_HOME: $AMAIL_HOME"
 
 # 1. Ensure scripts are executable
-run_cmd chmod +x "$REPO_DIR/bin/amail" "$REPO_DIR/bin/amail-notify.sh"
+run_cmd chmod +x "$REPO_DIR/bin/amail" "$REPO_DIR/bin/amail-notify.sh" "$JSON_CFG_HELPER"
 
 # 2. Create ~/.a-mail directory structure
 echo "==> Setting up $AMAIL_HOME directory structure"
@@ -243,36 +247,7 @@ if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail-inbox SessionStart hook into $AGY_HOOKS"
     else
-      mkdir -p "$(dirname "$AGY_HOOKS")"
-      TMPDIR=/tmp "$PYTHON_BIN" - "$AGY_HOOKS" "$AMAIL_CMD" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-
-hooks_path = Path(sys.argv[1])
-amail_cmd = sys.argv[2]
-
-data = {}
-if hooks_path.exists():
-    raw = hooks_path.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise SystemExit(f"Expected JSON object in {hooks_path}")
-
-data["a-mail-inbox"] = {
-    "SessionStart": [
-        {
-            "type": "command",
-            "command": f"{amail_cmd} hook-check antigravity --format antigravity",
-            "timeout": 5,
-        }
-    ]
-}
-
-tmp = hooks_path.with_suffix(".json.tmp")
-tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp, hooks_path)
-PYEOF
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-agy-hook "$AGY_HOOKS" "$AMAIL_CMD"
       echo "  [configured] Antigravity SessionStart hook in $AGY_HOOKS"
     fi
   fi
@@ -282,50 +257,7 @@ PYEOF
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge SessionStart hook into $CLAUDE_SETTINGS"
     else
-      mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
-      TMPDIR=/tmp "$PYTHON_BIN" - "$CLAUDE_SETTINGS" "$AMAIL_CMD" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-
-settings_path = Path(sys.argv[1])
-amail_cmd = sys.argv[2]
-target_cmd = f"{amail_cmd} hook-check claude --format claude"
-
-data = {}
-if settings_path.exists():
-    raw = settings_path.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise SystemExit(f"Expected JSON object in {settings_path}")
-
-hooks = data.setdefault("hooks", {})
-session_start = hooks.setdefault("SessionStart", [])
-
-already = False
-for entry in session_start:
-    for h in entry.get("hooks", []):
-        cmd = str(h.get("command", ""))
-        if "amail hook-check claude" in cmd:
-            h["command"] = target_cmd
-            already = True
-
-if not already:
-    session_start.append(
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": target_cmd,
-                }
-            ]
-        }
-    )
-
-tmp = settings_path.with_suffix(".json.tmp")
-tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp, settings_path)
-PYEOF
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-claude-hook "$CLAUDE_SETTINGS" "$AMAIL_CMD"
       echo "  [configured] Claude Code SessionStart hook in $CLAUDE_SETTINGS"
     fi
   fi
@@ -341,35 +273,7 @@ if [[ "$INSTALL_MCP" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail MCP server into $AGY_MCP"
     else
-      mkdir -p "$(dirname "$AGY_MCP")"
-      TMPDIR=/tmp "$PYTHON_BIN" - "$AGY_MCP" "$AMAIL_CMD" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-
-mcp_path = Path(sys.argv[1])
-amail_cmd = sys.argv[2]
-
-data = {}
-if mcp_path.exists():
-    raw = mcp_path.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise SystemExit(f"Expected JSON object in {mcp_path}")
-
-servers = data.setdefault("mcpServers", {})
-servers["a-mail"] = {
-    "command": amail_cmd,
-    "args": ["mcp"],
-    "env": {
-        "AMAIL_AGENT": "antigravity",
-    },
-}
-
-tmp = mcp_path.with_suffix(".json.tmp")
-tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp, mcp_path)
-PYEOF
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$AGY_MCP" "$AMAIL_CMD" antigravity
       echo "  [configured] Antigravity MCP server in $AGY_MCP"
     fi
   fi
@@ -379,35 +283,7 @@ PYEOF
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail MCP server into $CLAUDE_JSON"
     else
-      TMPDIR=/tmp "$PYTHON_BIN" - "$CLAUDE_JSON" "$AMAIL_CMD" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-
-cfg_path = Path(sys.argv[1])
-amail_cmd = sys.argv[2]
-
-data = {}
-if cfg_path.exists():
-    raw = cfg_path.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise SystemExit(f"Expected JSON object in {cfg_path}")
-
-servers = data.setdefault("mcpServers", {})
-servers["a-mail"] = {
-    "type": "stdio",
-    "command": amail_cmd,
-    "args": ["mcp"],
-    "env": {
-        "AMAIL_AGENT": "claude",
-    },
-}
-
-tmp = cfg_path.with_suffix(".json.tmp")
-tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp, cfg_path)
-PYEOF
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$CLAUDE_JSON" "$AMAIL_CMD" claude --stdio-type
       echo "  [configured] Claude Code MCP server in $CLAUDE_JSON"
     fi
   fi
@@ -438,12 +314,24 @@ if [[ "$INSTALL_NOTIFIER" -eq 1 ]]; then
     run_cmd mkdir -p "$LAUNCH_AGENTS_DIR"
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      echo "  [dry-run] render $REPO_DIR/templates/com.user.amail.notifier.plist.tmpl -> $PLIST_DEST"
+      if [[ -f "$LEGACY_PLIST_DEST" ]]; then
+        echo "  [dry-run] remove legacy LaunchAgent $LEGACY_PLIST_DEST"
+      fi
+      echo "  [dry-run] render $REPO_DIR/templates/${PLIST_LABEL}.plist.tmpl -> $PLIST_DEST"
       echo "  [dry-run] launchctl bootout gui/$(id -u) $PLIST_DEST || true"
       echo "  [dry-run] launchctl bootstrap gui/$(id -u) $PLIST_DEST"
     else
-      TMPDIR=/tmp "$PYTHON_BIN" - "$REPO_DIR/templates/com.user.amail.notifier.plist.tmpl" "$PLIST_DEST" "$AMAIL_HOME" "$RESOLVED_MODE" <<'PYEOF'
-import os
+      UID_NUM="$(id -u)"
+      # Clean up legacy com.user.amail.notifier LaunchAgent if present
+      if [[ -f "$LEGACY_PLIST_DEST" ]]; then
+        if [[ "$LOAD_NOTIFIER" -eq 1 ]]; then
+          launchctl bootout "gui/${UID_NUM}" "$LEGACY_PLIST_DEST" >/dev/null 2>&1 || true
+        fi
+        rm -f "$LEGACY_PLIST_DEST"
+        echo "  [migrated] removed legacy LaunchAgent $LEGACY_PLIST_DEST"
+      fi
+
+      TMPDIR=/tmp "$PYTHON_BIN" - "$REPO_DIR/templates/${PLIST_LABEL}.plist.tmpl" "$PLIST_DEST" "$AMAIL_HOME" "$RESOLVED_MODE" <<'PYEOF'
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -493,7 +381,6 @@ PYEOF
       echo "  [wrote] $PLIST_DEST"
 
       if [[ "$LOAD_NOTIFIER" -eq 1 ]]; then
-        UID_NUM="$(id -u)"
         launchctl bootout "gui/${UID_NUM}" "$PLIST_DEST" >/dev/null 2>&1 || true
         if launchctl bootstrap "gui/${UID_NUM}" "$PLIST_DEST"; then
           echo "  [loaded] LaunchAgent $PLIST_LABEL active"
@@ -511,4 +398,4 @@ fi
 echo ""
 echo "==> Done! Quick check:"
 echo "    $AMAIL_HOME/bin/amail agents"
-echo "    $AMAIL_HOME/bin/amail list antigravity"
+echo "    $AMAIL_HOME/bin/amail check antigravity"

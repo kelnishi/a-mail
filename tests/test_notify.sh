@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Integration tests for bin/amail-notify.sh and install.sh (in an isolated temp dir).
+# Integration tests for bin/amail-notify.sh, install.sh, and uninstall.sh
+# (runs in an isolated temporary directory; passes on both macOS and Linux).
 
 set -euo pipefail
 
@@ -7,6 +8,25 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AMAIL_BIN="$REPO_ROOT/bin/amail"
 NOTIFY_BIN="$REPO_ROOT/bin/amail-notify.sh"
 INSTALL_BIN="$REPO_ROOT/install.sh"
+UNINSTALL_BIN="$REPO_ROOT/uninstall.sh"
+
+resolve_python_bin() {
+  local candidate
+  for candidate in \
+    /opt/homebrew/bin/python3 \
+    /usr/local/bin/python3 \
+    /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/bin/python3 \
+    /Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/bin/python3
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  command -v python3
+}
+
+PYTHON_BIN="$(resolve_python_bin)"
 
 TMP_ROOT="$(mktemp -d /tmp/amail-test.XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -28,37 +48,36 @@ assert_contains() {
   fi
 }
 
-echo "[1/7] Initialize bus and send test messages"
-python3 "$AMAIL_BIN" init >/dev/null
+echo "[1/8] Initialize bus and send test messages"
+"$PYTHON_BIN" "$AMAIL_BIN" init >/dev/null
 
-MSG1_JSON="$(python3 "$AMAIL_BIN" send \
+MSG1_JSON="$("$PYTHON_BIN" "$AMAIL_BIN" send \
   --from antigravity \
   --to claude \
-  --thread-name z1-layout \
+  --thread-name api-layout \
   --priority urgent \
-  --subject 'Review "Z1": $(touch /tmp/pwned) & layout' \
+  --subject 'Review "API": $(touch /tmp/pwned) & layout' \
   --body '## Objective\nCheck layout.' \
   --json)"
 
-MSG1_PATH="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$MSG1_JSON")"
-MSG1_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MSG1_JSON")"
+MSG1_PATH="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$MSG1_JSON")"
+MSG1_ID="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$MSG1_JSON")"
 
-echo "[2/7] Verify frontmatter parsing & injection-safe dry-run notification"
+echo "[2/8] Verify frontmatter parsing & injection-safe dry-run notification"
 OUT1="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --dry-run)"
 assert_contains "$OUT1" "title=a-mail for claude" "title mismatch"
-assert_contains "$OUT1" "subtitle=From antigravity [z1-layout · urgent]" "subtitle mismatch"
-assert_contains "$OUT1" 'message=Review "Z1": $(touch /tmp/pwned) & layout' "subject mismatch"
+assert_contains "$OUT1" "subtitle=From antigravity [api-layout · urgent]" "subtitle mismatch"
+assert_contains "$OUT1" 'message=Review "API": $(touch /tmp/pwned) & layout' "subject mismatch"
 [[ ! -e /tmp/pwned ]] || fail "command substitution was executed!"
 
-echo "[3/7] Verify hidden .tmp files are ignored"
+echo "[3/8] Verify hidden .tmp files are ignored"
 TMP_MAIL="$AMAIL_HOME/inbox/claude/.tmp.halfwritten.md"
 printf '%s\n' "---" 'id: "tmp_1"' 'from: "codex"' 'to: "claude"' 'subject: "Half"' "---" > "$TMP_MAIL"
 OUT_TMP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$TMP_MAIL" --dry-run)"
 [[ -z "$OUT_TMP" ]] || fail "hidden .tmp file should have been ignored, got: $OUT_TMP"
 rm -f "$TMP_MAIL"
 
-echo "[4/7] Verify dedup tracking and config enabled=false"
-# Simulate marking MSG1 as notified, then verify --scan skips it
+echo "[4/8] Verify dedup tracking and config enabled=false"
 printf '%s\n' "$MSG1_ID" >> "$AMAIL_HOME/state/notified.txt"
 OUT_SCAN_DUP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --scan --dry-run)"
 [[ -z "$OUT_SCAN_DUP" ]] || fail "expected dedup to suppress already-notified message, got: $OUT_SCAN_DUP"
@@ -66,8 +85,7 @@ OUT_SCAN_DUP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --scan --dry-run)"
 OUT_FORCE="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
 assert_contains "$OUT_FORCE" "title=a-mail for claude" "--force did not override dedup"
 
-# Disable notifications in config.json and verify silence
-python3 - "$AMAIL_HOME/config.json" <<'PYEOF'
+"$PYTHON_BIN" - "$AMAIL_HOME/config.json" <<'PYEOF'
 import json, sys
 p = sys.argv[1]
 cfg = json.load(open(p))
@@ -77,13 +95,17 @@ PYEOF
 OUT_DISABLED="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
 [[ -z "$OUT_DISABLED" ]] || fail "notifications should be suppressed when enabled=false"
 
-echo "[5/7] Verify install.sh in isolated HOME (symlinks, Tier 2 hooks, MCP configs preserving existing, plist)"
+echo "[5/8] Verify install.sh in isolated HOME (symlinks, 0600 permissions, hooks, MCP, legacy migration)"
 FAKE_HOME="$TMP_ROOT/fakehome"
-mkdir -p "$FAKE_HOME/.gemini/config" "$FAKE_HOME/.claude"
+mkdir -p "$FAKE_HOME/.gemini/config" "$FAKE_HOME/.claude" "$FAKE_HOME/Library/LaunchAgents"
 printf '%s\n' '{"existing-hook": {"Stop": []}}' > "$FAKE_HOME/.gemini/config/hooks.json"
 printf '%s\n' '{"mcpServers": {"existing-srv": {"command": "echo"}}}' > "$FAKE_HOME/.gemini/config/mcp_config.json"
 printf '%s\n' '{"theme": "dark", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}}' > "$FAKE_HOME/.claude/settings.json"
 printf '%s\n' '{"numStartups": 42, "mcpServers": {"other": {"type": "stdio", "command": "true"}}}' > "$FAKE_HOME/.claude.json"
+chmod 600 "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json"
+
+# Simulate legacy LaunchAgent plist on macOS to test migration cleanup
+printf '%s\n' '<plist/>' > "$FAKE_HOME/Library/LaunchAgents/com.user.amail.notifier.plist"
 
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
@@ -99,25 +121,34 @@ do
   [[ -L "$link" ]] || fail "Expected symlink at $link"
 done
 
-echo "[6/7] Validate rendered LaunchAgent plist with plutil -lint and check idempotency"
-PLIST_FILE="$FAKE_HOME/Library/LaunchAgents/com.user.amail.notifier.plist"
-[[ -f "$PLIST_FILE" ]] || fail "Expected LaunchAgent plist at $PLIST_FILE"
-if command -v plutil >/dev/null 2>&1; then
-  plutil -lint "$PLIST_FILE" >/dev/null
+echo "[6/8] Validate rendered LaunchAgent plist on macOS (skipped on non-macOS) and check idempotency"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PLIST_FILE="$FAKE_HOME/Library/LaunchAgents/io.github.kelnishi.amail.notifier.plist"
+  LEGACY_PLIST="$FAKE_HOME/Library/LaunchAgents/com.user.amail.notifier.plist"
+  [[ -f "$PLIST_FILE" ]] || fail "Expected LaunchAgent plist at $PLIST_FILE"
+  [[ ! -e "$LEGACY_PLIST" ]] || fail "Expected legacy LaunchAgent plist to be removed"
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$PLIST_FILE" >/dev/null
+  fi
+  grep -Fq "io.github.kelnishi.amail.notifier" "$PLIST_FILE" || fail "Expected reverse-DNS label in plist"
+  grep -Fq "WatchPaths" "$PLIST_FILE" || fail "Expected WatchPaths in rendered plist"
+  grep -Fq ".a-mail/inbox/claude" "$PLIST_FILE" || fail "Expected claude inbox in WatchPaths"
+else
+  echo "  [skip] LaunchAgent checks (non-macOS)"
 fi
-grep -Fq "WatchPaths" "$PLIST_FILE" || fail "Expected WatchPaths in rendered plist"
-grep -Fq ".a-mail/inbox/claude" "$PLIST_FILE" || fail "Expected claude inbox in WatchPaths"
 
 # Verify install.sh is idempotent on second run
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
-echo "[7/7] Verify Tier 2 hooks & MCP configs merged cleanly without duplicating or clobbering existing config"
-python3 - \
+echo "[7/8] Verify Tier 2 hooks, MCP configs, 0600 permissions, and .a-mail.bak backups"
+"$PYTHON_BIN" - \
   "$FAKE_HOME/.gemini/config/hooks.json" \
   "$FAKE_HOME/.claude/settings.json" \
   "$FAKE_HOME/.gemini/config/mcp_config.json" \
   "$FAKE_HOME/.claude.json" <<'PYEOF'
-import json, sys
+import json, stat, sys
+from pathlib import Path
+
 agy = json.load(open(sys.argv[1]))
 assert "existing-hook" in agy, "existing Antigravity hook clobbered!"
 assert "a-mail-inbox" in agy, "a-mail-inbox hook missing!"
@@ -128,13 +159,36 @@ cmds = [h["command"] for e in ss for h in e.get("hooks", [])]
 assert "echo existing" in cmds, "existing Claude SessionStart hook clobbered!"
 amail_cmds = [c for c in cmds if "amail hook-check claude" in c]
 assert len(amail_cmds) == 1, f"expected 1 a-mail Claude hook, got {len(amail_cmds)}"
-agy_mcp = json.load(open(sys.argv[3]))
+
+agy_mcp_p = Path(sys.argv[3])
+agy_mcp = json.load(agy_mcp_p.open())
 assert "existing-srv" in agy_mcp["mcpServers"], "existing Antigravity MCP server clobbered!"
 assert agy_mcp["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from Antigravity!"
-claude_json = json.load(open(sys.argv[4]))
+assert stat.S_IMODE(agy_mcp_p.stat().st_mode) == 0o600, f"mcp_config.json mode changed to {oct(stat.S_IMODE(agy_mcp_p.stat().st_mode))}"
+
+claude_p = Path(sys.argv[4])
+claude_json = json.load(claude_p.open())
 assert claude_json.get("numStartups") == 42, "existing ~/.claude.json key clobbered!"
 assert "other" in claude_json["mcpServers"], "existing Claude MCP server clobbered!"
 assert claude_json["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from ~/.claude.json!"
+assert stat.S_IMODE(claude_p.stat().st_mode) == 0o600, f"~/.claude.json mode changed to {oct(stat.S_IMODE(claude_p.stat().st_mode))}"
+
+backup_p = Path(f"{claude_p}.a-mail.bak")
+assert backup_p.is_file(), "expected one-time .a-mail.bak backup for ~/.claude.json"
+assert stat.S_IMODE(backup_p.stat().st_mode) == 0o600, "backup file must be 0600"
+PYEOF
+
+echo "[8/8] Verify uninstall.sh cleans up cleanly while preserving 0600 permissions and existing entries"
+HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$UNINSTALL_BIN" >/dev/null
+"$PYTHON_BIN" - "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json" <<'PYEOF'
+import json, stat, sys
+from pathlib import Path
+
+for raw in sys.argv[1:]:
+    p = Path(raw)
+    data = json.load(p.open())
+    assert "a-mail" not in data.get("mcpServers", {}), f"a-mail still present in {p}"
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600, f"{p} mode changed after uninstall"
 PYEOF
 
 echo "ALL NOTIFY & INSTALL TESTS PASSED"

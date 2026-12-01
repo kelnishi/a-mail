@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# uninstall.sh — Cleanly uninstalls a-mail LaunchAgent and symlinks.
+# uninstall.sh — Cleanly uninstalls a-mail LaunchAgent, hooks, MCP entries, and symlinks.
 # Preserves ~/.a-mail/ messages unless --purge is passed.
 
 set -euo pipefail
 
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AMAIL_HOME="${AMAIL_HOME:-$HOME/.a-mail}"
-PLIST_LABEL="com.user.amail.notifier"
-PLIST_DEST="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
+JSON_CFG_HELPER="$REPO_DIR/bin/amail_json_cfg.py"
 PURGE=0
 
 for arg in "$@"; do
@@ -24,11 +24,34 @@ for arg in "$@"; do
   esac
 done
 
-if [[ "$(uname -s)" == "Darwin" && -f "$PLIST_DEST" ]]; then
+resolve_python_bin() {
+  local candidate
+  for candidate in \
+    /opt/homebrew/bin/python3 \
+    /usr/local/bin/python3 \
+    /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/bin/python3 \
+    /Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/bin/python3
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  command -v python3
+}
+
+PYTHON_BIN="$(resolve_python_bin)"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
   UID_NUM="$(id -u)"
-  launchctl bootout "gui/${UID_NUM}" "$PLIST_DEST" >/dev/null 2>&1 || true
-  rm -f "$PLIST_DEST"
-  echo "[removed] LaunchAgent $PLIST_DEST"
+  for plist_label in io.github.kelnishi.amail.notifier com.user.amail.notifier; do
+    plist_dest="$HOME/Library/LaunchAgents/${plist_label}.plist"
+    if [[ -f "$plist_dest" ]]; then
+      launchctl bootout "gui/${UID_NUM}" "$plist_dest" >/dev/null 2>&1 || true
+      rm -f "$plist_dest"
+      echo "[removed] LaunchAgent $plist_dest"
+    fi
+  done
 fi
 
 for skill_link in \
@@ -43,76 +66,12 @@ do
   fi
 done
 
-if [[ -f "$HOME/.gemini/config/hooks.json" ]]; then
-  TMPDIR=/tmp python3 - "$HOME/.gemini/config/hooks.json" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-try:
-    data = json.loads(p.read_text(encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-if isinstance(data, dict) and "a-mail-inbox" in data:
-    del data["a-mail-inbox"]
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    print(f"[removed] a-mail-inbox hook from {p}")
-PYEOF
+if [[ -f "$JSON_CFG_HELPER" ]]; then
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-agy-hook "$HOME/.gemini/config/hooks.json" || true
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-claude-hook "$HOME/.claude/settings.json" || true
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.gemini/config/mcp_config.json" || true
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.claude.json" || true
 fi
-
-if [[ -f "$HOME/.claude/settings.json" ]]; then
-  TMPDIR=/tmp python3 - "$HOME/.claude/settings.json" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-try:
-    data = json.loads(p.read_text(encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-hooks = data.get("hooks") if isinstance(data, dict) else None
-if isinstance(hooks, dict) and isinstance(hooks.get("SessionStart"), list):
-    new_list = []
-    removed = False
-    for entry in hooks["SessionStart"]:
-        sub = [h for h in entry.get("hooks", []) if "amail hook-check claude" not in str(h.get("command", ""))]
-        if len(sub) != len(entry.get("hooks", [])):
-            removed = True
-        if sub:
-            entry["hooks"] = sub
-            new_list.append(entry)
-    if removed:
-        if new_list:
-            hooks["SessionStart"] = new_list
-        else:
-            del hooks["SessionStart"]
-        tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-        print(f"[removed] a-mail SessionStart hook from {p}")
-PYEOF
-fi
-
-for mcp_cfg in "$HOME/.gemini/config/mcp_config.json" "$HOME/.claude.json"; do
-  if [[ -f "$mcp_cfg" ]]; then
-    TMPDIR=/tmp python3 - "$mcp_cfg" <<'PYEOF'
-import json, os, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-try:
-    data = json.loads(p.read_text(encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-servers = data.get("mcpServers") if isinstance(data, dict) else None
-if isinstance(servers, dict) and "a-mail" in servers:
-    del servers["a-mail"]
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    print(f"[removed] a-mail MCP server from {p}")
-PYEOF
-  fi
-done
 
 if [[ "$PURGE" -eq 1 ]]; then
   rm -rf "$AMAIL_HOME"

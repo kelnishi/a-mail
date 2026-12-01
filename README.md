@@ -1,70 +1,113 @@
 # a-mail
 
-A portable, ToS-compliant multi-agent asynchronous messaging skill system designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard.
+Local-first async messaging (`SKILL.md`, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and ToS-safe.
+
+Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard or Model Context Protocol (MCP).
+
+---
+
+## Requirements
+
+- **Python 3.9+** (standard library only — zero third-party runtime dependencies)
+- **macOS or Linux**:
+  - CLI (`amail`), stdio MCP server (`amail mcp`), `SKILL.md`, and Tier 2 `SessionStart` hooks work on both **macOS and Linux**.
+  - Passive desktop notifications (`launchd` `WatchPaths` / `osascript`) are **macOS-only** (`install.sh` automatically skips the LaunchAgent on Linux).
+
+---
 
 ## Architecture
 
-Messages live as Markdown files with YAML frontmatter inside a single shared local bus at `~/.a-mail/`:
+Messages live as Markdown files with YAML frontmatter inside a shared local bus at `~/.a-mail/` (overrideable via `$AMAIL_HOME`):
 
 ```text
 ~/.a-mail/
-├── config.json              # Registered agent IDs, optional node name & notification preferences
+├── config.json              # Registered agent IDs, optional node name, Coda & notification settings
 ├── inbox/
 │   ├── antigravity/         # Unread mail for Antigravity
 │   ├── claude/              # Unread mail for Claude Code
 │   └── codex/               # Unread mail for Codex
 ├── outbox/
-│   └── <remote-node>/       # Outbound remote mail spooled for Izakaya gateway forwarding
+│   └── <remote-node>/       # Outbound remote mail spooled for an external gateway forwarder
 ├── processing/              # Currently active/endorsed tasks
 ├── archive/                 # Completed, rejected, or forwarded mail (organized by YYYY-MM/)
 ├── state/                   # Passive notifier dedup state & logs
 └── bin/
-    ├── amail                # Deterministic Python 3 (stdlib-only) CLI helper
-    └── amail-notify.sh      # Passive OS notification watcher
+    ├── amail                # Direct-Python launcher for bin/amail
+    └── amail-notify.sh      # Passive OS notification watcher (macOS)
 ```
 
-## Components
+### Core Components
 
-- **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces a **mandatory human approval gate** before executing any incoming mail instructions and a strict **no-secrets** policy.
-- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper providing atomic writes (`tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, `thread_name` handles, `<agent>[/<scope>][@<node>]` addressing, Coda telemetry, compound `check`/`reply`/`reject` commands, and Izakaya gateway `receive`.
-- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_check`, `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` directly over `~/.a-mail/` (~2ms per call, zero shell/sandbox retries). Registered automatically by `install.sh` in Antigravity (`~/.gemini/config/mcp_config.json`) and Claude Code (`~/.claude.json`).
-- **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier` if installed), and deduplicates notifications. Works with either `launchd` `WatchPaths` (zero external dependencies) or `fswatch`.
+- **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces an untrusted-body boundary, a **mandatory human approval gate**, honest Coda reporting, and a strict **no-secrets** policy.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `<agent>[/<scope>][@<node>]` addressing, Coda telemetry, compound `check`/`reply`/`reject` commands, Tier 2 `hook-check`, and `receive` for external gateways.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<agent>[/<project>]` session self-identification.
+- **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier`), and deduplicates notifications.
+
+---
 
 ## Installation
+
+Preview everything `install.sh` will do without modifying any files:
+
+```bash
+./install.sh --dry-run
+```
+
+Run the installer:
 
 ```bash
 ./install.sh
 ```
 
-Options:
+### What `install.sh` Touches in Your Home Directory
+
+| Path | Action |
+| :--- | :--- |
+| `~/.a-mail/` | Creates bus directories, default `config.json` (if missing), direct-Python `bin/amail` launcher, and `bin/amail-notify.sh` symlink |
+| `~/.gemini/config/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.gemini/config` exists or `--all-harnesses`) |
+| `~/.claude/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.claude` exists or `--all-harnesses`) |
+| `~/.codex/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.codex` exists or `--all-harnesses`) |
+| `~/.gemini/config/hooks.json` | Merges passive `a-mail-inbox` `SessionStart` hook (skip with `--no-hooks`) |
+| `~/.claude/settings.json` | Merges passive `SessionStart` hook (skip with `--no-hooks`) |
+| `~/.gemini/config/mcp_config.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
+| `~/.claude.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
+| `~/Library/LaunchAgents/io.github.kelnishi.amail.notifier.plist` | Installs & loads passive macOS notifier (macOS only; skip with `--no-notifier`) |
+
+Every JSON config edit preserves existing file permissions (such as `0600` on `~/.claude.json`), creates new files as `0600`, and saves a one-time `0600` `<file>.a-mail.bak` backup before the first edit.
+
+### Installer Options
+
+- `--home <dir>`: Override a-mail home directory (default: `~/.a-mail`).
 - `--all-harnesses`: Create and link skill directories for Antigravity, Claude Code, and Codex even if a harness directory does not exist yet.
-- `--harness-dir <path>`: Symlink `SKILL.md` into an additional custom harness skill directory.
+- `--harness-dir <path>`: Symlink `SKILL.md` into an additional custom harness skill directory (repeatable).
 - `--notifier-mode auto|watchpaths|fswatch`: Choose `launchd` trigger strategy (`auto` uses `fswatch` if installed, otherwise macOS native `WatchPaths`).
-- `--no-notifier`: Skip LaunchAgent installation.
-- `--dry-run`: Preview actions without modifying the filesystem.
+- `--no-notifier`: Skip installing/loading the macOS LaunchAgent.
+- `--no-load`: Write the LaunchAgent plist without calling `launchctl bootstrap`.
+- `--no-hooks`: Skip configuring Tier 2 `SessionStart` hooks.
+- `--no-mcp`: Skip registering the `a-mail` stdio MCP server.
+- `--dry-run`: Print planned changes without modifying the filesystem.
+
+### Uninstalling
+
+```bash
+./uninstall.sh
+```
+
+`uninstall.sh` unloads and removes the macOS LaunchAgent, removes `SKILL.md` symlinks, and cleanly strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, and `~/.claude.json` while preserving file permissions and keeping your `~/.a-mail/` mail history. Pass `--purge` to also delete `~/.a-mail/`.
+
+---
 
 ## CLI Usage
 
 ```bash
-# Check & read all unread messages in one command
+# Check & read unread messages in one command
 ~/.a-mail/bin/amail check claude
+~/.a-mail/bin/amail check claude/my-repo   # unscoped claude + my-repo scope only
 
-# Reply (inheriting thread_id, thread_name, to, and 'Re:' subject) + archive original in one command
-~/.a-mail/bin/amail reply api-schema \
-  --from claude \
-  --body "## Summary\nLooks solid with two minor notes."
-
-# Reject and archive in one command
-~/.a-mail/bin/amail reject api-schema --reason "Out of scope"
-
-# Low-level commands: list, read, send, move
-~/.a-mail/bin/amail list claude
-~/.a-mail/bin/amail read amail_20261201_011500_a1b2
-
-# Send a new message (atomically) with thread_name and Coda token spend & quota telemetry
+# Send a new message (atomically) with thread_name and Coda telemetry
 ~/.a-mail/bin/amail send \
   --from antigravity \
-  --to claude \
+  --to claude/my-repo \
   --thread-name api-schema \
   --subject "Review API schema" \
   --model "Gemini 4 Neon (High)" \
@@ -73,27 +116,44 @@ Options:
   --tokens-cached 9100 \
   --context-usage "38k / 1M (3.8%)" \
   --quota "5h window: 12% used" \
-  --quota "weekly: 4% used" \
   --body-file /path/to/brief.md
 
-# Reply to an existing message (inherits thread_id automatically)
-~/.a-mail/bin/amail send \
-  --from claude \
-  --in-reply-to amail_20261201_011500_a1b2 \
-  --subject "Re: Review API schema" \
-  --body-file - <<'EOF'
-## Summary
-Reviewed the schema; looks solid with two minor notes.
-EOF
+# Reply (inheriting thread_id, thread_name, to, and 'Re:' subject) + archive original in one command
+~/.a-mail/bin/amail reply api-schema \
+  --from claude/my-repo \
+  --body "## Summary\nLooks solid with two minor notes."
 
-# Move between states
-~/.a-mail/bin/amail move amail_20261201_011500_a1b2 processing
-~/.a-mail/bin/amail move amail_20261201_011500_a1b2 archive --status completed
-~/.a-mail/bin/amail move amail_20261201_011500_a1b2 archive --status rejected --reason "Out of scope"
+# Reject and archive in one command
+~/.a-mail/bin/amail reject api-schema --reason "Out of scope"
 
-# Register a new agent
+# Low-level commands
+~/.a-mail/bin/amail list claude
+~/.a-mail/bin/amail read api-schema
+~/.a-mail/bin/amail move api-schema processing
+~/.a-mail/bin/amail move api-schema archive --status completed
+~/.a-mail/bin/amail agents
 ~/.a-mail/bin/amail agents add gemini-cli
 ```
+
+---
+
+## Multi-Machine Forwarding (`@<node>`)
+
+Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g., `claude/my-repo@gpu-box`) for plugging in an external transport or gateway forwarder:
+
+1. Configure this machine's node name with `~/.a-mail/bin/amail node set <node-name>` (or `$AMAIL_NODE`; defaults to hostname).
+2. Sending to a remote `@<node>` spools the `.md` message atomically into `~/.a-mail/outbox/<node>/` and auto-qualifies `from` / `reply_to` with `@<local-node>` so replies route back automatically.
+3. Your transport/gateway watches `~/.a-mail/outbox/<node>/*.md`, transfers each file to `<node>`, and pipes it into:
+   ```bash
+   ~/.a-mail/bin/amail receive --file - --expected-node <node> --json
+   ```
+   (`amail receive` writes atomically into `inbox/<agent>/` and deduplicates retries by message ID.)
+4. Once delivered, the forwarder archives the sender's outbox copy:
+   ```bash
+   ~/.a-mail/bin/amail move <id> archive --status forwarded
+   ```
+
+---
 
 ## Running Tests
 
@@ -101,3 +161,11 @@ EOF
 python3 -m unittest discover -s tests -v
 bash tests/test_notify.sh
 ```
+
+---
+
+## Contributing & Security
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for design invariants, dev workflow, and PR guidelines.
+- See [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
+- Licensed under the [MIT License](LICENSE).

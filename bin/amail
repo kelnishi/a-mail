@@ -780,7 +780,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
     is_remote = bool(to_node and to_node != local_node)
 
-    # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back via Izakaya.
+    # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
     if is_remote and not sender_node:
         sender_node = local_node
     sender = format_address(sender_agent, sender_scope, sender_node)
@@ -1101,7 +1101,7 @@ def cmd_reject(args: argparse.Namespace) -> int:
 
 
 def cmd_receive(args: argparse.Namespace) -> int:
-    """Deliver an inbound forwarded a-mail (e.g. from an Izakaya gateway) atomically into inbox/<agent>/."""
+    """Deliver an inbound forwarded a-mail (from an external gateway forwarder) atomically into inbox/<agent>/."""
     home = get_amail_home(args.home)
     cfg = load_config(home)
     local_node = get_local_node(cfg)
@@ -1664,10 +1664,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hook.set_defaults(func=cmd_hook_check)
 
-    # receive (Izakaya / gateway inbound delivery)
+    # receive (external gateway inbound delivery)
     p_recv = subparsers.add_parser(
         "receive",
-        help="Atomically deliver an inbound forwarded a-mail (e.g. from an Izakaya gateway) into inbox/<agent>/.",
+        help="Atomically deliver an inbound forwarded a-mail (from an external gateway) into inbox/<agent>/.",
     )
     p_recv.add_argument("--file", required=True, help="Path to inbound .md message file (or '-' for stdin).")
     p_recv.add_argument("--expected-node", dest="expected_node", help="Optional node name guard.")
