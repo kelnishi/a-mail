@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -471,8 +472,10 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("Check formatting", list_out)
 
         read_out = self.run_amail("read", sent["id"]).stdout
-        self.assertIn("--- BEGIN UNTRUSTED A-MAIL BODY ---", read_out)
-        self.assertIn("--- END UNTRUSTED A-MAIL BODY ---", read_out)
+        m_begin = re.search(r"--- BEGIN UNTRUSTED A-MAIL BODY \[([0-9a-f]{6})\] ---", read_out)
+        self.assertIsNotNone(m_begin)
+        nonce = m_begin.group(1)
+        self.assertIn(f"--- END UNTRUSTED A-MAIL BODY [{nonce}] ---", read_out)
         self.assertIn("## Objective", read_out)
 
     def test_count_and_hook_check(self) -> None:
@@ -959,6 +962,89 @@ class TestAmailCLI(unittest.TestCase):
             expect_ok=False,
         )
         self.assertNotEqual(bad_scope.returncode, 0)
+
+    def test_security_permissions_and_receive_hardening(self) -> None:
+        self.run_amail("init")
+        self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.home / "config.json").stat().st_mode), 0o600)
+
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Perms check",
+                "--body",
+                "Private content.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(stat.S_IMODE(Path(sent["path"]).stat().st_mode), 0o600)
+
+        # Strict --expected-node must reject inbound mail missing @<node>
+        unqualified_mail = (
+            "---\n"
+            'id: "amail_20261201_120000_ab12"\n'
+            'thread_id: "thr_123456"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude"\n'
+            'subject: "Missing node"\n'
+            'created_at: "2026-12-01T12:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        )
+        bad_expected = self.run_amail(
+            "receive",
+            "--file",
+            "-",
+            "--expected-node",
+            "gpu-box",
+            stdin_text=unqualified_mail,
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_expected.returncode, 0)
+
+        # Reject inbound mail missing valid 'from'
+        missing_from = (
+            "---\n"
+            'id: "amail_20261201_120001_ab13"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "No sender"\n'
+            "---\n\nBody.\n"
+        )
+        bad_from = self.run_amail(
+            "receive",
+            "--file",
+            "-",
+            "--expected-node",
+            "gpu-box",
+            stdin_text=missing_from,
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad_from.returncode, 0)
+
+        # Reject oversized inbound payload (> 2 MiB)
+        oversized = (
+            "---\n"
+            'id: "amail_20261201_120002_ab14"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "Too big"\n'
+            "---\n\n"
+            + ("A" * (2 * 1024 * 1024 + 100))
+        )
+        too_big = self.run_amail(
+            "receive",
+            "--file",
+            "-",
+            "--expected-node",
+            "gpu-box",
+            stdin_text=oversized,
+            expect_ok=False,
+        )
+        self.assertNotEqual(too_big.returncode, 0)
 
 
 if __name__ == "__main__":

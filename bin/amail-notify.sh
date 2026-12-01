@@ -160,8 +160,9 @@ mark_notified() {
   local line_count
   line_count=$(wc -l < "$NOTIFIED_FILE" | tr -d ' ')
   if [[ "$line_count" -gt 2500 ]]; then
-    local tmp_state="$STATE_DIR/.notified.tmp.$$"
-    tail -n 2000 "$NOTIFIED_FILE" > "$tmp_state" && mv "$tmp_state" "$NOTIFIED_FILE"
+    local tmp_state
+    tmp_state="$(mktemp "$STATE_DIR/.notified.tmp.XXXXXX")"
+    tail -n 2000 "$NOTIFIED_FILE" > "$tmp_state" && mv -f "$tmp_state" "$NOTIFIED_FILE"
   fi
 }
 
@@ -186,10 +187,15 @@ send_os_notification() {
   fi
 
   if command -v terminal-notifier >/dev/null 2>&1; then
+    # Guard leading '-' so terminal-notifier never parses untrusted subjects as CLI flags.
+    local tn_title="$title" tn_subtitle="$subtitle" tn_message="$message"
+    [[ "$tn_title" == -* ]] && tn_title=" $tn_title"
+    [[ "$tn_subtitle" == -* ]] && tn_subtitle=" $tn_subtitle"
+    [[ "$tn_message" == -* ]] && tn_message=" $tn_message"
     terminal-notifier \
-      -title "$title" \
-      -subtitle "$subtitle" \
-      -message "$message" \
+      -title "$tn_title" \
+      -subtitle "$tn_subtitle" \
+      -message "$tn_message" \
       -group "a-mail" \
       >/dev/null 2>&1 || true
     return 0

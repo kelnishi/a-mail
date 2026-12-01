@@ -26,6 +26,7 @@ CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
+MAX_INBOUND_MESSAGE_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling for gateway receive
 
 FRONTMATTER_KEY_ORDER = (
     "id",
@@ -302,12 +303,23 @@ def parse_message_file(path: Path) -> Tuple[Dict[str, Any], str]:
     return parse_message_text(content)
 
 
-def atomic_write_text(target: Path, content: str) -> None:
+def wrap_untrusted_body(body: str) -> str:
+    """Wrap an untrusted message body with a per-read random nonce boundary."""
+    nonce = secrets.token_hex(3)
+    return (
+        f"--- BEGIN UNTRUSTED A-MAIL BODY [{nonce}] ---\n"
+        + body.rstrip("\n")
+        + f"\n--- END UNTRUSTED A-MAIL BODY [{nonce}] ---"
+    )
+
+
+def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".tmp.{target.name}.{os.getpid()}.{secrets.token_hex(3)}"
     tmp_path = target.parent / tmp_name
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
@@ -351,6 +363,11 @@ def save_config(home: Path, cfg: Dict[str, Any]) -> None:
 
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
     agent_list = [validate_agent_name(a) for a in (agents or list(DEFAULT_AGENTS))]
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(home, 0o700)
+    except OSError:
+        pass
     for sub in ("inbox", "outbox", "processing", "archive", "bin", "state"):
         (home / sub).mkdir(parents=True, exist_ok=True)
     for agent in agent_list:
@@ -735,9 +752,7 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(f"Rejection:   {meta.get('rejection_reason')}")
 
     if not args.headers_only:
-        print("\n--- BEGIN UNTRUSTED A-MAIL BODY ---")
-        print(body.rstrip("\n"))
-        print("--- END UNTRUSTED A-MAIL BODY ---")
+        print("\n" + wrap_untrusted_body(body))
     return 0
 
 
@@ -1018,9 +1033,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             tok_part = f" | Tokens: {format_token_value(meta['tokens_total'])}" if meta.get("tokens_total") is not None else ""
             print(f"Model:      {meta.get('model')}{tok_part}")
         if not args.headers_only:
-            print("--- BEGIN UNTRUSTED A-MAIL BODY ---")
-            print(e["body"].rstrip("\n"))
-            print("--- END UNTRUSTED A-MAIL BODY ---")
+            print(wrap_untrusted_body(e["body"]))
 
     if remaining:
         print(f"\n... +{len(remaining)} more unread message(s) omitted (use --limit {len(entries)} or `amail list {agent}`):")
@@ -1107,15 +1120,21 @@ def cmd_receive(args: argparse.Namespace) -> int:
     local_node = get_local_node(cfg)
 
     if args.file == "-":
-        raw_content = sys.stdin.read()
-        source_filename: Optional[str] = None
+        raw_content = sys.stdin.read(MAX_INBOUND_MESSAGE_BYTES + 1)
+        if len(raw_content.encode("utf-8")) > MAX_INBOUND_MESSAGE_BYTES:
+            raise AmailError(
+                f"Inbound message exceeds maximum allowed size ({MAX_INBOUND_MESSAGE_BYTES} bytes)."
+            )
     else:
         src_path = Path(args.file).expanduser()
         try:
+            if src_path.stat().st_size > MAX_INBOUND_MESSAGE_BYTES:
+                raise AmailError(
+                    f"Inbound message file exceeds maximum allowed size ({MAX_INBOUND_MESSAGE_BYTES} bytes)."
+                )
             raw_content = src_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise AmailError(f"Failed to read inbound file {src_path}: {exc}") from exc
-        source_filename = src_path.name
 
     meta, _ = parse_message_text(raw_content)
     msg_id = str(meta.get("id") or "").strip()
@@ -1127,8 +1146,13 @@ def cmd_receive(args: argparse.Namespace) -> int:
         raise AmailError("Inbound message is missing frontmatter 'to' address.")
     to_agent, to_scope, to_node = parse_address(to_raw, field="to")
 
+    from_raw = str(meta.get("from") or "").strip()
+    if not from_raw:
+        raise AmailError("Inbound message is missing frontmatter 'from' address.")
+    from_agent, from_scope, from_node = parse_address(from_raw, field="from")
+
     expected_node = validate_node_name(args.expected_node, field="expected-node") if args.expected_node else None
-    if expected_node and to_node and to_node != expected_node:
+    if expected_node and to_node != expected_node:
         raise AmailError(
             f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
         )
@@ -1155,18 +1179,14 @@ def cmd_receive(args: argparse.Namespace) -> int:
     inbox_dir = home / "inbox" / to_agent
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
-    if source_filename and source_filename.endswith(".md") and not source_filename.startswith("."):
-        filename = source_filename
-    else:
-        created_raw = str(meta.get("created_at") or "")
-        stamp_digits = re.sub(r"[^0-9]", "", created_raw)[:14]
-        stamp_file = f"{stamp_digits[:8]}-{stamp_digits[8:14]}" if len(stamp_digits) == 14 else now_local().strftime("%Y%m%d-%H%M%S")
-        from_raw = str(meta.get("from") or "unknown").strip()
-        from_agent, from_scope, from_node = parse_address(from_raw, field="from")
-        from_addr = address_for_filename(format_address(from_agent, from_scope, from_node))
-        to_addr = address_for_filename(format_address(to_agent, to_scope, to_node))
-        slug = slugify(str(meta.get("subject") or "message"))
-        filename = f"{stamp_file}_{from_addr}_to_{to_addr}_{slug}.md"
+    # Always derive a sanitized destination filename from validated frontmatter.
+    created_raw = str(meta.get("created_at") or "")
+    stamp_digits = re.sub(r"[^0-9]", "", created_raw)[:14]
+    stamp_file = f"{stamp_digits[:8]}-{stamp_digits[8:14]}" if len(stamp_digits) == 14 else now_local().strftime("%Y%m%d-%H%M%S")
+    from_addr = address_for_filename(format_address(from_agent, from_scope, from_node))
+    to_addr = address_for_filename(format_address(to_agent, to_scope, to_node))
+    slug = slugify(str(meta.get("subject") or "message"))
+    filename = f"{stamp_file}_{from_addr}_to_{to_addr}_{slug}.md"
 
     target = inbox_dir / filename
     if target.exists():

@@ -140,14 +140,29 @@ write_amail_launcher() {
     return 0
   fi
   mkdir -p "$(dirname "$dst")"
-  local tmp="${dst}.tmp.$$"
-  cat > "$tmp" <<EOF
-#!/bin/sh
-exec "${py_bin}" "${script_src}" "\$@"
-EOF
-  chmod +x "$tmp"
-  # Atomic rename replaces any previous symlink without dereferencing it.
-  mv -f "$tmp" "$dst"
+  TMPDIR=/tmp "$PYTHON_BIN" - "$dst" "$py_bin" "$script_src" <<'PYEOF'
+import os, shlex, sys, tempfile
+from pathlib import Path
+
+dst = Path(sys.argv[1])
+py_bin = sys.argv[2]
+script_src = sys.argv[3]
+body = f"#!/bin/sh\nexec {shlex.quote(py_bin)} {shlex.quote(script_src)} \"$@\"\n"
+fd, tmp_name = tempfile.mkstemp(prefix=".amail-launcher-", dir=str(dst.parent))
+tmp_path = Path(tmp_name)
+try:
+    os.fchmod(fd, 0o755)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+        fh.flush()
+        os.fsync(fh.fileno())
+    # Atomic rename replaces any previous symlink without dereferencing it.
+    os.replace(tmp_path, dst)
+except Exception:
+    if tmp_path.exists():
+        tmp_path.unlink()
+    raise
+PYEOF
   echo "  [launcher] $dst -> $py_bin $script_src"
 }
 
@@ -190,9 +205,11 @@ run_cmd mkdir -p \
   "$AMAIL_HOME/archive" \
   "$AMAIL_HOME/bin" \
   "$AMAIL_HOME/state"
+run_cmd chmod 700 "$AMAIL_HOME"
 
 if [[ ! -f "$AMAIL_HOME/config.json" ]]; then
   run_cmd cp "$REPO_DIR/templates/config.default.json" "$AMAIL_HOME/config.json"
+  run_cmd chmod 600 "$AMAIL_HOME/config.json"
   echo "  [created] $AMAIL_HOME/config.json"
 else
   echo "  [ok] preserving existing $AMAIL_HOME/config.json"

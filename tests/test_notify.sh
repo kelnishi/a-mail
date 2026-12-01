@@ -176,6 +176,10 @@ assert stat.S_IMODE(claude_p.stat().st_mode) == 0o600, f"~/.claude.json mode cha
 backup_p = Path(f"{claude_p}.a-mail.bak")
 assert backup_p.is_file(), "expected one-time .a-mail.bak backup for ~/.claude.json"
 assert stat.S_IMODE(backup_p.stat().st_mode) == 0o600, "backup file must be 0600"
+
+amail_home = claude_p.parent / ".a-mail"
+assert stat.S_IMODE(amail_home.stat().st_mode) == 0o700, "AMAIL_HOME must be 0700"
+assert stat.S_IMODE((amail_home / "config.json").stat().st_mode) == 0o600, "config.json must be 0600"
 PYEOF
 
 echo "[8/8] Verify uninstall.sh cleans up cleanly while preserving 0600 permissions and existing entries"

@@ -583,11 +583,7 @@ def _dispatch_tool(
                 "_sort_ts": created_dt.timestamp(),
             }
             if not headers_only:
-                item["untrusted_body"] = (
-                    "--- BEGIN UNTRUSTED A-MAIL BODY ---\n"
-                    + body.rstrip("\n")
-                    + "\n--- END UNTRUSTED A-MAIL BODY ---"
-                )
+                item["untrusted_body"] = core.wrap_untrusted_body(body)
             entries.append(item)
         entries.sort(key=lambda e: e["_sort_ts"])
         for e in entries:
@@ -617,11 +613,7 @@ def _dispatch_tool(
             "frontmatter": meta,
         }
         if not headers_only:
-            payload["untrusted_body"] = (
-                "--- BEGIN UNTRUSTED A-MAIL BODY ---\n"
-                + body.rstrip("\n")
-                + "\n--- END UNTRUSTED A-MAIL BODY ---"
-            )
+            payload["untrusted_body"] = core.wrap_untrusted_body(body)
         return payload
 
     if name == "amail_send":

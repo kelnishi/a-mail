@@ -152,7 +152,8 @@ class TestAmailMCP(unittest.TestCase):
         self.assertEqual(repo_check["total_unread"], 1)
         msg_item = repo_check["shown"][0]
         self.assertEqual(msg_item["frontmatter"]["id"], sent["id"])
-        self.assertIn("--- BEGIN UNTRUSTED A-MAIL BODY ---", msg_item["untrusted_body"])
+        self.assertRegex(msg_item["untrusted_body"], r"--- BEGIN UNTRUSTED A-MAIL BODY \[[0-9a-f]{6}\] ---")
+        self.assertRegex(msg_item["untrusted_body"], r"--- END UNTRUSTED A-MAIL BODY \[[0-9a-f]{6}\] ---")
         self.assertIn("input `1,000` · output `250` · total `1,250`", msg_item["untrusted_body"])
 
         # 6. Reply + auto-archive in 1 MCP call
