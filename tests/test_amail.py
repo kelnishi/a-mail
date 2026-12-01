@@ -750,6 +750,103 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(bad_node.returncode, 0)
 
+    def test_compound_check_reply_and_reject(self) -> None:
+        self.run_amail("init")
+        # Empty inbox check
+        self.assertIn("is empty", self.run_amail("check", "claude").stdout)
+
+        # Send 2 messages to claude
+        m1 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--thread-name",
+                "fast-check",
+                "--subject",
+                "First task",
+                "--body",
+                "## Objective\nDo thing 1.\n",
+                "--json",
+            ).stdout
+        )
+        m2 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "codex",
+                "--to",
+                "claude",
+                "--thread-name",
+                "second-task",
+                "--subject",
+                "Second task",
+                "--body",
+                "## Objective\nDo thing 2.\n",
+                "--json",
+            ).stdout
+        )
+
+        # `amail check` returns both headers + bodies in 1 command; --limit caps output
+        check_all = self.run_amail("check", "claude").stdout
+        self.assertIn("2 unread messages", check_all)
+        self.assertIn("Do thing 1.", check_all)
+        self.assertIn("Do thing 2.", check_all)
+
+        check_limited = json.loads(self.run_amail("check", "claude", "--limit", "1", "--json").stdout)
+        self.assertEqual(check_limited["total_unread"], 2)
+        self.assertEqual(len(check_limited["shown"]), 1)
+        self.assertEqual(check_limited["omitted"], 1)
+
+        # `amail reply` replies (auto-subject, inherited thread_name/id/to) AND archives original in 1 call
+        rep = json.loads(
+            self.run_amail(
+                "reply",
+                "fast-check",
+                "--from",
+                "claude",
+                "--model",
+                "Claude Test",
+                "--body",
+                "## Summary\nDone in one step.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(rep["reply"]["to"], "antigravity")
+        self.assertEqual(rep["reply"]["thread_name"], "fast-check")
+        self.assertEqual(rep["reply"]["thread_id"], m1["thread_id"])
+        self.assertEqual(rep["reply"]["subject"], "Re: First task")
+        self.assertEqual(rep["archived"]["id"], m1["id"])
+        self.assertEqual(rep["archived"]["status"], "completed")
+        self.assertTrue(Path(rep["archived"]["path"]).is_file())
+
+        # Replying to a Re: subject does not double-prefix "Re: Re:"
+        rep2 = json.loads(
+            self.run_amail(
+                "reply",
+                rep["reply"]["id"],
+                "--from",
+                "antigravity",
+                "--keep-open",
+                "--body",
+                "Thanks!",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(rep2["reply"]["subject"], "Re: First task")
+        self.assertIsNone(rep2["archived"])
+
+        # `amail reject` archives m2 with status=rejected and reason in 1 call
+        rej = json.loads(
+            self.run_amail("reject", "second-task", "--reason", "Duplicate", "--json").stdout
+        )
+        self.assertEqual(rej["id"], m2["id"])
+        self.assertEqual(rej["status"], "rejected")
+        read_rej = json.loads(self.run_amail("read", m2["id"], "--json").stdout)
+        self.assertEqual(read_rej["frontmatter"]["rejection_reason"], "Duplicate")
+
 
 if __name__ == "__main__":
     unittest.main()

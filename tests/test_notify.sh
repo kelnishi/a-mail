@@ -85,8 +85,10 @@ printf '%s\n' '{"theme": "dark", "hooks": {"SessionStart": [{"hooks": [{"type": 
 
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
+[[ -x "$FAKE_HOME/.a-mail/bin/amail" ]] || fail "Expected executable launcher at $FAKE_HOME/.a-mail/bin/amail"
+AMAIL_HOME="$FAKE_HOME/.a-mail" "$FAKE_HOME/.a-mail/bin/amail" count >/dev/null
+
 for link in \
-  "$FAKE_HOME/.a-mail/bin/amail" \
   "$FAKE_HOME/.a-mail/bin/amail-notify.sh" \
   "$FAKE_HOME/.gemini/config/skills/a-mail/SKILL.md" \
   "$FAKE_HOME/.claude/skills/a-mail/SKILL.md" \

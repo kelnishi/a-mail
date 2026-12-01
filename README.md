@@ -45,10 +45,19 @@ Options:
 ## CLI Usage
 
 ```bash
-# List unread messages for an agent
-~/.a-mail/bin/amail list claude
+# Check & read all unread messages in one command
+~/.a-mail/bin/amail check claude
 
-# Read a message
+# Reply (inheriting thread_id, thread_name, to, and 'Re:' subject) + archive original in one command
+~/.a-mail/bin/amail reply api-schema \
+  --from claude \
+  --body "## Summary\nLooks solid with two minor notes."
+
+# Reject and archive in one command
+~/.a-mail/bin/amail reject api-schema --reason "Out of scope"
+
+# Low-level commands: list, read, send, move
+~/.a-mail/bin/amail list claude
 ~/.a-mail/bin/amail read amail_20261201_011500_a1b2
 
 # Send a new message (atomically) with thread_name and Coda token spend & quota telemetry

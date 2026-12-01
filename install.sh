@@ -103,6 +103,44 @@ run_cmd() {
   fi
 }
 
+resolve_python_bin() {
+  local candidate
+  for candidate in \
+    /opt/homebrew/bin/python3 \
+    /usr/local/bin/python3 \
+    /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/bin/python3 \
+    /Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/bin/python3
+  do
+    if [[ -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  command -v python3
+}
+
+PYTHON_BIN="$(resolve_python_bin)"
+
+write_amail_launcher() {
+  local dst="$1"
+  local py_bin="$2"
+  local script_src="$3"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "  [dry-run] write direct-Python launcher $dst -> $py_bin $script_src"
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  local tmp="${dst}.tmp.$$"
+  cat > "$tmp" <<EOF
+#!/bin/sh
+exec "${py_bin}" "${script_src}" "\$@"
+EOF
+  chmod +x "$tmp"
+  # Atomic rename replaces any previous symlink without dereferencing it.
+  mv -f "$tmp" "$dst"
+  echo "  [launcher] $dst -> $py_bin $script_src"
+}
+
 link_file() {
   local src="$1"
   local dst="$2"
@@ -150,9 +188,9 @@ else
   echo "  [ok] preserving existing $AMAIL_HOME/config.json"
 fi
 
-# 3. Symlink helper CLI and notifier into ~/.a-mail/bin/
-echo "==> Linking helper scripts into $AMAIL_HOME/bin/"
-link_file "$REPO_DIR/bin/amail" "$AMAIL_HOME/bin/amail"
+# 3. Install fast direct-Python CLI launcher and link notifier into ~/.a-mail/bin/
+echo "==> Installing helper scripts into $AMAIL_HOME/bin/"
+write_amail_launcher "$AMAIL_HOME/bin/amail" "$PYTHON_BIN" "$REPO_DIR/bin/amail"
 link_file "$REPO_DIR/bin/amail-notify.sh" "$AMAIL_HOME/bin/amail-notify.sh"
 
 # 4. Symlink SKILL.md into installed harness skill directories
@@ -200,7 +238,7 @@ if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail-inbox SessionStart hook into $AGY_HOOKS"
     else
       mkdir -p "$(dirname "$AGY_HOOKS")"
-      TMPDIR=/tmp python3 - "$AGY_HOOKS" "$AMAIL_CMD" <<'PYEOF'
+      TMPDIR=/tmp "$PYTHON_BIN" - "$AGY_HOOKS" "$AMAIL_CMD" <<'PYEOF'
 import json, os, sys
 from pathlib import Path
 
@@ -239,7 +277,7 @@ PYEOF
       echo "  [dry-run] merge SessionStart hook into $CLAUDE_SETTINGS"
     else
       mkdir -p "$(dirname "$CLAUDE_SETTINGS")"
-      TMPDIR=/tmp python3 - "$CLAUDE_SETTINGS" "$AMAIL_CMD" <<'PYEOF'
+      TMPDIR=/tmp "$PYTHON_BIN" - "$CLAUDE_SETTINGS" "$AMAIL_CMD" <<'PYEOF'
 import json, os, sys
 from pathlib import Path
 
@@ -316,7 +354,7 @@ if [[ "$INSTALL_NOTIFIER" -eq 1 ]]; then
       echo "  [dry-run] launchctl bootout gui/$(id -u) $PLIST_DEST || true"
       echo "  [dry-run] launchctl bootstrap gui/$(id -u) $PLIST_DEST"
     else
-      TMPDIR=/tmp python3 - "$REPO_DIR/templates/com.user.amail.notifier.plist.tmpl" "$PLIST_DEST" "$AMAIL_HOME" "$RESOLVED_MODE" <<'PYEOF'
+      TMPDIR=/tmp "$PYTHON_BIN" - "$REPO_DIR/templates/com.user.amail.notifier.plist.tmpl" "$PLIST_DEST" "$AMAIL_HOME" "$RESOLVED_MODE" <<'PYEOF'
 import os
 import sys
 from pathlib import Path

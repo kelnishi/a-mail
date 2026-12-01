@@ -688,8 +688,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_send(args: argparse.Namespace) -> int:
-    home = get_amail_home(args.home)
+def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_config(home)
     local_node = get_local_node(cfg)
 
@@ -876,12 +875,170 @@ def cmd_send(args: argparse.Namespace) -> int:
     if resolved_tokens_total is not None:
         result["tokens_total"] = resolved_tokens_total
     result["coda_appended"] = should_append_coda
+    return result
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    result = _send_core(home, args)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        route_note = f" (queued in outbox for {to_node})" if is_remote else ""
-        print(f"Sent {msg_id} -> {target}{route_note}")
-        print(f"Thread: {thread_name} ({thread_id})")
+        route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
+        print(f"Sent {result['id']} -> {result['path']}{route_note}")
+        print(f"Thread: {result['thread_name']} ({result['thread_id']})")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """List and read unread inbox messages in a single command (replaces list + N*read)."""
+    home = get_amail_home(args.home)
+    agent = validate_agent_name(args.agent)
+    files = iter_state_files(home, state="inbox", agent=agent)
+    current = now_local()
+
+    entries: List[Dict[str, Any]] = []
+    for state_label, path in files:
+        try:
+            meta, body = parse_message_file(path)
+        except AmailError:
+            continue
+        created_dt = parse_created_at(meta, path)
+        entries.append(
+            {
+                "state": state_label,
+                "path": str(path),
+                "age": format_age(created_dt, ref=current),
+                "frontmatter": meta,
+                "body": body,
+                "_sort_ts": created_dt.timestamp(),
+            }
+        )
+
+    entries.sort(key=lambda e: e["_sort_ts"])
+    for e in entries:
+        e.pop("_sort_ts", None)
+
+    limit = max(1, int(args.limit))
+    shown = entries[:limit]
+    remaining = entries[limit:]
+
+    if args.json:
+        out = []
+        for e in shown:
+            item = dict(e)
+            if args.headers_only:
+                item.pop("body", None)
+            out.append(item)
+        print(
+            json.dumps(
+                {
+                    "agent": agent,
+                    "total_unread": len(entries),
+                    "shown": out,
+                    "omitted": len(remaining),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not entries:
+        print(f"Inbox for {agent} is empty.")
+        return 0
+
+    plural = "message" if len(entries) == 1 else "messages"
+    print(f"=== {len(entries)} unread {plural} in inbox/{agent} ===")
+    for idx, e in enumerate(shown, start=1):
+        meta = e["frontmatter"]
+        tname = meta.get("thread_name") or meta.get("thread_id") or "-"
+        print(f"\n[{idx}/{len(entries)}] {tname}  ({meta.get('id')} | {meta.get('thread_id')})")
+        print(f"From:       {meta.get('from')}  (Reply-To: {meta.get('reply_to')})")
+        print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
+        print(f"Subject:    {meta.get('subject')}")
+        if meta.get("model"):
+            tok_part = f" | Tokens: {format_token_value(meta['tokens_total'])}" if meta.get("tokens_total") is not None else ""
+            print(f"Model:      {meta.get('model')}{tok_part}")
+        if not args.headers_only:
+            print("--- BEGIN UNTRUSTED A-MAIL BODY ---")
+            print(e["body"].rstrip("\n"))
+            print("--- END UNTRUSTED A-MAIL BODY ---")
+
+    if remaining:
+        print(f"\n... +{len(remaining)} more unread message(s) omitted (use --limit {len(entries)} or `amail list {agent}`):")
+        for e in remaining:
+            m = e["frontmatter"]
+            print(f"  - {m.get('id')}  [{m.get('thread_name') or m.get('thread_id')}]  from {m.get('from')}: {m.get('subject')}")
+    return 0
+
+
+def cmd_reply(args: argparse.Namespace) -> int:
+    """Reply to a message (auto-inheriting thread/recipient/subject) and archive the original in one step."""
+    home = get_amail_home(args.home)
+    parent_state, _, parent_meta, _ = find_message(home, args.target)
+    parent_id = str(parent_meta.get("id") or args.target)
+    parent_subject = str(parent_meta.get("subject") or "").strip()
+
+    if args.subject:
+        subject = args.subject
+    elif parent_subject.lower().startswith("re:"):
+        subject = parent_subject
+    else:
+        subject = f"Re: {parent_subject}" if parent_subject else "Re: (no subject)"
+
+    send_ns = argparse.Namespace(
+        sender=args.sender,
+        to=args.to or str(parent_meta.get("reply_to") or parent_meta.get("from") or ""),
+        reply_to=args.reply_to,
+        subject=subject,
+        body_file=args.body_file,
+        body=args.body,
+        in_reply_to=parent_id,
+        thread_id=args.thread_id or parent_meta.get("thread_id"),
+        thread_name=args.thread_name or parent_meta.get("thread_name"),
+        priority=args.priority,
+        model=args.model,
+        tokens_in=args.tokens_in,
+        tokens_out=args.tokens_out,
+        tokens_cached=args.tokens_cached,
+        tokens_reasoning=args.tokens_reasoning,
+        tokens_total=args.tokens_total,
+        cost=args.cost,
+        context_usage=args.context_usage,
+        quota=args.quota,
+        coda_note=args.coda_note,
+        coda=args.coda,
+        no_coda=args.no_coda,
+    )
+    reply_result = _send_core(home, send_ns)
+
+    archived_result: Optional[Dict[str, Any]] = None
+    if not args.keep_open and not parent_state.startswith("archive"):
+        archived_result = _move_core(home, parent_id, "archive", status="completed")
+
+    payload = {
+        "reply": reply_result,
+        "archived": archived_result,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        route_note = f" (outbox -> {reply_result['target_node']})" if reply_result["delivery"] == "outbox" else ""
+        print(f"Replied {reply_result['id']} -> {reply_result['path']}{route_note}")
+        print(f"Thread: {reply_result['thread_name']} ({reply_result['thread_id']})")
+        if archived_result:
+            print(f"Archived {archived_result['id']} -> {archived_result['path']}")
+    return 0
+
+
+def cmd_reject(args: argparse.Namespace) -> int:
+    """Reject a message and archive it with a reason in one step."""
+    home = get_amail_home(args.home)
+    result = _move_core(home, args.target, "archive", status="rejected", reason=args.reason)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Rejected & archived {result['id']} ({result['from_state']} -> {result['to_state']}): {result['path']}")
     return 0
 
 
@@ -1003,36 +1160,36 @@ def cmd_node(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_move(args: argparse.Namespace) -> int:
-    home = get_amail_home(args.home)
-    target_state = args.destination.strip().lower()
+def _move_core(
+    home: Path,
+    identifier: str,
+    destination: str,
+    status: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
-            f"Invalid destination {args.destination!r}. Must be 'processing' or 'archive'."
+            f"Invalid destination {destination!r}. Must be 'processing' or 'archive'."
         )
 
-    if args.status and target_state != "archive":
+    if status and target_state != "archive":
         raise AmailError("--status is only supported when moving to 'archive'.")
-    if args.status and args.status not in VALID_ARCHIVE_STATUSES:
+    if status and status not in VALID_ARCHIVE_STATUSES:
         raise AmailError(
-            f"Invalid status {args.status!r}. Must be one of: {', '.join(VALID_ARCHIVE_STATUSES)}."
+            f"Invalid status {status!r}. Must be one of: {', '.join(VALID_ARCHIVE_STATUSES)}."
         )
-    if args.reason and target_state != "archive":
+    if reason and target_state != "archive":
         raise AmailError("--reason is only supported when moving to 'archive'.")
 
-    source_state, source_path, meta, body = find_message(home, args.id)
+    source_state, source_path, meta, body = find_message(home, identifier)
 
     if target_state == "processing":
         dest_dir = home / "processing"
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
-        if dest_path.resolve() == source_path.resolve():
-            if args.json:
-                print(json.dumps({"id": meta.get("id"), "state": "processing", "path": str(dest_path)}))
-            else:
-                print(f"Message {meta.get('id')} is already in processing: {dest_path}")
-            return 0
-        os.replace(source_path, dest_path)
+        if dest_path.resolve() != source_path.resolve():
+            os.replace(source_path, dest_path)
     else:
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -1040,11 +1197,11 @@ def cmd_move(args: argparse.Namespace) -> int:
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
 
-        if args.status or args.reason:
-            meta["status"] = args.status or ("rejected" if args.reason else "completed")
+        if status or reason:
+            meta["status"] = status or ("rejected" if reason else "completed")
             meta["archived_at"] = format_iso_timestamp(now_local())
-            if args.reason:
-                meta["rejection_reason"] = args.reason
+            if reason:
+                meta["rejection_reason"] = reason
             updated = render_message(meta, body)
             atomic_write_text(dest_path, updated)
             if dest_path.resolve() != source_path.resolve() and source_path.exists():
@@ -1053,17 +1210,22 @@ def cmd_move(args: argparse.Namespace) -> int:
             if dest_path.resolve() != source_path.resolve():
                 os.replace(source_path, dest_path)
 
-    result = {
+    return {
         "id": meta.get("id") or source_path.stem,
         "from_state": source_state,
         "to_state": f"archive/{dest_path.parent.name}" if target_state == "archive" else "processing",
         "status": meta.get("status"),
         "path": str(dest_path),
     }
+
+
+def cmd_move(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        print(f"Moved {result['id']} ({source_state} -> {result['to_state']}): {dest_path}")
+        print(f"Moved {result['id']} ({result['from_state']} -> {result['to_state']}): {result['path']}")
     return 0
 
 
@@ -1310,6 +1472,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--no-coda", dest="no_coda", action="store_true", help="Do not auto-append a Coda section.")
     p_send.add_argument("--json", action="store_true", help="Output JSON.")
     p_send.set_defaults(func=cmd_send)
+
+    # check (compound list + read)
+    p_check = subparsers.add_parser(
+        "check",
+        help="List and read unread inbox messages in one command (replaces list + N*read).",
+    )
+    p_check.add_argument("agent", help="Agent ID (e.g. antigravity, claude, codex).")
+    p_check.add_argument("--limit", type=int, default=5, help="Max full messages to print (default: 5).")
+    p_check.add_argument("--headers-only", action="store_true", help="Show headers only without message bodies.")
+    p_check.add_argument("--json", action="store_true", help="Output JSON.")
+    p_check.set_defaults(func=cmd_check)
+
+    # reply (compound send + archive)
+    p_reply = subparsers.add_parser(
+        "reply",
+        help="Reply to a message (auto-inheriting thread/to/subject) and archive the original in one command.",
+    )
+    p_reply.add_argument("target", help="Parent message ID or thread_name.")
+    p_reply.add_argument("--from", dest="sender", required=True, help="Sender address (<agent> or <agent>@<node>).")
+    p_reply.add_argument("--to", dest="to", help="Optional recipient override (defaults to parent reply_to/from).")
+    p_reply.add_argument("--reply-to", dest="reply_to", help="Optional reply-to override.")
+    p_reply.add_argument("--subject", help="Optional subject override (defaults to 'Re: <parent subject>').")
+    p_reply.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")
+    p_reply.add_argument("--body", dest="body", help="Inline Markdown body text.")
+    p_reply.add_argument("--thread-id", dest="thread_id", help="Optional thread ID override.")
+    p_reply.add_argument("--thread-name", dest="thread_name", help="Optional thread name override.")
+    p_reply.add_argument(
+        "--priority",
+        default="normal",
+        choices=VALID_PRIORITIES,
+        help="Priority level (default: normal).",
+    )
+    p_reply.add_argument("--keep-open", dest="keep_open", action="store_true", help="Do not archive the original message after replying.")
+    p_reply.add_argument("--model", help="Coda: model name reported by the sending agent.")
+    p_reply.add_argument("--tokens-in", dest="tokens_in", help="Coda: input tokens spent.")
+    p_reply.add_argument("--tokens-out", dest="tokens_out", help="Coda: output tokens spent.")
+    p_reply.add_argument("--tokens-cached", dest="tokens_cached", help="Coda: cached/cache-read tokens.")
+    p_reply.add_argument("--tokens-reasoning", dest="tokens_reasoning", help="Coda: reasoning/thinking tokens.")
+    p_reply.add_argument("--tokens-total", dest="tokens_total", help="Coda: total tokens.")
+    p_reply.add_argument("--cost", help="Coda: estimated or reported dollar cost.")
+    p_reply.add_argument("--context-usage", dest="context_usage", help="Coda: context window usage.")
+    p_reply.add_argument("--quota", action="append", help="Coda: quota/rate-limit line (repeatable).")
+    p_reply.add_argument("--coda-note", dest="coda_note", help="Coda: optional reporting note.")
+    p_reply.add_argument("--coda", action="store_true", help="Always append a standardized Coda section.")
+    p_reply.add_argument("--no-coda", dest="no_coda", action="store_true", help="Do not auto-append a Coda section.")
+    p_reply.add_argument("--json", action="store_true", help="Output JSON.")
+    p_reply.set_defaults(func=cmd_reply)
+
+    # reject (compound reject + archive)
+    p_reject = subparsers.add_parser(
+        "reject",
+        help="Reject a message and archive it with a reason in one command.",
+    )
+    p_reject.add_argument("target", help="Message ID or thread_name.")
+    p_reject.add_argument("--reason", required=True, help="Brief rejection reason.")
+    p_reject.add_argument("--json", action="store_true", help="Output JSON.")
+    p_reject.set_defaults(func=cmd_reject)
 
     # move
     p_move = subparsers.add_parser("move", help="Move a message to processing or archive.")
