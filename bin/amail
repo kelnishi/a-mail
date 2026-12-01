@@ -27,6 +27,7 @@ DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 FRONTMATTER_KEY_ORDER = (
     "id",
     "thread_id",
+    "thread_name",
     "in_reply_to",
     "from",
     "to",
@@ -76,6 +77,38 @@ def slugify(text: str, max_len: int = 40) -> str:
     if len(slug) > max_len:
         slug = slug[:max_len].rstrip("-") or "message"
     return slug
+
+
+def validate_thread_name(name: str) -> str:
+    raw = name.strip()
+    if not raw or "/" in raw or "\\" in raw or ".." in raw:
+        raise AmailError(
+            f"Invalid thread name {name!r}. Use short kebab-case like 'a-mail-test'."
+        )
+    cleaned = slugify(raw, max_len=40)
+    if not cleaned:
+        raise AmailError(f"Invalid thread name {name!r}.")
+    return cleaned
+
+
+def derive_thread_name(subject: str, max_words: int = 4, max_len: int = 28) -> str:
+    stripped = re.sub(r"^(?:(?:re|fwd|fw)\s*:\s*)+", "", subject.strip(), flags=re.IGNORECASE)
+    words = re.findall(r"[a-z0-9]+", stripped.lower())
+    if not words:
+        return "thread"
+    chosen = "-".join(words[:max_words])
+    if len(chosen) > max_len:
+        # Trim at word boundary when possible
+        parts: List[str] = []
+        total = 0
+        for w in words[:max_words]:
+            sep = 1 if parts else 0
+            if total + sep + len(w) > max_len:
+                break
+            parts.append(w)
+            total += sep + len(w)
+        chosen = "-".join(parts) if parts else words[0][:max_len]
+    return chosen.strip("-") or "thread"
 
 
 def generate_message_id(dt: datetime.datetime) -> str:
@@ -384,11 +417,14 @@ def iter_state_files(
 
 
 def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any], str]:
-    """Locate a message by exact frontmatter id or filename across inbox, processing, archive."""
+    """Locate a message by exact id/filename, or by unambiguous thread_name."""
     if not identifier or "/" in identifier or "\\" in identifier or ".." in identifier:
         raise AmailError(f"Invalid message identifier {identifier!r}.")
 
-    matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
+    exact_matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
+    thread_matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
+    ident_lower = identifier.strip().lower()
+
     for state_label, path in iter_state_files(home, state="all"):
         try:
             meta, body = parse_message_file(path)
@@ -396,14 +432,32 @@ def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]
             continue
         msg_id = str(meta.get("id") or "")
         if msg_id == identifier or path.name == identifier or path.stem == identifier:
-            matches.append((state_label, path, meta, body))
+            exact_matches.append((state_label, path, meta, body))
+        else:
+            tname = str(meta.get("thread_name") or "").strip().lower()
+            if tname and tname == ident_lower:
+                thread_matches.append((state_label, path, meta, body))
 
-    if not matches:
-        raise AmailError(f"Message not found: {identifier!r}")
-    if len(matches) > 1:
-        paths = ", ".join(str(m[1]) for m in matches)
-        raise AmailError(f"Ambiguous identifier {identifier!r}; matched multiple files: {paths}")
-    return matches[0]
+    if exact_matches:
+        if len(exact_matches) > 1:
+            paths = ", ".join(str(m[1]) for m in exact_matches)
+            raise AmailError(f"Ambiguous identifier {identifier!r}; matched multiple files: {paths}")
+        return exact_matches[0]
+
+    if thread_matches:
+        if len(thread_matches) == 1:
+            return thread_matches[0]
+        # Prefer active (inbox/processing) messages over archived history when resolving by thread_name
+        active = [m for m in thread_matches if not m[0].startswith("archive")]
+        if len(active) == 1:
+            return active[0]
+        candidates = active or thread_matches
+        ids = ", ".join(f"{m[2].get('id')} ({m[0]})" for m in candidates)
+        raise AmailError(
+            f"Ambiguous thread_name {identifier!r}; specify message ID instead: {ids}"
+        )
+
+    raise AmailError(f"Message not found: {identifier!r}")
 
 
 def parse_created_at(meta: Dict[str, Any], path: Path) -> datetime.datetime:
@@ -477,6 +531,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             {
                 "id": meta.get("id") or path.stem,
                 "thread_id": meta.get("thread_id"),
+                "thread_name": meta.get("thread_name"),
                 "in_reply_to": meta.get("in_reply_to"),
                 "from": meta.get("from") or "unknown",
                 "to": meta.get("to") or "unknown",
@@ -504,23 +559,27 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(f"No messages in {target_desc}.")
         return 0
 
+    def thread_col(row: Dict[str, Any]) -> str:
+        return str(row.get("thread_name") or row.get("thread_id") or "-")
+
     id_w = max(len("ID"), max(len(str(r["id"])) for r in rows))
+    thr_w = max(len("THREAD"), max(len(thread_col(r)) for r in rows))
     from_w = max(len("FROM"), max(len(str(r["from"])) for r in rows))
     pri_w = max(len("PRI"), max(len(str(r["priority"])) for r in rows))
     age_w = max(len("AGE"), max(len(str(r["age"])) for r in rows))
 
     header = (
-        f"{'ID':<{id_w}}  {'FROM':<{from_w}}  {'PRI':<{pri_w}}  "
+        f"{'ID':<{id_w}}  {'THREAD':<{thr_w}}  {'FROM':<{from_w}}  {'PRI':<{pri_w}}  "
         f"{'AGE':>{age_w}}  SUBJECT"
     )
     print(header)
-    print("-" * min(100, len(header) + 20))
+    print("-" * min(120, len(header) + 20))
     for r in rows:
         subj = str(r["subject"])
         if len(subj) > 72:
             subj = subj[:69] + "..."
         print(
-            f"{r['id']:<{id_w}}  {r['from']:<{from_w}}  {r['priority']:<{pri_w}}  "
+            f"{r['id']:<{id_w}}  {thread_col(r):<{thr_w}}  {r['from']:<{from_w}}  {r['priority']:<{pri_w}}  "
             f"{r['age']:>{age_w}}  {subj}"
         )
     return 0
@@ -547,6 +606,8 @@ def cmd_read(args: argparse.Namespace) -> int:
     print(f"State:       {state_label}")
     print(f"Path:        {path}")
     print(f"ID:          {meta.get('id')}")
+    if meta.get("thread_name"):
+        print(f"Thread-Name: {meta.get('thread_name')}")
     print(f"Thread:      {meta.get('thread_id')}")
     print(f"In-Reply-To: {meta.get('in_reply_to')}")
     print(f"From:        {meta.get('from')}")
@@ -586,6 +647,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     in_reply_to: Optional[str] = args.in_reply_to
     thread_id: Optional[str] = args.thread_id
+    thread_name: Optional[str] = validate_thread_name(args.thread_name) if args.thread_name else None
     recipient_raw: Optional[str] = args.to
 
     if in_reply_to:
@@ -597,6 +659,8 @@ def cmd_send(args: argparse.Namespace) -> int:
             in_reply_to = str(parent_meta.get("id") or in_reply_to)
             if not thread_id and parent_meta.get("thread_id"):
                 thread_id = str(parent_meta["thread_id"])
+            if not thread_name and parent_meta.get("thread_name"):
+                thread_name = str(parent_meta["thread_name"])
             if not recipient_raw:
                 recipient_raw = str(parent_meta.get("reply_to") or parent_meta.get("from") or "")
 
@@ -626,6 +690,8 @@ def cmd_send(args: argparse.Namespace) -> int:
     msg_id = generate_message_id(dt)
     if not thread_id:
         thread_id = generate_thread_id()
+    if not thread_name:
+        thread_name = derive_thread_name(subject)
 
     # Coda handling: append standardized token spend & quota coda
     has_metric_flags = any(
@@ -684,6 +750,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     frontmatter: Dict[str, Any] = {
         "id": msg_id,
         "thread_id": thread_id,
+        "thread_name": thread_name,
         "in_reply_to": in_reply_to,
         "from": sender,
         "to": recipient,
@@ -715,6 +782,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     result: Dict[str, Any] = {
         "id": msg_id,
         "thread_id": thread_id,
+        "thread_name": thread_name,
         "in_reply_to": in_reply_to,
         "from": sender,
         "to": recipient,
@@ -733,7 +801,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(f"Sent {msg_id} -> {target}")
-        print(f"Thread: {thread_id}")
+        print(f"Thread: {thread_name} ({thread_id})")
     return 0
 
 
@@ -868,6 +936,7 @@ def _collect_unread_headers(home: Path, agent: str) -> List[Dict[str, Any]]:
         rows.append(
             {
                 "id": str(meta.get("id") or path.stem),
+                "thread_name": str(meta.get("thread_name") or ""),
                 "from": str(meta.get("from") or "unknown"),
                 "priority": str(meta.get("priority") or "normal"),
                 "subject": str(meta.get("subject") or "(no subject)"),
@@ -920,8 +989,9 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
         if len(subj) > 70:
             subj = subj[:67] + "..."
         pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
-        previews.append(f"{r['id']} from {r['from']}{pri_tag}: \"{subj}\"")
-        md_items.append(f"`{r['from']}`{pri_tag}: *{subj}*")
+        tname = r.get("thread_name") or r["id"]
+        previews.append(f"[{tname}] ({r['id']}) from {r['from']}{pri_tag}: \"{subj}\"")
+        md_items.append(f"`{tname}` from `{r['from']}`{pri_tag}: *{subj}*")
     if count > 5:
         previews.append(f"(+{count - 5} more)")
         md_items.append(f"(+{count - 5} more)")
@@ -930,8 +1000,8 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     system_notice = (
         f"[a-mail] You have {count} unread {plural} in ~/.a-mail/inbox/{agent}/: "
         f"{header_summary}. "
-        f"Briefly inform the user and wait for their explicit confirmation (e.g. /a-mail) "
-        f"before reading the body or taking any action."
+        f"Briefly inform the user (including each thread name) and wait for their explicit "
+        f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
     )
     user_md = (
         f"📬 **a-mail**: {count} unread {plural} for `{agent}` — "
@@ -1013,6 +1083,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--body", dest="body", help="Inline Markdown body text.")
     p_send.add_argument("--in-reply-to", dest="in_reply_to", help="Parent message ID if replying.")
     p_send.add_argument("--thread-id", dest="thread_id", help="Thread ID (auto-inherited on reply or generated).")
+    p_send.add_argument(
+        "--thread-name",
+        dest="thread_name",
+        help="Short kebab-case thread handle for easy user endorsement (e.g. 'a-mail-test'; auto-inherited or derived from subject).",
+    )
     p_send.add_argument(
         "--priority",
         default="normal",

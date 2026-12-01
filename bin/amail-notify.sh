@@ -226,8 +226,9 @@ notify_file() {
     return 0
   fi
 
-  local msg_id from_agent to_agent subject priority
+  local msg_id thread_name from_agent to_agent subject priority
   msg_id="$(extract_frontmatter_field "$file" "id")"
+  thread_name="$(extract_frontmatter_field "$file" "thread_name")"
   from_agent="$(extract_frontmatter_field "$file" "from")"
   to_agent="$(extract_frontmatter_field "$file" "to")"
   subject="$(extract_frontmatter_field "$file" "subject")"
@@ -247,7 +248,11 @@ notify_file() {
 
   local title="a-mail for ${to_agent}"
   local subtitle="From ${from_agent}"
-  if [[ "$priority" == "high" || "$priority" == "urgent" ]]; then
+  if [[ -n "$thread_name" && ( "$priority" == "high" || "$priority" == "urgent" ) ]]; then
+    subtitle="From ${from_agent} [${thread_name} · ${priority}]"
+  elif [[ -n "$thread_name" ]]; then
+    subtitle="From ${from_agent} [${thread_name}]"
+  elif [[ "$priority" == "high" || "$priority" == "urgent" ]]; then
     subtitle="From ${from_agent} [${priority}]"
   fi
   local body_line

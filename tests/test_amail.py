@@ -540,6 +540,73 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("user_markdown", step["metadata"])
         self.assertNotIn("UNTRUSTED_REPLY_BODY", json.dumps(agy_hook))
 
+    def test_thread_name_explicit_derived_inherited_and_lookup(self) -> None:
+        self.run_amail("init")
+        # Explicit thread_name
+        m1 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--thread-name",
+                "a-mail-test",
+                "--subject",
+                "Smoke test between Antigravity and Claude",
+                "--body",
+                "## Objective\nSay hi.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(m1["thread_name"], "a-mail-test")
+
+        # Lookup via thread_name works for read and move
+        read_by_name = json.loads(self.run_amail("read", "a-mail-test", "--json").stdout)
+        self.assertEqual(read_by_name["frontmatter"]["id"], m1["id"])
+        self.assertIn("a-mail-test", self.run_amail("list", "claude").stdout)
+
+        # Move to processing by thread_name, reply inherits thread_name, archive original
+        self.run_amail("move", "a-mail-test", "processing")
+        reply = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude",
+                "--in-reply-to",
+                m1["id"],
+                "--subject",
+                "Re: Smoke test between Antigravity and Claude",
+                "--body",
+                "## Summary\nHi back!\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(reply["thread_name"], "a-mail-test")
+        self.run_amail("move", m1["id"], "archive", "--status", "completed")
+
+        # Now archive has m1 and inbox has reply, both with thread_name='a-mail-test'.
+        # Lookup by thread_name should resolve unambiguously to the active inbox reply!
+        active_read = json.loads(self.run_amail("read", "a-mail-test", "--json").stdout)
+        self.assertEqual(active_read["frontmatter"]["id"], reply["id"])
+
+        # Auto-derived thread_name when omitted
+        m2 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                "claude",
+                "--subject",
+                "Review Z1 controller PCB constraints",
+                "--body",
+                "## Objective\nCheck traces.\n",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(m2["thread_name"], "review-z1-controller-pcb")
+
 
 if __name__ == "__main__":
     unittest.main()

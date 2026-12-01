@@ -49,10 +49,11 @@ Options:
 # Read a message
 ~/.a-mail/bin/amail read amail_20261201_011500_a1b2
 
-# Send a new message (atomically) with Coda token spend & quota telemetry
+# Send a new message (atomically) with thread_name and Coda token spend & quota telemetry
 ~/.a-mail/bin/amail send \
   --from antigravity \
   --to claude \
+  --thread-name api-schema \
   --subject "Review API schema" \
   --model "Gemini 4 Neon (High)" \
   --tokens-in 14200 \

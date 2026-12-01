@@ -34,6 +34,7 @@ python3 "$AMAIL_BIN" init >/dev/null
 MSG1_JSON="$(python3 "$AMAIL_BIN" send \
   --from antigravity \
   --to claude \
+  --thread-name z1-layout \
   --priority urgent \
   --subject 'Review "Z1": $(touch /tmp/pwned) & layout' \
   --body '## Objective\nCheck layout.' \
@@ -45,7 +46,7 @@ MSG1_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$
 echo "[2/7] Verify frontmatter parsing & injection-safe dry-run notification"
 OUT1="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --dry-run)"
 assert_contains "$OUT1" "title=a-mail for claude" "title mismatch"
-assert_contains "$OUT1" "subtitle=From antigravity [urgent]" "subtitle mismatch"
+assert_contains "$OUT1" "subtitle=From antigravity [z1-layout · urgent]" "subtitle mismatch"
 assert_contains "$OUT1" 'message=Review "Z1": $(touch /tmp/pwned) & layout' "subject mismatch"
 [[ ! -e /tmp/pwned ]] || fail "command substitution was executed!"
 
