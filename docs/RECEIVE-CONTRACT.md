@@ -1,0 +1,74 @@
+# `amail receive`: the gateway contract
+
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.2.0`).
+
+## Invocation
+
+```text
+amail receive --file <path|-> [--expected-node <node> | --any-node] [--json] [--home <dir>]
+```
+
+- `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
+- **Default node guard:** `receive` expects `to`'s `@<node>` to match this machine's local node (`$AMAIL_NODE`, then `config.json` `node`, then sanitized hostname). Pass `--expected-node <node>` to require a specific node, or `--any-node` to explicitly bypass the node check.
+- `--home` or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
+
+## Message format
+
+UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Markdown body.
+
+- CRLF is accepted for parsing. The message is stored **byte-for-byte as received** (`receive` never rewrites frontmatter).
+- Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
+
+## Fields
+
+| Field | Required by `receive` | Checked | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | **Yes** | Non-empty; no `/`, `\` or `..` | Duplicate key (matched against `id` only) |
+| `to` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Selects `inbox/<agent>/` |
+| `from` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Always validated regardless of `--file` source |
+| `subject` | No | No | Used for the sanitized filename slug |
+| `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
+| `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
+
+### Address Patterns (lowercased before matching)
+
+Canonical format: `<agent>[/<project>][@<node>]`, where `<agent>` may be `<harness>` or `<harness>.<model>`.
+
+| Part | Pattern | Extra Rules |
+| :--- | :--- | :--- |
+| `<agent>` | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` (allows `claude.fable-5-2`) |
+| `<project>` (scope) | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
+| `<node>` | `^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
+
+## Duplicates
+
+Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`.
+
+## Size Limit
+
+Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)** UTF-8 ceiling. Oversized messages exit with code **`4`** and write nothing.
+
+## Output and Exit Codes
+
+| Exit | Meaning | Gateway Action | stdout (`--json`) | stderr |
+| :--- | :--- | :--- | :--- | :--- |
+| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "path"}` | — |
+| `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "path"}` | — |
+| `1` | Rejected (malformed, bad `id`/`to`/`from`, wrong node, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
+| `2` | Bad CLI arguments (`argparse`) | **Do not retry** | nothing | usage |
+| `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
+| `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
+
+## Writes
+
+Delivery is atomic: a hidden `.tmp.*` file created with `0600` permissions in the target inbox, `fsync`, then `os.replace`. The inbox filename is always derived from validated frontmatter: `<YYYYMMDD-HHMMSS>_<from>_to_<to>_<slug>.md` (with `/` encoded as `~`). If that name already exists, `_<last part of id>` is appended.
+
+`receive` never executes anything from the message, never starts an agent, and takes no shell argument from the message content.
+
+## Remaining Planned Work
+
+| # | Item | Status |
+| :--- | :--- | :--- |
+| 4 | Strip leading UTF-8 BOM (`U+FEFF`) before parsing | Planned (Group B) |
+| 5 | Refuse unregistered agents in `config.json` unless `--allow-unregistered` | Planned (Group C) |
+| 8 | Persistent ID index under `state/` so `receive` avoids full-bus scans at high volume | Later |

@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to **a-mail** are documented in this file.
+
+## [0.2.0] - 2026-12-01
+
+### Breaking Changes
+- **`amail receive` exit codes**: Exit codes now distinguish permanent rejection (`1`), bad CLI arguments (`2`), temporary I/O failures safe to retry (`3`, single-line stderr with no traceback), and oversized messages (`4`, > 64 KiB).
+- **`amail receive` default node check**: `receive` now expects `to`'s `@<node>` to match the local node by default (previously accepted any `@<node>` unless `--expected-node` was passed). Pass `--any-node` to explicitly bypass the node check.
+- **64 KiB message ceiling**: Both `amail send` and `amail receive` now refuse messages exceeding `65536` UTF-8 bytes with exit code `4`.
+
+### Added / Changed
+- **ID-only duplicate detection** in `amail receive`: matches exact frontmatter `id` only (never `thread_name` or filename) and treats multiple existing matches as a duplicate.
+- **Canonical `<harness>.<model>` agent names**: dots are now allowed inside agent names (never leading, trailing, or doubled), supporting `<agent>/<project>@<node>`.
+- **Unconditional `from` validation & filename sanitization** in `amail receive`: always validates `from` and derives inbox filenames from validated frontmatter regardless of `--file` source.
+- Added `--version` flag to `amail` and `docs/RECEIVE-CONTRACT.md`.
+
+## [0.1.0] - 2026-12-01
+
+- Initial release: local-first `~/.a-mail/` bus, zero-dependency Python 3.9+ CLI (`bin/amail`), stdio MCP server (`bin/amail_mcp.py`) with auto self-identification, passive macOS `launchd` notifier (`bin/amail-notify.sh`), universal `SKILL.md`, Tier 2 `SessionStart` hooks, Coda telemetry, and `install.sh` / `uninstall.sh`.

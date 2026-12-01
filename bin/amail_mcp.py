@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 
 CLIENT_NAME_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("antigravity", "antigravity"),

@@ -1025,7 +1025,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(bad_from.returncode, 0)
 
-        # Reject oversized inbound payload (> 2 MiB)
+        # Reject oversized inbound payload (> 64 KiB -> exit 4, nothing written)
         oversized = (
             "---\n"
             'id: "amail_20261201_120002_ab14"\n'
@@ -1033,7 +1033,7 @@ class TestAmailCLI(unittest.TestCase):
             'to: "claude@gpu-box"\n'
             'subject: "Too big"\n'
             "---\n\n"
-            + ("A" * (2 * 1024 * 1024 + 100))
+            + ("A" * (64 * 1024 + 1))
         )
         too_big = self.run_amail(
             "receive",
@@ -1044,7 +1044,175 @@ class TestAmailCLI(unittest.TestCase):
             stdin_text=oversized,
             expect_ok=False,
         )
-        self.assertNotEqual(too_big.returncode, 0)
+        self.assertEqual(too_big.returncode, 4)
+
+    def test_group_a_gateway_receive_and_send_contract(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        # A5: allow dot inside agent name (<harness>.<model>), reject leading/trailing/doubled dot
+        dotted = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity.neon-4/a-mail",
+                "--to",
+                "claude.fable-5-2/my-repo",
+                "--thread-name",
+                "dot-agent",
+                "--subject",
+                "Dotted agent",
+                "--body",
+                "Hello dotted model.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(dotted["from"], "antigravity.neon-4/a-mail")
+        self.assertEqual(dotted["to"], "claude.fable-5-2/my-repo")
+        for bad_agent in (".claude", "claude.", "claude..fable"):
+            res = self.run_amail(
+                "send",
+                "--from",
+                "antigravity",
+                "--to",
+                bad_agent,
+                "--subject",
+                "Bad",
+                "--body",
+                "x",
+                expect_ok=False,
+            )
+            self.assertEqual(res.returncode, 1)
+
+        # A1: duplicate check matches id ONLY — incoming id equal to existing thread_name MUST deliver
+        same_as_thread = (
+            "---\n"
+            'id: "dot-agent"\n'
+            'thread_id: "thr_a10001"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "ID equals existing thread name"\n'
+            'created_at: "2026-12-01T12:05:00-08:00"\n'
+            "---\n\nShould deliver, not collide with thread_name.\n"
+        )
+        delivered = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=same_as_thread).stdout
+        )
+        self.assertFalse(delivered["duplicate"])
+
+        # A1: retry of same id returns duplicate=true; even if two copies exist on disk, still duplicate=true
+        delivered_path = Path(delivered["path"])
+        dup_copy = delivered_path.parent / "manual_dup_copy.md"
+        dup_copy.write_text(delivered_path.read_text(encoding="utf-8"), encoding="utf-8")
+        retry_multi = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=same_as_thread).stdout
+        )
+        self.assertTrue(retry_multi["duplicate"])
+        dup_copy.unlink()
+
+        # A2: 64 KiB exact succeeds; 64 KiB + 1 byte exits 4 and writes nothing (both receive and send)
+        prefix = (
+            "---\n"
+            'id: "amail_20261201_120600_64kb"\n'
+            'thread_id: "thr_640000"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@gpu-box"\n'
+            'subject: "Exact 64k"\n'
+            'created_at: "2026-12-01T12:06:00-08:00"\n'
+            "---\n\n"
+        )
+        exact_64k = prefix + ("X" * (64 * 1024 - len(prefix.encode("utf-8"))))
+        self.assertEqual(len(exact_64k.encode("utf-8")), 64 * 1024)
+        ok_64k = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=exact_64k).stdout
+        )
+        self.assertFalse(ok_64k["duplicate"])
+
+        over_64k = (
+            prefix.replace("64kb", "64k1")
+            + ("X" * (64 * 1024 - len(prefix.encode("utf-8")) + 1))
+        )
+        before_count = len(list((self.home / "inbox" / "claude").iterdir()))
+        bad_64k = self.run_amail("receive", "--file", "-", stdin_text=over_64k, expect_ok=False)
+        self.assertEqual(bad_64k.returncode, 4)
+        self.assertEqual(len(list((self.home / "inbox" / "claude").iterdir())), before_count)
+
+        bad_send_64k = self.run_amail(
+            "send",
+            "--from",
+            "antigravity",
+            "--to",
+            "claude",
+            "--subject",
+            "Too big send",
+            "--body",
+            "Y" * (64 * 1024),
+            expect_ok=False,
+        )
+        self.assertEqual(bad_send_64k.returncode, 4)
+        self.assertEqual(len(list((self.home / "inbox" / "claude").iterdir())), before_count)
+
+        # A3: receive defaults to expecting local node (rejects other node unless --any-node)
+        wrong_node_mail = (
+            "---\n"
+            'id: "amail_20261201_120700_wn01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "claude@other-node"\n'
+            'subject: "Wrong node"\n'
+            "---\n\nWrong destination.\n"
+        )
+        rej_node = self.run_amail("receive", "--file", "-", stdin_text=wrong_node_mail, expect_ok=False)
+        self.assertEqual(rej_node.returncode, 1)
+        ok_any = json.loads(
+            self.run_amail("receive", "--file", "-", "--any-node", "--json", stdin_text=wrong_node_mail).stdout
+        )
+        self.assertFalse(ok_any["duplicate"])
+
+        # A6: passing a .md file path still validates 'from' and ignores caller's filename
+        src_bad = Path(self._tmpdir.name) / "attacker_chosen_name.md"
+        src_bad.write_text(
+            '---\nid: "amail_20261201_120800_nf01"\nto: "claude@gpu-box"\n---\n\nNo from.\n',
+            encoding="utf-8",
+        )
+        rej_no_from = self.run_amail("receive", "--file", str(src_bad), expect_ok=False)
+        self.assertEqual(rej_no_from.returncode, 1)
+
+        src_good = Path(self._tmpdir.name) / "caller_custom_name.md"
+        src_good.write_text(
+            '---\nid: "amail_20261201_120801_ok02"\nfrom: "antigravity@macbook"\nto: "claude@gpu-box"\nsubject: "Sanitized"\n---\n\nHi.\n',
+            encoding="utf-8",
+        )
+        ok_path = json.loads(self.run_amail("receive", "--file", str(src_good), "--json").stdout)
+        self.assertNotEqual(Path(ok_path["path"]).name, "caller_custom_name.md")
+
+        # A4: temporary I/O failure (read-only inbox) exits 3 with 1-line stderr and no traceback
+        ro_inbox = self.home / "inbox" / "codex"
+        ro_mail = (
+            "---\n"
+            'id: "amail_20261201_120900_ro01"\n'
+            'from: "antigravity@macbook"\n'
+            'to: "codex@gpu-box"\n'
+            'subject: "Blocked write"\n'
+            "---\n\nTry again later.\n"
+        )
+        if os.name != "nt" and os.geteuid() != 0:
+            os.chmod(ro_inbox, 0o500)
+            try:
+                ro_res = self.run_amail("receive", "--file", "-", stdin_text=ro_mail, expect_ok=False)
+            finally:
+                os.chmod(ro_inbox, 0o700)
+        else:
+            # Cross-platform fallback: block inbox dir creation with a regular file
+            ro_inbox.rmdir()
+            ro_inbox.write_text("blocker", encoding="utf-8")
+            try:
+                ro_res = self.run_amail("receive", "--file", "-", stdin_text=ro_mail, expect_ok=False)
+            finally:
+                ro_inbox.unlink()
+                ro_inbox.mkdir()
+        self.assertEqual(ro_res.returncode, 3)
+        self.assertNotIn("Traceback", ro_res.stderr)
+        self.assertEqual(len([ln for ln in ro_res.stderr.strip().splitlines() if ln.strip()]), 1)
 
     def test_help_strings_render_cleanly(self) -> None:
         for argv in (

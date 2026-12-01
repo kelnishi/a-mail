@@ -19,14 +19,18 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+VERSION = "0.2.0"
+
+# Canonical address format: <agent>[/<project>][@<node>]
+# <agent> may be <harness> or <harness>.<model> (dots allowed inside, never leading/trailing/doubled).
+AGENT_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
-MAX_INBOUND_MESSAGE_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling for gateway receive
+MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
 
 FRONTMATTER_KEY_ORDER = (
     "id",
@@ -48,7 +52,15 @@ FRONTMATTER_KEY_ORDER = (
 
 
 class AmailError(Exception):
-    """Domain error with a clean CLI message."""
+    """Permanent domain/validation error (exit code 1 — do not retry)."""
+
+
+class AmailTemporaryError(AmailError):
+    """Temporary I/O or OS error (exit code 3 — caller should retry)."""
+
+
+class AmailTooLargeError(AmailError):
+    """Message exceeds MAX_MESSAGE_BYTES (exit code 4 — do not retry)."""
 
 
 def get_amail_home(override: Optional[str] = None) -> Path:
@@ -58,10 +70,11 @@ def get_amail_home(override: Optional[str] = None) -> Path:
 
 def validate_agent_name(name: str, field: str = "agent") -> str:
     cleaned = name.strip().lower()
-    if not AGENT_NAME_RE.match(cleaned):
+    if not cleaned or ".." in cleaned or not AGENT_NAME_RE.match(cleaned):
         raise AmailError(
             f"Invalid {field} name {name!r}. "
-            "Must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase alphanumeric, hyphen, underscore)."
+            "Must match ^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$ with no '..' "
+            "(supports <harness> or <harness>.<model>)."
         )
     return cleaned
 
@@ -536,6 +549,19 @@ def iter_state_files(
     return results
 
 
+def find_messages_by_id(home: Path, msg_id: str) -> List[Tuple[str, Path]]:
+    """Return all (state_label, path) across the bus whose frontmatter 'id' exactly equals msg_id."""
+    matches: List[Tuple[str, Path]] = []
+    for state_label, path in iter_state_files(home, state="all"):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        if str(meta.get("id") or "") == msg_id:
+            matches.append((state_label, path))
+    return matches
+
+
 def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any], str]:
     """Locate a message by exact id/filename, or by unambiguous thread_name."""
     if not identifier or "/" in identifier or "\\" in identifier or ".." in identifier:
@@ -923,6 +949,11 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         target = dest_dir / filename
 
     content = render_message(frontmatter, body)
+    content_bytes = len(content.encode("utf-8"))
+    if content_bytes > MAX_MESSAGE_BYTES:
+        raise AmailTooLargeError(
+            f"Message size ({content_bytes} bytes) exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+        )
     atomic_write_text(target, content)
 
     result: Dict[str, Any] = {
@@ -1120,21 +1151,42 @@ def cmd_receive(args: argparse.Namespace) -> int:
     local_node = get_local_node(cfg)
 
     if args.file == "-":
-        raw_content = sys.stdin.read(MAX_INBOUND_MESSAGE_BYTES + 1)
-        if len(raw_content.encode("utf-8")) > MAX_INBOUND_MESSAGE_BYTES:
-            raise AmailError(
-                f"Inbound message exceeds maximum allowed size ({MAX_INBOUND_MESSAGE_BYTES} bytes)."
+        if hasattr(sys.stdin, "buffer"):
+            raw_bytes = sys.stdin.buffer.read(MAX_MESSAGE_BYTES + 1)
+        else:
+            raw_bytes = sys.stdin.read(MAX_MESSAGE_BYTES + 1).encode("utf-8")
+        if len(raw_bytes) > MAX_MESSAGE_BYTES:
+            raise AmailTooLargeError(
+                f"Inbound message exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
             )
+        try:
+            raw_content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AmailError(f"Inbound message is not valid UTF-8: {exc}") from exc
     else:
         src_path = Path(args.file).expanduser()
         try:
-            if src_path.stat().st_size > MAX_INBOUND_MESSAGE_BYTES:
-                raise AmailError(
-                    f"Inbound message file exceeds maximum allowed size ({MAX_INBOUND_MESSAGE_BYTES} bytes)."
-                )
-            raw_content = src_path.read_text(encoding="utf-8")
+            st = src_path.stat()
+        except FileNotFoundError as exc:
+            raise AmailError(f"Inbound file not found: {src_path}") from exc
         except OSError as exc:
-            raise AmailError(f"Failed to read inbound file {src_path}: {exc}") from exc
+            raise AmailTemporaryError(f"Failed to stat inbound file {src_path}: {exc}") from exc
+        if st.st_size > MAX_MESSAGE_BYTES:
+            raise AmailTooLargeError(
+                f"Inbound message file ({st.st_size} bytes) exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+            )
+        try:
+            raw_bytes = src_path.read_bytes()
+        except OSError as exc:
+            raise AmailTemporaryError(f"Failed to read inbound file {src_path}: {exc}") from exc
+        if len(raw_bytes) > MAX_MESSAGE_BYTES:
+            raise AmailTooLargeError(
+                f"Inbound message file exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+            )
+        try:
+            raw_content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AmailError(f"Inbound file is not valid UTF-8: {exc}") from exc
 
     meta, _ = parse_message_text(raw_content)
     msg_id = str(meta.get("id") or "").strip()
@@ -1151,15 +1203,23 @@ def cmd_receive(args: argparse.Namespace) -> int:
         raise AmailError("Inbound message is missing frontmatter 'from' address.")
     from_agent, from_scope, from_node = parse_address(from_raw, field="from")
 
-    expected_node = validate_node_name(args.expected_node, field="expected-node") if args.expected_node else None
-    if expected_node and to_node != expected_node:
-        raise AmailError(
-            f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
+    if args.any_node and args.expected_node:
+        raise AmailError("Cannot combine --any-node with --expected-node.")
+    if not args.any_node:
+        expected_node = (
+            validate_node_name(args.expected_node, field="expected-node")
+            if args.expected_node
+            else local_node
         )
+        if to_node != expected_node:
+            raise AmailError(
+                f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
+            )
 
-    # Idempotent delivery: if msg_id already exists anywhere in local bus, do not duplicate.
-    try:
-        existing_state, existing_path, _, _ = find_message(home, msg_id)
+    # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate).
+    id_matches = find_messages_by_id(home, msg_id)
+    if id_matches:
+        existing_state, existing_path = id_matches[0]
         result = {
             "id": msg_id,
             "duplicate": True,
@@ -1173,11 +1233,12 @@ def cmd_receive(args: argparse.Namespace) -> int:
         else:
             print(f"Already delivered {msg_id} ({existing_state}): {existing_path}")
         return 0
-    except AmailError:
-        pass
 
     inbox_dir = home / "inbox" / to_agent
-    inbox_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AmailTemporaryError(f"Failed to prepare inbox directory {inbox_dir}: {exc}") from exc
 
     # Always derive a sanitized destination filename from validated frontmatter.
     created_raw = str(meta.get("created_at") or "")
@@ -1194,7 +1255,10 @@ def cmd_receive(args: argparse.Namespace) -> int:
         stem = target.stem
         target = inbox_dir / f"{stem}_{suffix}.md"
 
-    atomic_write_text(target, raw_content)
+    try:
+        atomic_write_text(target, raw_content)
+    except OSError as exc:
+        raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
     result = {
         "id": msg_id,
         "duplicate": False,
@@ -1506,6 +1570,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Deterministic CLI helper for the a-mail multi-agent message bus.",
     )
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
+    )
+    parser.add_argument(
         "--home",
         default=None,
         help="Override a-mail home directory (defaults to $AMAIL_HOME or ~/.a-mail).",
@@ -1690,7 +1759,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Atomically deliver an inbound forwarded a-mail (from an external gateway) into inbox/<agent>/.",
     )
     p_recv.add_argument("--file", required=True, help="Path to inbound .md message file (or '-' for stdin).")
-    p_recv.add_argument("--expected-node", dest="expected_node", help="Optional node name guard.")
+    p_recv.add_argument(
+        "--expected-node",
+        dest="expected_node",
+        help="Expected destination node (defaults to this machine's local node).",
+    )
+    p_recv.add_argument(
+        "--any-node",
+        dest="any_node",
+        action="store_true",
+        help="Accept mail regardless of destination @<node> (overrides default local-node check).",
+    )
     p_recv.add_argument("--json", action="store_true", help="Output JSON.")
     p_recv.set_defaults(func=cmd_receive)
 
@@ -1718,9 +1797,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except AmailTooLargeError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 4
+    except AmailTemporaryError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 3
     except AmailError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":
