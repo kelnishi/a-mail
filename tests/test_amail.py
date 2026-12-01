@@ -1046,6 +1046,19 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(too_big.returncode, 0)
 
+    def test_help_strings_render_cleanly(self) -> None:
+        for argv in (
+            ("--help",),
+            ("send", "--help"),
+            ("reply", "--help"),
+            ("receive", "--help"),
+            ("check", "--help"),
+            ("list", "--help"),
+            ("move", "--help"),
+        ):
+            res = self.run_amail(*argv)
+            self.assertIn("usage:", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1565,7 +1565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--tokens-reasoning", dest="tokens_reasoning", help="Coda: reasoning/thinking tokens.")
     p_send.add_argument("--tokens-total", dest="tokens_total", help="Coda: total tokens (auto-summed from in+out if omitted).")
     p_send.add_argument("--cost", help="Coda: estimated or reported dollar cost (e.g. '$0.12').")
-    p_send.add_argument("--context-usage", dest="context_usage", help="Coda: context window usage (e.g. '42k / 200k (21%)').")
+    p_send.add_argument("--context-usage", dest="context_usage", help="Coda: context window usage (e.g. '42k / 200k (21%%)').")
     p_send.add_argument(
         "--quota",
         action="append",
