@@ -364,6 +364,24 @@ class TestAmailMCP(unittest.TestCase):
             t3_sent = json.loads(r_send["result"]["content"][0]["text"])
             self.assertEqual(t3_sent["from"], "t3code.claude/sample-app")
             self.assertEqual(t3_sent["to"], "t3code.antigravity/sample-app")
+
+            # MCP amail_send also expands model aliases like 'Opus' -> 'claude/sample-app' + requested_model='Opus'
+            r_opus = rpc_t3(
+                4,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "Opus",
+                        "thread_name": "mcp-opus-alias",
+                        "subject": "Review via alias",
+                        "body": "Please review.",
+                    },
+                },
+            )
+            opus_sent = json.loads(r_opus["result"]["content"][0]["text"])
+            self.assertEqual(opus_sent["to"], "claude/sample-app")
+            self.assertEqual(opus_sent["requested_model"], "Opus")
         finally:
             if t3_proc.stdin and not t3_proc.stdin.closed:
                 t3_proc.stdin.close()

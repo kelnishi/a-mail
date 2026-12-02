@@ -11,6 +11,7 @@ All notable changes to **a-mail** are documented in this file.
   - Changed `install.sh` / `bin/amail_json_cfg.py` MCP config entries from `AMAIL_AGENT` to soft fallback `AMAIL_DEFAULT_AGENT` so importing another harness's MCP config never masks the active client; explicit `AMAIL_AGENT` still takes top priority.
   - Updated `SKILL.md` to use `amail whoami --provider <harness>` / `amail_whoami` first instead of guessing from a static harness table.
 - **Auto-expand omitted recipient `/<scope>` on `send`**: when sending from a scoped `<self>` (e.g., `antigravity/a-mail`) to a recipient without `/<scope>` (e.g., `t3code.antigravity` or `claude@gpu-box`), `amail send` and MCP `amail_send` now automatically assume the sender's project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`); pass `--broadcast` / `broadcast: true` to send an explicit unscoped broadcast (and inherited `reply` targets keep the parent's exact address).
+- **Model & harness recipient aliases + `requested_model` header (`amail aliases`)**: built-in aliases (`Opus`, `Sonnet`, `Haiku`, `Fable`, `Neon`, `Gemini`, `GPT`, `o3`, `agy`, `cc`, `t3`) and custom `config.json["aliases"]` expand automatically on `send` (including dotted forms like `t3.agy` and `t3.opus`) and populate `requested_model` in message frontmatter, `read`, `check`, and `list --json`.
 
 ## [0.2.0] - 2026-12-01
 

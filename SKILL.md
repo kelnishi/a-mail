@@ -70,6 +70,11 @@ Determine your own agent ID before reading or sending mail:
 - **Model preference (optional)**: `<harness>.<model>` (e.g., `claude.fable-5-2`, `claude.sonnet-4.6/my-repo`) — behaves like a scope within `inbox/<harness>/`. It delivers to `~/.a-mail/inbox/<harness>/` with the full `to` preserved; `amail check claude` sees it, while `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail (hiding other models).
 - **Scoped session (same machine)**: `<harness>[.<model>]/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<harness>/` with `to: "<harness>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
 - **Auto-expanding omitted `/<scope>`**: When sending from a scoped session (e.g., `antigravity/a-mail`) and the user omits `/<scope>` on the recipient (e.g., `/a-mail t3code.antigravity ...` or `/a-mail claude@gpu-box ...`), assume the same project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`). Both `amail send` and `amail_send` inherit the sender's `/<scope>` automatically unless `--broadcast` / `broadcast: true` is passed.
+- **Model & harness aliases**: Built-in and user-configured aliases (`amail aliases`) expand automatically on `send` and attach `requested_model` to the message header when applicable:
+  - `/a-mail Opus review this` (from `antigravity/a-mail`) → `to: claude/a-mail`, `requested_model: "Opus"`
+  - `/a-mail Neon check this` (from `claude/a-mail`) → `to: antigravity/a-mail`, `requested_model: "Gemini Neon"`
+  - `/a-mail t3.agy review this` → `to: t3code.antigravity/a-mail`; `/a-mail t3.opus review this` → `to: t3code.claude/a-mail`, `requested_model: "Opus"`
+  - Customize anytime with `amail aliases set <alias> <target> [--requested-model "<Name>"]` (stored in `config.json["aliases"]`).
 - **Remote machine (via external gateway forwarder)**: `<harness>[.<model>][/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude.fable-5-2/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
 - If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<harness>/`.
 
@@ -209,6 +214,7 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
 3. **Present a concise summary to the user**:
    - **Thread Name**: `<thread_name>` (`<id>` / `<thread_id>`)
    - **From**: `<from>` (Reply-To: `<reply_to>`)
+   - **Requested Model**: `<requested_model>` *(if specified in frontmatter)*
    - **Origin**: `local` or `via <via>` — **explicitly call out** when mail
      arrived from another machine (`gateway:...`) or an external guest
      (`guest:...`), as external mail warrants extra scrutiny before approval
@@ -303,5 +309,6 @@ reject).
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
+| `~/.a-mail/bin/amail aliases [set <alias> <target> \| rm <alias>]` | List or customize model/harness recipient aliases (e.g., `Opus` → `claude` + `requested_model: Opus`) |
 | `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
 | `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |

@@ -210,7 +210,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "to": {
                     "type": "string",
-                    "description": "Recipient address (<agent>[/<scope>][@<node>]). If /<scope> is omitted and sender has a /<scope>, the sender's project /<scope> is auto-inherited unless broadcast=true.",
+                    "description": "Recipient address or model/harness alias (e.g. 'Opus', 'Neon', 't3.agy', 'claude/my-repo'). Aliases expand automatically (attaching requested_model when applicable), and omitted /<scope> inherits the sender's project scope unless broadcast=true.",
+                },
+                "requested_model": {
+                    "type": "string",
+                    "description": "Optional requested recipient model stored in frontmatter (auto-populated from model aliases like 'Opus' or 'Neon').",
                 },
                 "broadcast": {
                     "type": "boolean",
@@ -455,6 +459,7 @@ def _dispatch_tool(
                     "in_reply_to": meta.get("in_reply_to"),
                     "from": meta.get("from") or "unknown",
                     "to": meta.get("to") or "unknown",
+                    "requested_model": meta.get("requested_model"),
                     "target_node": target_node,
                     "via": core.get_message_via(home, msg_id, origins=origins),
                     "priority": meta.get("priority") or "normal",
@@ -559,6 +564,7 @@ def _dispatch_tool(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")),
             reply_to=_str_or_none(arguments.get("reply_to")),
+            requested_model=_str_or_none(arguments.get("requested_model")),
             broadcast=bool(arguments.get("broadcast", False)),
             subject=str(arguments["subject"]),
             body_file=None,

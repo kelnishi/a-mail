@@ -1233,6 +1233,7 @@ class TestAmailCLI(unittest.TestCase):
             ("list", "--help"),
             ("move", "--help"),
             ("whoami", "--help"),
+            ("aliases", "--help"),
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
@@ -1761,6 +1762,128 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(res_unk_txt.returncode, 1)
         info_unk = json.loads(run_whoami(unknown_env, "--json").stdout)
         self.assertIsNone(info_unk["address"])
+
+    def test_recipient_aliases_and_requested_model_header(self) -> None:
+        self.run_amail("init")
+
+        # 1. Model alias 'Opus' expands to claude/<sender-scope> + requested_model='Opus'
+        opus_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "Opus",
+                "--thread-name",
+                "opus-review",
+                "--subject",
+                "Review design doc",
+                "--body",
+                "Please review.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(opus_msg["to"], "claude/a-mail")
+        self.assertEqual(opus_msg["requested_model"], "Opus")
+        self.assertEqual(Path(opus_msg["path"]).parent, self.home / "inbox" / "claude")
+
+        # Verify requested_model surfaces in read, check, and list --json
+        read_json = json.loads(self.run_amail("read", "opus-review", "--json").stdout)
+        self.assertEqual(read_json["frontmatter"]["requested_model"], "Opus")
+        self.assertIn("Req-Model:   Opus", self.run_amail("read", "opus-review").stdout)
+        self.assertIn("Req-Model:  Opus", self.run_amail("check", "claude/a-mail").stdout)
+        listed = json.loads(self.run_amail("list", "claude/a-mail", "--json").stdout)
+        self.assertEqual(listed[0]["requested_model"], "Opus")
+
+        # 2. Dotted host+alias shorthands: 't3.agy' and 't3.opus'
+        t3_agy = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude/a-mail",
+                "--to",
+                "t3.agy",
+                "--subject",
+                "Ping T3 Agy",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(t3_agy["to"], "t3code.antigravity/a-mail")
+        self.assertNotIn("requested_model", t3_agy)
+        self.assertEqual(Path(t3_agy["path"]).parent, self.home / "inbox" / "t3code")
+
+        t3_opus = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "t3.opus",
+                "--subject",
+                "Ping T3 Opus",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(t3_opus["to"], "t3code.claude/a-mail")
+        self.assertEqual(t3_opus["requested_model"], "Opus")
+
+        # 3. Custom aliases via CLI `amail aliases set / list / rm`
+        self.run_amail(
+            "aliases",
+            "set",
+            "reviewer",
+            "claude/reviews",
+            "--requested-model",
+            "Claude Opus 4.6",
+        )
+        all_aliases = json.loads(self.run_amail("aliases", "--json").stdout)
+        by_key = {r["alias"]: r for r in all_aliases}
+        self.assertEqual(by_key["reviewer"]["to"], "claude/reviews")
+        self.assertEqual(by_key["reviewer"]["requested_model"], "Claude Opus 4.6")
+        self.assertEqual(by_key["reviewer"]["source"], "config")
+
+        rev_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "reviewer",
+                "--subject",
+                "Custom alias test",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(rev_msg["to"], "claude/reviews")
+        self.assertEqual(rev_msg["requested_model"], "Claude Opus 4.6")
+
+        rm_res = json.loads(self.run_amail("aliases", "rm", "reviewer", "--json").stdout)
+        self.assertTrue(rm_res["removed"])
+
+        # 4. Registering a harness with the same name as a built-in default alias takes precedence
+        self.run_amail("agents", "add", "gemini")
+        gem_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude/a-mail",
+                "--to",
+                "gemini",
+                "--subject",
+                "Direct gemini harness",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(gem_msg["to"], "gemini/a-mail")
+        self.assertNotIn("requested_model", gem_msg)
 
 
 if __name__ == "__main__":

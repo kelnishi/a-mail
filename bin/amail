@@ -95,6 +95,22 @@ PROCESS_ANCESTRY_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("codex", "codex"),
 )
 
+DEFAULT_ALIASES: Dict[str, Dict[str, Optional[str]]] = {
+    # Model aliases -> default harness + requested_model header
+    "opus": {"to": "claude", "requested_model": "Opus"},
+    "sonnet": {"to": "claude", "requested_model": "Sonnet"},
+    "haiku": {"to": "claude", "requested_model": "Haiku"},
+    "fable": {"to": "claude", "requested_model": "Fable"},
+    "neon": {"to": "antigravity", "requested_model": "Gemini Neon"},
+    "gemini": {"to": "antigravity", "requested_model": "Gemini"},
+    "gpt": {"to": "codex", "requested_model": "GPT"},
+    "o3": {"to": "codex", "requested_model": "o3"},
+    # Harness shorthand aliases
+    "agy": {"to": "antigravity", "requested_model": None},
+    "cc": {"to": "claude", "requested_model": None},
+    "t3": {"to": "t3code", "requested_model": None},
+}
+
 FRONTMATTER_KEY_ORDER = (
     "id",
     "thread_id",
@@ -102,6 +118,7 @@ FRONTMATTER_KEY_ORDER = (
     "in_reply_to",
     "from",
     "to",
+    "requested_model",
     "reply_to",
     "subject",
     "priority",
@@ -288,6 +305,97 @@ def matches_inbox_filter(
         if msg_scope is not None and msg_scope != target_scope:
             return False
     return True
+
+
+def load_aliases(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Merge built-in DEFAULT_ALIASES with user-defined config.json['aliases'].
+
+    Built-in defaults yield if the user registered a harness with that exact name
+    in config.json['agents']; explicit config.json['aliases'] entries always apply.
+    """
+    registered = set((cfg.get("agents") or {}).keys())
+    resolved: Dict[str, Dict[str, Any]] = {}
+    for key, spec in DEFAULT_ALIASES.items():
+        if key in registered:
+            continue
+        resolved[key] = {
+            "to": spec["to"],
+            "requested_model": spec.get("requested_model"),
+            "source": "default",
+        }
+
+    raw_user = cfg.get("aliases")
+    if isinstance(raw_user, dict):
+        for raw_key, raw_val in raw_user.items():
+            key = str(raw_key).strip().lower()
+            if not key:
+                continue
+            if isinstance(raw_val, str) and raw_val.strip():
+                resolved[key] = {
+                    "to": raw_val.strip().lower(),
+                    "requested_model": None,
+                    "source": "config",
+                }
+            elif isinstance(raw_val, dict) and str(raw_val.get("to") or "").strip():
+                req_m = raw_val.get("requested_model")
+                resolved[key] = {
+                    "to": str(raw_val["to"]).strip().lower(),
+                    "requested_model": str(req_m).strip() if req_m else None,
+                    "source": "config",
+                }
+    return resolved
+
+
+def resolve_recipient_alias(
+    to_agent: str,
+    to_scope: Optional[str],
+    to_node: Optional[str],
+    cfg: Dict[str, Any],
+) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
+    """Expand model/harness aliases in recipient address.
+
+    Supports:
+      - Direct alias: 'opus' -> ('claude', None, None, 'Opus')
+      - Alias with scope/node: 'opus/izakaya@gpu-box' -> ('claude', 'izakaya', 'gpu-box', 'Opus')
+      - Dotted host + alias: 't3.agy' -> ('t3code.antigravity', ...), 't3.opus' -> ('t3code.claude', ..., 'Opus')
+    """
+    aliases = load_aliases(cfg)
+    requested_model: Optional[str] = None
+
+    # 1. Exact agent-level alias match (e.g. 'opus', 'agy', 't3', or custom 't3.opus')
+    direct = aliases.get(to_agent)
+    if direct:
+        target_agent, alias_scope, alias_node = parse_address(str(direct["to"]), field="alias target")
+        requested_model = direct.get("requested_model")
+        return (
+            target_agent,
+            to_scope or alias_scope,
+            to_node or alias_node,
+            requested_model,
+        )
+
+    # 2. Dotted <host>.<qualifier> where either side is an alias (e.g. 't3.agy', 't3.opus', 't3code.opus')
+    if "." in to_agent:
+        h_raw, q_raw = to_agent.split(".", 1)
+        new_h = h_raw
+        new_q = q_raw
+        h_alias = aliases.get(h_raw)
+        if h_alias:
+            h_target, _, _ = parse_address(str(h_alias["to"]), field="alias target")
+            if "." not in h_target:
+                new_h = h_target
+        q_alias = aliases.get(q_raw)
+        if q_alias:
+            q_target, alias_scope, alias_node = parse_address(str(q_alias["to"]), field="alias target")
+            new_q = q_target
+            requested_model = q_alias.get("requested_model")
+            to_scope = to_scope or alias_scope
+            to_node = to_node or alias_node
+        if new_h != h_raw or new_q != q_raw:
+            rebuilt = validate_agent_name(f"{new_h}.{new_q}", field="to")
+            return rebuilt, to_scope, to_node, requested_model
+
+    return to_agent, to_scope, to_node, None
 
 
 def get_local_node(cfg: Dict[str, Any]) -> str:
@@ -945,6 +1053,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "in_reply_to": meta.get("in_reply_to"),
                 "from": meta.get("from") or "unknown",
                 "to": meta.get("to") or "unknown",
+                "requested_model": meta.get("requested_model"),
                 "target_node": target_node,
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": meta.get("priority") or "normal",
@@ -1027,6 +1136,8 @@ def cmd_read(args: argparse.Namespace) -> int:
     print(f"In-Reply-To: {meta.get('in_reply_to')}")
     print(f"From:        {meta.get('from')}")
     print(f"To:          {meta.get('to')}")
+    if meta.get("requested_model"):
+        print(f"Req-Model:   {meta.get('requested_model')}")
     print(f"Reply-To:    {meta.get('reply_to')}")
     if via:
         print(f"Origin:      via {via}")
@@ -1086,10 +1197,22 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     if not recipient_raw:
         raise AmailError("Recipient (--to) is required.")
     to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
-    # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply).
+    # Resolve model/harness aliases (e.g. 'opus' -> 'claude' + requested_model='Opus', 't3.agy' -> 't3code.antigravity').
     inherited_reply_to = bool(in_reply_to and not args.to)
+    alias_requested_model: Optional[str] = None
+    if not inherited_reply_to:
+        to_agent, to_scope, to_node, alias_requested_model = resolve_recipient_alias(
+            to_agent, to_scope, to_node, cfg
+        )
+    # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply).
     if not to_scope and sender_scope and not getattr(args, "broadcast", False) and not inherited_reply_to:
         to_scope = sender_scope
+    explicit_req_model = getattr(args, "requested_model", None)
+    requested_model = (
+        str(explicit_req_model).strip()
+        if explicit_req_model and str(explicit_req_model).strip()
+        else alias_requested_model
+    )
     is_remote = bool(to_node and to_node != local_node)
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
@@ -1195,6 +1318,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         "priority": priority,
         "created_at": timestamp,
     }
+    if requested_model:
+        frontmatter["requested_model"] = requested_model
     if args.model:
         frontmatter["model"] = args.model.strip()
     if resolved_tokens_total is not None:
@@ -1242,6 +1367,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         "target_node": to_node if is_remote else local_node,
         "path": str(target),
     }
+    if requested_model:
+        result["requested_model"] = requested_model
     if args.model:
         result["model"] = frontmatter["model"]
     if resolved_tokens_total is not None:
@@ -1336,6 +1463,8 @@ def cmd_check(args: argparse.Namespace) -> int:
             tname = meta.get("thread_name") or meta.get("thread_id") or "-"
             print(f"\n[{idx}/{len(entries)}] {tname}  ({meta.get('id')} | {meta.get('thread_id')})")
             print(f"From:       {meta.get('from')}  ->  To: {meta.get('to')}  (Reply-To: {meta.get('reply_to')})")
+            if meta.get("requested_model"):
+                print(f"Req-Model:  {meta.get('requested_model')}")
             if e.get("via"):
                 print(f"Origin:     via {e['via']}")
             print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
@@ -1744,6 +1873,67 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_aliases(args: argparse.Namespace) -> int:
+    """List, set, or remove recipient model/harness aliases."""
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    user_aliases: Dict[str, Any] = cfg.setdefault("aliases", {})
+
+    if args.aliases_cmd == "set":
+        alias_key = validate_agent_name(args.alias, field="alias")
+        # Validate target address syntax
+        t_agent, t_scope, t_node = parse_address(args.target, field="target")
+        target_str = format_address(t_agent, t_scope, t_node)
+        req_model = args.requested_model.strip() if args.requested_model else None
+        if req_model:
+            user_aliases[alias_key] = {"to": target_str, "requested_model": req_model}
+        else:
+            user_aliases[alias_key] = target_str
+        init_home(home)
+        save_config(home, cfg)
+        payload = {"alias": alias_key, "to": target_str, "requested_model": req_model}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            rm_note = f" (requested_model: {req_model})" if req_model else ""
+            print(f"Set alias {alias_key!r} -> {target_str}{rm_note}")
+        return 0
+
+    if args.aliases_cmd == "rm":
+        alias_key = args.alias.strip().lower()
+        removed = user_aliases.pop(alias_key, None) is not None
+        if removed:
+            save_config(home, cfg)
+        if args.json:
+            print(json.dumps({"alias": alias_key, "removed": removed}, indent=2))
+        elif removed:
+            print(f"Removed custom alias {alias_key!r}")
+        else:
+            print(f"No custom alias {alias_key!r} in config.json")
+        return 0
+
+    resolved = load_aliases(cfg)
+    rows = [
+        {
+            "alias": k,
+            "to": v["to"],
+            "requested_model": v.get("requested_model"),
+            "source": v.get("source"),
+        }
+        for k, v in sorted(resolved.items())
+    ]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No aliases configured.")
+        return 0
+    for r in rows:
+        rm = f"  [requested_model={r['requested_model']}]" if r["requested_model"] else ""
+        print(f"{r['alias']:<14} -> {r['to']:<20} ({r['source']}){rm}")
+    return 0
+
+
 def _collect_unread_headers(
     home: Path,
     agent: str,
@@ -1771,6 +1961,7 @@ def _collect_unread_headers(
                 "thread_name": str(meta.get("thread_name") or ""),
                 "from": str(meta.get("from") or "unknown"),
                 "to": str(meta.get("to") or harness),
+                "requested_model": meta.get("requested_model"),
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": str(meta.get("priority") or "normal"),
                 "subject": str(meta.get("subject") or "(no subject)"),
@@ -2257,6 +2448,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep an unscoped --to address unscoped (do not auto-inherit sender's /<scope>).",
     )
+    p_send.add_argument(
+        "--requested-model",
+        dest="requested_model",
+        help="Optional requested recipient model stored in frontmatter (auto-populated from model aliases like 'Opus' or 'Neon').",
+    )
     p_send.add_argument("--reply-to", dest="reply_to", help="Reply-to address (defaults to --from).")
     p_send.add_argument("--subject", required=True, help="Message subject.")
     p_send.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")
@@ -2373,6 +2569,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_agents_add.add_argument("--skill-dir", dest="skill_dir", help="Optional skill symlink directory.")
     p_agents_add.add_argument("--json", action="store_true", help="Output JSON.")
     p_agents.set_defaults(func=cmd_agents)
+
+    # aliases
+    p_aliases = subparsers.add_parser("aliases", help="List, set, or remove recipient model/harness aliases.")
+    p_aliases.add_argument("--json", action="store_true", help="Output JSON.")
+    aliases_sub = p_aliases.add_subparsers(dest="aliases_cmd")
+    p_aliases_set = aliases_sub.add_parser("set", help="Set a custom model or harness alias in config.json.")
+    p_aliases_set.add_argument("alias", help="Alias name (e.g. 'opus', 'agy', 't3.opus').")
+    p_aliases_set.add_argument("target", help="Target address or harness (e.g. 'claude', 't3code.claude').")
+    p_aliases_set.add_argument(
+        "--requested-model",
+        dest="requested_model",
+        help="Optional requested_model frontmatter value to attach when this alias is used.",
+    )
+    p_aliases_set.add_argument("--json", action="store_true", help="Output JSON.")
+    p_aliases_rm = aliases_sub.add_parser("rm", help="Remove a custom alias from config.json.")
+    p_aliases_rm.add_argument("alias", help="Alias name to remove.")
+    p_aliases_rm.add_argument("--json", action="store_true", help="Output JSON.")
+    p_aliases.set_defaults(func=cmd_aliases)
 
     # count
     p_count = subparsers.add_parser("count", help="Print unread inbox message count (for status bars/prompts).")
