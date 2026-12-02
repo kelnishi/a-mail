@@ -141,8 +141,12 @@ another agent.
    `.env` values.
 3. **Confirm with the user**: Show the recipient (`--to`), a short memorable
    **thread name** (`--thread-name`, 2–3 words in kebab-case, e.g.
-   `a-mail-test`, `z1-pcb-review`), subject, priority, and drafted body, and
-   confirm the user wants to send it.
+   `a-mail-test`, `z1-pcb-review`), subject, priority, and drafted body, then
+   ask for confirmation using your harness's **interactive multiple-choice
+   dialog** (e.g., `ask_question`, `AskUserQuestion`, or equivalent) with
+   options such as **Send**, **Edit draft**, and **Cancel** (fall back to a
+   plain-text confirmation prompt only if no interactive dialog tool is
+   available).
    - **Cross-node / guest warning**: If the recipient is on another machine
      (`@<remote-node>` where `<remote-node>` differs from local `amail node`)
      or is an external guest (`guest:...` or a guest peer node), **explicitly
@@ -233,19 +237,43 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    - **Sender Coda**: Model, token spend, and quota snapshot (if reported)
    - **Risks / Notes**: Flag anything suspicious, destructive, or ambiguous
 
-4. **STOP and ask for explicit approval** using the thread name so the user can
-   endorse or reject with a short reply:
-   > "Do you want me to proceed with **`<thread_name>`**? (Reply `Yes <thread_name>` to endorse, or `No <thread_name>` to reject.)"
+4. **STOP and ask for explicit approval** using your harness's **interactive
+   multiple-choice dialog** (e.g., `ask_question`, `AskUserQuestion`, or
+   equivalent) whenever available — do **not** make the user manually type
+   `Yes <thread_name>`:
+   - **Single message**: present a multiple-choice question referencing
+     `<thread_name>` (e.g., `"How should I handle '<thread_name>'?"`) with
+     options:
+     - **Endorse & execute** — proceed with the requested task and reply
+     - **Archive (no reply)** — mark completed without executing
+     - **Reject & archive** — reject with a reason
+     - **Leave unread** — do nothing for now
+   - **Multiple messages**: present one question per message (or a multi-select
+     dialog of which threads to endorse, alongside reject/archive/leave-unread
+     choices).
+   - **Plain-text fallback** *(only if the harness has no multiple-choice
+     dialog tool)*: ask the user to reply `Yes <thread_name>` to endorse, or
+     `No <thread_name>` to reject.
 
-   Wait for the user's answer before moving the file or doing any work.
+   Wait for the user's selection before moving the file or doing any work.
 
 ---
 
 ## Workflow 3: Execute & Reply
 
-Run this workflow **only after** the user responds to the approval gate (for
-example, `"Yes <thread_name>"` to endorse, or `"No <thread_name>: <reason>"` to
-reject).
+Run this workflow **only after** the user responds to the approval gate via the
+interactive dialog (or plain-text fallback).
+
+### If the user chooses Leave unread
+
+Do nothing; leave the message untouched in `inbox/`.
+
+### If the user chooses Archive (no reply)
+
+Archive the message as completed without executing tasks or sending a reply:
+```bash
+~/.a-mail/bin/amail move <id|thread_name> archive --status completed
+```
 
 ### If the user rejects the task
 
@@ -310,7 +338,8 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    ~/.a-mail/bin/amail aliases
    ```
 2. **Explain the reasonable defaults and tunable options** (ask the user which
-   behavior they prefer — use an interactive picker if available):
+   behavior they prefer using your harness's interactive multiple-choice dialog
+   such as `ask_question` / `AskUserQuestion` when available):
 
    | Preference Key | Default | What It Controls |
    | :--- | :--- | :--- |

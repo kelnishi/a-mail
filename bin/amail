@@ -2300,7 +2300,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             f"[a-mail] You have {count} unread {plural} for {display_addr} (in ~/.a-mail/inbox/{harness}/): "
             f"{header_summary}. "
             f"Briefly inform the user (including each thread name and origin if remote/guest) and wait for their explicit "
-            f"confirmation (e.g. /a-mail or 'Yes <thread_name>' after review) before reading the body or taking any action."
+            f"confirmation via an interactive multiple-choice dialog if available (or /a-mail review) before reading the body or taking any action."
         )
         user_parts.append(
             f"📬 **a-mail**: {count} unread {plural} for `{display_addr}` — "

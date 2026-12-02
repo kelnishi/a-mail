@@ -16,6 +16,7 @@ All notable changes to **a-mail** are documented in this file.
   - Added `amail config [get|set|reset <key> [value]]` managing `config.json` preferences with reasonable defaults: `routing.inherit_scope` (`true`), `routing.inherit_host` (`false` = explicit `t3.` prefix; set `true` to inherit `<host>.` automatically with `--standalone` / `standalone: true` opt-out), and `routing.hint_unqualified_inbox` (`true` = keep `<host>.<provider>` isolation strict while surfacing `also_unread` hints if unread mail is sitting in standalone `<provider>/<scope>`).
   - Updated `amail hook-check` to auto-disambiguate bare providers inside control-plane wrappers (e.g., `t3code.claude/<repo>`).
   - Added **Workflow 4: Configure Preferences & Aliases** (`/a-mail config`) to `SKILL.md` so agents can inspect and guide users through setting up routing and alias preferences.
+- **Interactive multiple-choice approval dialogs in `SKILL.md`, `amail_check`, and `hook-check`**: instruct agents to present native multiple-choice confirmation dialogs (`ask_question` / `AskUserQuestion` — e.g. Endorse & execute / Archive / Reject / Leave unread; Send / Edit draft / Cancel) instead of asking users to type `Yes <thread_name>`, with plain-text confirmation only as a fallback when no dialog tool exists.
 
 ## [0.2.0] - 2026-12-01
 
