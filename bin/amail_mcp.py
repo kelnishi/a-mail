@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -204,8 +204,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "model/harness/UI alias (e.g. 'Opus', 'Neon', 'Sonnet', 'GPT', 't3.agy', 'desktop.opus'). "
             "Use for explicit /a-mail sends AND natural delegation phrases naming another model, harness, "
             "or UI (e.g. 'Have Neon review this document' -> to='Neon'; 'Ask Opus to do it' -> to='Opus'; "
-            "'Pass this to t3.claude' -> to='t3.claude'). Local recipients deliver to inbox/<harness>/; "
-            "remote @<node> recipients spool to outbox/<node>/ for an external gateway forwarder. Never embed secrets."
+            "'Pass this to t3.claude' -> to='t3.claude'). Remember the user hand-delivers every a-mail: "
+            "skip sending 1-line acknowledgements or pointers to artifacts already on a PR/commit, and "
+            "set rsvp='no' when FYI/closing a thread or rsvp='yes' when expecting a reply. Local recipients "
+            "deliver to inbox/<harness>/; remote @<node> recipients spool to outbox/<node>/. Never embed secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -265,6 +267,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["low", "normal", "high", "urgent"],
                     "default": "normal",
                 },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "description": "Reply expectation: 'yes' (reply expected), 'optional' (reply only if blocked/new info), 'no' (FYI / closes thread — do not reply).",
+                },
                 **CODA_SCHEMA_PROPS,
             },
             "required": ["subject", "body"],
@@ -275,7 +282,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Reply to an existing a-mail by ID or thread_name (auto-inheriting to, thread_id, "
             "thread_name, and 'Re:' subject; 'from' defaults to auto-identified self) and archive "
-            "the original as completed in one atomic call."
+            "the original as completed in one atomic call. Because each a-mail is hand-delivered by "
+            "the user, skip replying (archive with amail_move instead) when the parent has rsvp='no', "
+            "when a reply would only be a 1-line acknowledgement, or when the deliverable already lives "
+            "on a PR/commit. Set rsvp='no' when your reply closes the thread."
         ),
         "inputSchema": {
             "type": "object",
@@ -313,6 +323,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["low", "normal", "high", "urgent"],
                     "default": "normal",
                 },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "description": "Reply expectation: 'yes' (expect another round), 'optional' (only if needed), 'no' (closes thread — default when finishing a task).",
+                },
                 "keep_open": {
                     "type": "boolean",
                     "default": False,
@@ -349,6 +364,35 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["id", "destination"],
+        },
+    },
+    {
+        "name": "amail_close",
+        "description": (
+            "Close an a-mail thread/message (archive as completed without sending a reply) and wake "
+            "any sender running a background `amail wait` on the thread. Use this instead of amail_reply "
+            "when the parent has rsvp='no' or when the deliverable already lives elsewhere (e.g. a PR, "
+            "commit, or file on disk)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID or thread_name.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "rejected"],
+                    "default": "completed",
+                    "description": "Closure status (default: completed).",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional brief completion note (or rejection reason) surfaced to any waiting sender.",
+                },
+            },
+            "required": ["target"],
         },
     },
     {
@@ -638,6 +682,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")),
             thread_name=_str_or_none(arguments.get("thread_name")),
             priority=str(arguments.get("priority") or "normal"),
+            rsvp=_str_or_none(arguments.get("rsvp")),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -691,6 +736,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")) or parent_meta.get("thread_id"),
             thread_name=_str_or_none(arguments.get("thread_name")) or parent_meta.get("thread_name"),
             priority=str(arguments.get("priority") or "normal"),
+            rsvp=_str_or_none(arguments.get("rsvp")),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -721,6 +767,22 @@ def _dispatch_tool(
             str(arguments["destination"]),
             status=_str_or_none(arguments.get("status")),
             reason=_str_or_none(arguments.get("reason")),
+        )
+
+    if name == "amail_close":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        status = _str_or_none(arguments.get("status")) or "completed"
+        if status not in ("completed", "rejected"):
+            raise core.AmailError(f"Invalid status {status!r}. Must be 'completed' or 'rejected'.")
+        note = _str_or_none(arguments.get("note"))
+        return core._move_core(
+            home,
+            str(arguments["target"]),
+            "archive",
+            status=status,
+            reason=note if status == "rejected" else None,
+            close_note=note if status != "rejected" else None,
         )
 
     if name == "amail_reject":

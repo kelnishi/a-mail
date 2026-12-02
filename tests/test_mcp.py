@@ -114,6 +114,7 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_read",
                 "amail_send",
                 "amail_reply",
+                "amail_close",
                 "amail_move",
                 "amail_reject",
                 "amail_agents",
@@ -670,6 +671,33 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertTrue(bad_rep["result"].get("isError"), f"expected error on bad reply to: {bad_rep}")
         self.assertIn("requested_model", bad_rep["result"]["content"][0]["text"])
+
+        # rsvp header + amail_close without replying
+        fyi_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-close-test",
+                "subject": "Put sandwich in basket",
+                "rsvp": "no",
+                "body": "Close thread once done.",
+            },
+        )
+        self.assertEqual(fyi_msg["rsvp"], "no")
+        closed = self.call_tool(
+            "amail_close",
+            {
+                "target": "mcp-close-test",
+                "note": "In the basket",
+            },
+        )
+        self.assertEqual(closed["status"], "completed")
+        self.assertEqual(closed["close_note"], "In the basket")
+        closed_read = self.call_tool("amail_read", {"id": fyi_msg["id"]})
+        self.assertEqual(closed_read["frontmatter"]["rsvp"], "no")
+        self.assertEqual(closed_read["frontmatter"]["close_note"], "In the basket")
+
 
 if __name__ == "__main__":
     unittest.main()

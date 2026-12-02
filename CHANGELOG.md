@@ -2,6 +2,21 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.4.0] - 2026-12-02
+
+### Added / Changed
+- **Optional `rsvp` header (`yes` | `optional` | `no`)**:
+  - Added `--rsvp` to CLI `amail send` and `amail reply` (plus `--requested-model` on CLI `amail reply`) and `rsvp` to MCP `amail_send` and `amail_reply`.
+  - Surfaced `rsvp` in `amail read`, `amail check`, `amail list --json`, `amail hook-check` (`[rsvp:<val>]`), and `docs/RECEIVE-CONTRACT.md` so senders can explicitly declare whether a reply is expected (`yes`), optional (`optional`), or not needed / closing the thread (`no`).
+- **Thread closure (`amail close` / MCP `amail_close`) and passive condition waits (`amail wait`)**:
+  - Added `amail close <target> [--status completed|rejected] [--note "..."]` (CLI) and `amail_close` (MCP) to close a thread without sending a reply a-mail, recording an optional `close_note` in frontmatter and triggering any waiting sender.
+  - Added passive `amail wait <target> [--until done|closed|reply] [--timeout 7200] [--interval 2] [--json]` so a sender can dispatch a non-blocking background condition wait after sending and wake reactively with a header-only summary (never printing untrusted reply bodies) when the receiver closes the thread or replies (exit `5` on timeout).
+- **Hand-delivered bus discipline in `SKILL.md` and MCP descriptions**:
+  - Documented that every a-mail is hand-delivered by the user: discouraged 1-line acknowledgements, pointer pings (`"fixes pushed"`, `"ready for review"`), and foreground blocking/polling.
+  - Updated Workflow 1 & 3 so senders can optionally dispatch background `amail wait`, and receivers close without replying (`amail close` / `amail_close`) when the deliverable lives on a PR, commit, or disk (or when `rsvp: no`).
+- **Repository agent guide (`AGENTS.md` / `CLAUDE.md`)**:
+  - Documented core engineering invariants, shared-checkout snapshot testing hygiene, PR-first vs a-mail channel conventions, and verification commands.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added / Changed

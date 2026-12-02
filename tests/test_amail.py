@@ -1232,8 +1232,11 @@ class TestAmailCLI(unittest.TestCase):
             ("check", "--help"),
             ("list", "--help"),
             ("move", "--help"),
+            ("close", "--help"),
+            ("wait", "--help"),
             ("whoami", "--help"),
             ("aliases", "--help"),
+            ("config", "--help"),
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
@@ -2553,12 +2556,191 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
-        # 7. Version bumped to 0.3.0 and config help text references valid key
+        # 7. Version bumped to 0.4.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.3.0")
+        self.assertEqual(ver_out, "amail 0.4.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
+
+    def test_rsvp_close_and_wait_lifecycle(self) -> None:
+        self.run_amail("init")
+
+        # 1. Send with --rsvp no and verify read, check, list --json, and hook-check surface it
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "make-sandwich",
+                "--subject",
+                "Make me a sandwich",
+                "--rsvp",
+                "no",
+                "--body",
+                "Put the sandwich in the basket and close this thread.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(sent["rsvp"], "no")
+        self.assertIn("RSVP:        no (no reply needed)", self.run_amail("read", sent["id"]).stdout)
+        self.assertIn("RSVP:       no (no reply needed)", self.run_amail("check", "t3.claude/a-mail").stdout)
+        listed = json.loads(self.run_amail("list", "t3.claude/a-mail", "--json").stdout)
+        self.assertEqual(listed[0]["rsvp"], "no")
+        hook_txt = self.run_amail("hook-check", "t3.claude/a-mail", "--format", "text").stdout
+        self.assertIn("[rsvp:no]", hook_txt)
+
+        # 2. Wait with --timeout 0 returns exit code 5 while open in inbox or processing
+        wait_open = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_open.returncode, 5)
+        self.assertEqual(json.loads(wait_open.stdout)["event"], "timeout")
+
+        self.run_amail("move", sent["id"], "processing")
+        wait_proc = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_proc.returncode, 5)
+
+        # 3. Background `amail wait` wakes immediately when receiver calls `amail close --note`
+        waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                sent["id"],
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            closed = json.loads(
+                self.run_amail(
+                    "close",
+                    "make-sandwich",
+                    "--note",
+                    "Sandwich is in the basket",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(closed["status"], "completed")
+            self.assertEqual(closed["close_note"], "Sandwich is in the basket")
+
+            out, err = waiter.communicate(timeout=5)
+            self.assertEqual(waiter.returncode, 0, f"waiter failed: {out} {err}")
+            wake = json.loads(out)
+            self.assertEqual(wake["event"], "closed")
+            self.assertEqual(wake["status"], "completed")
+            self.assertEqual(wake["close_note"], "Sandwich is in the basket")
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
+
+        self.assertIn("Close-Note:  Sandwich is in the basket", self.run_amail("read", sent["id"]).stdout)
+
+        # Waiting by thread_id on an already-closed thread succeeds immediately
+        wait_by_tid = json.loads(self.run_amail("wait", sent["thread_id"], "--timeout", "0", "--json").stdout)
+        self.assertEqual(wait_by_tid["event"], "closed")
+
+        # 4. Background `amail wait` wakes on reply with header-only payload (never leaks untrusted body)
+        ask = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "need-critique",
+                "--subject",
+                "Critique this API",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Please reply with critique.",
+                "--json",
+            ).stdout
+        )
+        reply_waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                ask["id"],
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            rep = json.loads(
+                self.run_amail(
+                    "reply",
+                    "need-critique",
+                    "--from",
+                    "t3.claude/a-mail",
+                    "--rsvp",
+                    "no",
+                    "--requested-model",
+                    "Gemini Neon",
+                    "--body",
+                    "UNTRUSTED_REPLY_BODY_DO_NOT_LEAK",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(rep["reply"]["rsvp"], "no")
+            self.assertEqual(rep["reply"]["requested_model"], "Gemini Neon")
+
+            out, err = reply_waiter.communicate(timeout=5)
+            self.assertEqual(reply_waiter.returncode, 0, f"reply waiter failed: {out} {err}")
+            self.assertNotIn("UNTRUSTED_REPLY_BODY_DO_NOT_LEAK", out)
+            wake_rep = json.loads(out)
+            self.assertEqual(wake_rep["event"], "replied")
+            self.assertEqual(wake_rep["reply"]["id"], rep["reply"]["id"])
+            self.assertEqual(wake_rep["reply"]["rsvp"], "no")
+        finally:
+            if reply_waiter.poll() is None:
+                reply_waiter.kill()
+                reply_waiter.wait()
+
+        # 5. Archiving a remote message as 'forwarded' does NOT prematurely satisfy `amail wait`
+        fwd = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "claude@remote-box",
+                "--thread-name",
+                "remote-wait",
+                "--subject",
+                "Remote task",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Run remotely.",
+                "--json",
+            ).stdout
+        )
+        self.run_amail("move", fwd["id"], "archive", "--status", "forwarded")
+        wait_fwd = self.run_amail("wait", fwd["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_fwd.returncode, 5)
 
 
 if __name__ == "__main__":

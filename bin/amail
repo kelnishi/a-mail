@@ -18,10 +18,11 @@ import secrets
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -33,6 +34,7 @@ SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
+VALID_RSVP = ("yes", "optional", "no")
 VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
@@ -221,11 +223,13 @@ FRONTMATTER_KEY_ORDER = (
     "reply_to",
     "subject",
     "priority",
+    "rsvp",
     "created_at",
     "model",
     "tokens_total",
     "status",
     "archived_at",
+    "close_note",
     "rejection_reason",
     "undeliverable_reason",
 )
@@ -610,6 +614,41 @@ def parse_bool_value(raw: str, field: str = "value") -> bool:
     if cleaned in ("false", "no", "off", "0"):
         return False
     raise AmailError(f"Invalid boolean for {field}: {raw!r}. Use 'true' or 'false'.")
+
+
+def normalize_rsvp(raw: Any, field: str = "rsvp") -> Optional[str]:
+    """Validate optional rsvp header ('yes', 'optional', 'no')."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return "yes" if raw else "no"
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_RSVP:
+        raise AmailError(
+            f"Invalid {field} {raw!r}. Must be one of: {', '.join(VALID_RSVP)}."
+        )
+    return cleaned
+
+
+def format_rsvp_label(raw: Any) -> Optional[str]:
+    """Return a human-readable RSVP label for display in read/check output."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        val = "yes" if raw else "no"
+    else:
+        val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val == "yes":
+        return "yes (reply expected)"
+    if val == "no":
+        return "no (no reply needed)"
+    if val == "optional":
+        return "optional (reply only if needed)"
+    return val
 
 
 def collect_unqualified_inbox_hints(
@@ -1355,6 +1394,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "target_node": target_node,
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": meta.get("priority") or "normal",
+                "rsvp": meta.get("rsvp"),
                 "subject": meta.get("subject") or "(no subject)",
                 "created_at": meta.get("created_at") or format_iso_timestamp(created_dt),
                 "age": format_age(created_dt, ref=current),
@@ -1440,6 +1480,9 @@ def cmd_read(args: argparse.Namespace) -> int:
     if via:
         print(f"Origin:      via {via}")
     print(f"Priority:    {meta.get('priority', 'normal')}")
+    rsvp_label = format_rsvp_label(meta.get("rsvp"))
+    if rsvp_label:
+        print(f"RSVP:        {rsvp_label}")
     print(f"Created-At:  {meta.get('created_at')} ({format_age(created_dt)} ago)")
     print(f"Subject:     {meta.get('subject')}")
     if meta.get("model"):
@@ -1448,6 +1491,8 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(f"Tokens:      {format_token_value(meta.get('tokens_total'))}")
     if meta.get("status"):
         print(f"Status:      {meta.get('status')}")
+    if meta.get("close_note"):
+        print(f"Close-Note:  {meta.get('close_note')}")
     if meta.get("rejection_reason"):
         print(f"Rejection:   {meta.get('rejection_reason')}")
     if meta.get("undeliverable_reason"):
@@ -1475,6 +1520,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         raise AmailError(
             f"Invalid priority {args.priority!r}. Must be one of: {', '.join(VALID_PRIORITIES)}."
         )
+    rsvp = normalize_rsvp(getattr(args, "rsvp", None))
 
     subject = args.subject.strip()
     if not subject:
@@ -1662,6 +1708,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     }
     if requested_model:
         frontmatter["requested_model"] = requested_model
+    if rsvp:
+        frontmatter["rsvp"] = rsvp
     if args.model:
         frontmatter["model"] = args.model.strip()
     if resolved_tokens_total is not None:
@@ -1711,6 +1759,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     }
     if requested_model:
         result["requested_model"] = requested_model
+    if rsvp:
+        result["rsvp"] = rsvp
     if args.model:
         result["model"] = frontmatter["model"]
     if resolved_tokens_total is not None:
@@ -1841,6 +1891,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             if e.get("via"):
                 print(f"Origin:     via {e['via']}")
             print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
+            rsvp_label = format_rsvp_label(meta.get("rsvp"))
+            if rsvp_label:
+                print(f"RSVP:       {rsvp_label}")
             print(f"Subject:    {meta.get('subject')}")
             if meta.get("model"):
                 tok_part = f" | Tokens: {format_token_value(meta['tokens_total'])}" if meta.get("tokens_total") is not None else ""
@@ -1886,7 +1939,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
         sender=args.sender,
         to=args.to,
         reply_to=args.reply_to,
-        requested_model=None,
+        requested_model=getattr(args, "requested_model", None),
         broadcast=not bool(args.to),
         standalone=not bool(args.to),
         subject=subject,
@@ -1896,6 +1949,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
         thread_id=args.thread_id or parent_meta.get("thread_id"),
         thread_name=args.thread_name or parent_meta.get("thread_name"),
         priority=args.priority,
+        rsvp=getattr(args, "rsvp", None),
         model=args.model,
         tokens_in=args.tokens_in,
         tokens_out=args.tokens_out,
@@ -2118,6 +2172,7 @@ def _move_core(
     destination: str,
     status: Optional[str] = None,
     reason: Optional[str] = None,
+    close_note: Optional[str] = None,
 ) -> Dict[str, Any]:
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
@@ -2131,8 +2186,8 @@ def _move_core(
         raise AmailError(
             f"Invalid status {status!r}. Must be one of: {', '.join(VALID_ARCHIVE_STATUSES)}."
         )
-    if reason and target_state != "archive":
-        raise AmailError("--reason is only supported when moving to 'archive'.")
+    if (reason or close_note) and target_state != "archive":
+        raise AmailError("--reason/--note is only supported when moving to 'archive'.")
 
     source_state, source_path, meta, body = find_message(home, identifier)
 
@@ -2154,7 +2209,7 @@ def _move_core(
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
 
-        if status or reason:
+        if status or reason or close_note:
             resolved_status = status or ("rejected" if reason else "completed")
             meta["status"] = resolved_status
             meta["archived_at"] = format_iso_timestamp(now_local())
@@ -2163,6 +2218,13 @@ def _move_core(
                     meta["undeliverable_reason"] = reason
                 else:
                     meta["rejection_reason"] = reason
+            if close_note:
+                if resolved_status == "rejected" and not meta.get("rejection_reason"):
+                    meta["rejection_reason"] = close_note
+                elif resolved_status == "undeliverable" and not meta.get("undeliverable_reason"):
+                    meta["undeliverable_reason"] = close_note
+                else:
+                    meta["close_note"] = close_note
             updated = render_message(meta, body)
             atomic_write_text(dest_path, updated)
             if dest_path.resolve() != source_path.resolve() and source_path.exists():
@@ -2172,20 +2234,27 @@ def _move_core(
                     home,
                     str(meta.get("id") or source_path.stem),
                     meta,
-                    reason,
+                    reason or close_note,
                     dest_path,
                 )
         else:
             if dest_path.resolve() != source_path.resolve():
                 os.replace(source_path, dest_path)
 
-    return {
+    result: Dict[str, Any] = {
         "id": meta.get("id") or source_path.stem,
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
         "from_state": source_state,
         "to_state": f"archive/{dest_path.parent.name}" if target_state == "archive" else "processing",
         "status": meta.get("status"),
         "path": str(dest_path),
     }
+    if meta.get("close_note"):
+        result["close_note"] = meta["close_note"]
+    if meta.get("rejection_reason"):
+        result["rejection_reason"] = meta["rejection_reason"]
+    return result
 
 
 def cmd_move(args: argparse.Namespace) -> int:
@@ -2196,6 +2265,260 @@ def cmd_move(args: argparse.Namespace) -> int:
     else:
         print(f"Moved {result['id']} ({result['from_state']} -> {result['to_state']}): {result['path']}")
     return 0
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    """Close a thread/message by archiving it as completed (or rejected) without sending a reply."""
+    home = get_amail_home(args.home)
+    status = args.status or "completed"
+    note = args.note.strip() if args.note else None
+    result = _move_core(
+        home,
+        args.target,
+        "archive",
+        status=status,
+        reason=note if status == "rejected" else None,
+        close_note=note if status != "rejected" else None,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        tlabel = result.get("thread_name") or result["id"]
+        note_str = f" — {note}" if note else ""
+        print(f"Closed {tlabel} ({result['id']}, status={result['status']}{note_str}) -> {result['path']}")
+    return 0
+
+
+def _find_wait_target(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]]:
+    """Locate a message for `amail wait` by message ID, thread_name, or thread_id."""
+    try:
+        state, path, meta, _ = find_message(home, identifier)
+        return state, path, meta
+    except AmailError:
+        pass
+
+    # Fallback: match by thread_id or thread_name (pick newest message in that thread)
+    key = identifier.strip()
+    key_lower = key.lower()
+    matches: List[Tuple[float, str, Path, Dict[str, Any]]] = []
+    for state_label, path in iter_state_files(home, state="all", agent=None):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        if (
+            str(meta.get("thread_id") or "") == key
+            or str(meta.get("thread_name") or "").strip().lower() == key_lower
+        ):
+            created_dt = parse_created_at(meta, path)
+            matches.append((created_dt.timestamp(), state_label, path, meta))
+    if not matches:
+        raise AmailError(f"Message or thread not found: {identifier!r}.")
+    matches.sort(key=lambda item: item[0])
+    _, state_label, path, meta = matches[-1]
+    return state_label, path, meta
+
+
+def _check_wait_state(
+    home: Path,
+    target_id: str,
+    thread_id: Optional[str],
+    thread_name: Optional[str],
+    target_created_ts: float,
+    target_in_reply_to: Optional[str],
+    until: str,
+) -> Optional[Dict[str, Any]]:
+    """Inspect bus state once and return a header-only wakeup payload if the wait condition is met."""
+    target_state: Optional[str] = None
+    target_path: Optional[Path] = None
+    target_meta: Optional[Dict[str, Any]] = None
+    replies: List[Tuple[float, str, Path, Dict[str, Any]]] = []
+
+    for state_label, path in iter_state_files(home, state="all", agent=None):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        mid = str(meta.get("id") or path.stem)
+        if mid == target_id:
+            target_state = state_label
+            target_path = path
+            target_meta = meta
+            continue
+        in_rep = str(meta.get("in_reply_to") or "")
+        m_tid = str(meta.get("thread_id") or "")
+        is_direct_reply = bool(in_rep and in_rep == target_id)
+        is_thread_followup = False
+        if not is_direct_reply and thread_id and m_tid == thread_id and mid != (target_in_reply_to or ""):
+            m_ts = parse_created_at(meta, path).timestamp()
+            if m_ts > target_created_ts or (m_ts == target_created_ts and mid > target_id):
+                is_thread_followup = True
+        if is_direct_reply or is_thread_followup:
+            replies.append((parse_created_at(meta, path).timestamp(), state_label, path, meta))
+
+    replies.sort(key=lambda item: item[0])
+    reply_summary: Optional[Dict[str, Any]] = None
+    if replies:
+        _, r_state, r_path, r_meta = replies[-1]
+        reply_summary = {
+            "id": str(r_meta.get("id") or r_path.stem),
+            "from": r_meta.get("from"),
+            "to": r_meta.get("to"),
+            "subject": r_meta.get("subject"),
+            "priority": r_meta.get("priority") or "normal",
+            "rsvp": r_meta.get("rsvp"),
+            "requested_model": r_meta.get("requested_model"),
+            "created_at": r_meta.get("created_at"),
+            "state": r_state,
+            "path": str(r_path),
+        }
+
+    is_archived = bool(target_state and target_state.startswith("archive"))
+    archived_status = str((target_meta or {}).get("status") or "completed") if is_archived else None
+    is_closed = bool(is_archived and archived_status != "forwarded")
+
+    if until == "done":
+        if reply_summary is not None:
+            return {
+                "event": "replied",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "status": archived_status,
+                "reply": reply_summary,
+            }
+        if is_closed and target_meta is not None and target_path is not None:
+            payload: Dict[str, Any] = {
+                "event": "closed",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "status": archived_status,
+                "archived_at": target_meta.get("archived_at"),
+                "path": str(target_path),
+            }
+            if target_meta.get("close_note"):
+                payload["close_note"] = target_meta["close_note"]
+            if target_meta.get("rejection_reason"):
+                payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("undeliverable_reason"):
+                payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
+            return payload
+    elif until == "closed":
+        if is_closed and target_meta is not None and target_path is not None:
+            payload = {
+                "event": "closed",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "status": archived_status,
+                "archived_at": target_meta.get("archived_at"),
+                "path": str(target_path),
+            }
+            if target_meta.get("close_note"):
+                payload["close_note"] = target_meta["close_note"]
+            if target_meta.get("rejection_reason"):
+                payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("undeliverable_reason"):
+                payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
+            if reply_summary is not None:
+                payload["reply"] = reply_summary
+            return payload
+    elif until == "reply":
+        if reply_summary is not None:
+            return {
+                "event": "replied",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "status": archived_status,
+                "reply": reply_summary,
+            }
+        if is_closed and archived_status in ("rejected", "undeliverable") and target_meta is not None and target_path is not None:
+            payload = {
+                "event": "closed",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "status": archived_status,
+                "archived_at": target_meta.get("archived_at"),
+                "path": str(target_path),
+            }
+            if target_meta.get("rejection_reason"):
+                payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("undeliverable_reason"):
+                payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
+            return payload
+
+    if target_state is None and reply_summary is None:
+        raise AmailError(f"Target message {target_id!r} disappeared from {home}.")
+    return None
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
+    home = get_amail_home(args.home)
+    timeout_s = float(args.timeout)
+    interval_s = max(0.05, float(args.interval))
+    until = str(args.until or "done").strip().lower()
+    if until not in ("done", "closed", "reply"):
+        raise AmailError(f"Invalid --until value {until!r}. Must be one of: done, closed, reply.")
+    if timeout_s < 0:
+        raise AmailError("--timeout must be >= 0.")
+
+    _, target_path, target_meta = _find_wait_target(home, args.target)
+    target_id = str(target_meta.get("id") or target_path.stem)
+    thread_id = str(target_meta.get("thread_id") or "") or None
+    thread_name = str(target_meta.get("thread_name") or "") or None
+    target_created_ts = parse_created_at(target_meta, target_path).timestamp()
+    target_in_reply_to = str(target_meta.get("in_reply_to") or "") or None
+
+    deadline = time.monotonic() + timeout_s
+    while True:
+        hit = _check_wait_state(
+            home,
+            target_id=target_id,
+            thread_id=thread_id,
+            thread_name=thread_name,
+            target_created_ts=target_created_ts,
+            target_in_reply_to=target_in_reply_to,
+            until=until,
+        )
+        if hit is not None:
+            if args.json:
+                print(json.dumps(hit, indent=2))
+            else:
+                tlabel = thread_name or target_id
+                if hit["event"] == "replied":
+                    rep = hit["reply"]
+                    rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
+                    print(
+                        f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
+                        f"\"{rep['subject']}\" (run `amail check` before reading body)"
+                    )
+                else:
+                    note = hit.get("close_note") or hit.get("rejection_reason") or hit.get("undeliverable_reason")
+                    note_part = f" — {note}" if note else ""
+                    print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
+            return 0
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_payload = {
+                "event": "timeout",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "until": until,
+                "timeout_seconds": timeout_s,
+            }
+            if args.json:
+                print(json.dumps(timeout_payload, indent=2))
+            else:
+                tlabel = thread_name or target_id
+                print(f"Timed out waiting for {tlabel} ({target_id}) after {timeout_s:g}s.", file=sys.stderr)
+            return 5
+        time.sleep(min(interval_s, remaining))
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
@@ -2454,6 +2777,7 @@ def _collect_unread_headers(
                 "requested_model": meta.get("requested_model"),
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": str(meta.get("priority") or "normal"),
+                "rsvp": meta.get("rsvp"),
                 "subject": str(meta.get("subject") or "(no subject)"),
                 "age": format_age(created_dt, ref=current),
                 "_sort_ts": created_dt.timestamp(),
@@ -2546,12 +2870,17 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             if len(subj) > 70:
                 subj = subj[:67] + "..."
             pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
+            try:
+                rsvp_val = normalize_rsvp(r.get("rsvp")) if r.get("rsvp") is not None else None
+            except AmailError:
+                rsvp_val = None
+            rsvp_tag = f" [rsvp:{rsvp_val}]" if rsvp_val else ""
             via_tag = f" [via {r['via']}]" if r.get("via") else ""
             tname = r.get("thread_name") or r["id"]
             _, r_ui, r_model = resolve_agent_routing(r.get("to"), registered_agents=registered)
             to_tag = f" -> {r['to']}" if (address_scope(r.get("to")) or r_ui or r_model) else ""
-            previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{via_tag}{pri_tag}: \"{subj}\"")
-            md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{via_tag}{pri_tag}: *{subj}*")
+            previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{via_tag}{pri_tag}{rsvp_tag}: \"{subj}\"")
+            md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{via_tag}{pri_tag}{rsvp_tag}: *{subj}*")
         if count > 5:
             previews.append(f"(+{count - 5} more)")
             md_items.append(f"(+{count - 5} more)")
@@ -3140,6 +3469,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_PRIORITIES,
         help="Priority level (default: normal).",
     )
+    p_send.add_argument(
+        "--rsvp",
+        default=None,
+        choices=VALID_RSVP,
+        help="Reply expectation ('yes' = reply expected, 'optional' = reply only if needed, 'no' = FYI / closes thread).",
+    )
     p_send.add_argument("--model", help="Coda: model name reported by the sending agent.")
     p_send.add_argument("--tokens-in", dest="tokens_in", help="Coda: input tokens spent.")
     p_send.add_argument("--tokens-out", dest="tokens_out", help="Coda: output tokens spent.")
@@ -3188,6 +3523,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional sender address (<ui>.<harness>[/<scope>][@<node>]; auto-detected via whoami if omitted).",
     )
     p_reply.add_argument("--to", dest="to", help="Optional recipient override (defaults to parent reply_to/from).")
+    p_reply.add_argument(
+        "--requested-model",
+        dest="requested_model",
+        help="Optional requested recipient model stored in frontmatter.",
+    )
     p_reply.add_argument("--reply-to", dest="reply_to", help="Optional reply-to override.")
     p_reply.add_argument("--subject", help="Optional subject override (defaults to 'Re: <parent subject>').")
     p_reply.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")
@@ -3199,6 +3539,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="normal",
         choices=VALID_PRIORITIES,
         help="Priority level (default: normal).",
+    )
+    p_reply.add_argument(
+        "--rsvp",
+        default=None,
+        choices=VALID_RSVP,
+        help="Reply expectation ('yes' = reply expected, 'optional' = reply only if needed, 'no' = FYI / closes thread).",
     )
     p_reply.add_argument("--keep-open", dest="keep_open", action="store_true", help="Do not archive the original message after replying.")
     p_reply.add_argument("--model", help="Coda: model name reported by the sending agent.")
@@ -3238,6 +3584,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_move.add_argument("--reason", help="Rejection, undeliverable, or archival note stored in frontmatter.")
     p_move.add_argument("--json", action="store_true", help="Output JSON.")
     p_move.set_defaults(func=cmd_move)
+
+    # close (archive without replying and trigger any sender `amail wait`)
+    p_close = subparsers.add_parser(
+        "close",
+        help="Close a message/thread (archive as completed without replying, waking any waiting sender).",
+    )
+    p_close.add_argument("target", help="Message ID or thread_name.")
+    p_close.add_argument(
+        "--status",
+        choices=("completed", "rejected"),
+        default="completed",
+        help="Closure status (default: completed).",
+    )
+    p_close.add_argument("--note", help="Optional concise completion note (or rejection reason) stored in frontmatter.")
+    p_close.add_argument("--json", action="store_true", help="Output JSON.")
+    p_close.set_defaults(func=cmd_close)
+
+    # wait (passive background condition wait for thread closure or reply)
+    p_wait = subparsers.add_parser(
+        "wait",
+        help="Passively wait for a sent message/thread to be closed or replied to (header-only wakeup; exit 5 on timeout).",
+    )
+    p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
+    p_wait.add_argument(
+        "--until",
+        choices=("done", "closed", "reply"),
+        default="done",
+        help="Wake condition: 'done' (closed or replied, default), 'closed' (archived), or 'reply' (new reply).",
+    )
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=7200.0,
+        help="Maximum seconds to wait before exiting with code 5 (default: 7200; 0 = check once).",
+    )
+    p_wait.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="Polling interval in seconds (default: 2.0).",
+    )
+    p_wait.add_argument("--json", action="store_true", help="Output JSON.")
+    p_wait.set_defaults(func=cmd_wait)
 
     # agents
     p_agents = subparsers.add_parser("agents", help="List or register agents.")
