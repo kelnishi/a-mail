@@ -632,14 +632,17 @@ def normalize_rsvp(raw: Any, field: str = "rsvp") -> Optional[str]:
     return cleaned
 
 
+def safe_normalize_rsvp(raw: Any) -> Optional[str]:
+    """Normalize an rsvp frontmatter value to 'yes'|'optional'|'no', or None if unset/invalid."""
+    try:
+        return normalize_rsvp(raw)
+    except AmailError:
+        return None
+
+
 def format_rsvp_label(raw: Any) -> Optional[str]:
     """Return a human-readable RSVP label for display in read/check output."""
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        val = "yes" if raw else "no"
-    else:
-        val = str(raw).strip().lower()
+    val = safe_normalize_rsvp(raw)
     if not val:
         return None
     if val == "yes":
@@ -648,7 +651,7 @@ def format_rsvp_label(raw: Any) -> Optional[str]:
         return "no (no reply needed)"
     if val == "optional":
         return "optional (reply only if needed)"
-    return val
+    return None
 
 
 def collect_unqualified_inbox_hints(
@@ -1394,7 +1397,7 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "target_node": target_node,
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": meta.get("priority") or "normal",
-                "rsvp": meta.get("rsvp"),
+                "rsvp": safe_normalize_rsvp(meta.get("rsvp")),
                 "subject": meta.get("subject") or "(no subject)",
                 "created_at": meta.get("created_at") or format_iso_timestamp(created_dt),
                 "age": format_age(created_dt, ref=current),
@@ -2267,23 +2270,49 @@ def cmd_move(args: argparse.Namespace) -> int:
     return 0
 
 
+def _close_core(
+    home: Path,
+    target: str,
+    status: Optional[str] = "completed",
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Archive an active message/thread as completed or rejected without replying.
+
+    Refuses to re-close a message that is already archived so its status and
+    close_note/rejection_reason cannot be overwritten or garbled.
+    """
+    resolved_status = (status or "completed").strip().lower()
+    if resolved_status not in ("completed", "rejected"):
+        raise AmailError(f"Invalid close status {status!r}. Must be 'completed' or 'rejected'.")
+    cleaned_note = note.strip() if isinstance(note, str) and note.strip() else None
+
+    source_state, source_path, meta, _ = find_message(home, target)
+    msg_id = str(meta.get("id") or source_path.stem)
+    if source_state.startswith("archive"):
+        existing_status = str(meta.get("status") or "archived")
+        raise AmailError(
+            f"Message {msg_id} is already archived (status={existing_status}); refusing to close again."
+        )
+
+    return _move_core(
+        home,
+        msg_id,
+        "archive",
+        status=resolved_status,
+        reason=cleaned_note if resolved_status == "rejected" else None,
+        close_note=cleaned_note if resolved_status != "rejected" else None,
+    )
+
+
 def cmd_close(args: argparse.Namespace) -> int:
     """Close a thread/message by archiving it as completed (or rejected) without sending a reply."""
     home = get_amail_home(args.home)
-    status = args.status or "completed"
-    note = args.note.strip() if args.note else None
-    result = _move_core(
-        home,
-        args.target,
-        "archive",
-        status=status,
-        reason=note if status == "rejected" else None,
-        close_note=note if status != "rejected" else None,
-    )
+    result = _close_core(home, args.target, status=args.status, note=args.note)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         tlabel = result.get("thread_name") or result["id"]
+        note = result.get("close_note") or result.get("rejection_reason")
         note_str = f" — {note}" if note else ""
         print(f"Closed {tlabel} ({result['id']}, status={result['status']}{note_str}) -> {result['path']}")
     return 0
@@ -2319,20 +2348,32 @@ def _find_wait_target(home: Path, identifier: str) -> Tuple[str, Path, Dict[str,
     return state_label, path, meta
 
 
+def _file_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _check_wait_state(
     home: Path,
     target_id: str,
     thread_id: Optional[str],
     thread_name: Optional[str],
     target_created_ts: float,
+    target_mtime_ns: int,
     target_in_reply_to: Optional[str],
+    target_from: str,
+    target_to: str,
+    started_in_outbox: bool,
     until: str,
 ) -> Optional[Dict[str, Any]]:
     """Inspect bus state once and return a header-only wakeup payload if the wait condition is met."""
     target_state: Optional[str] = None
     target_path: Optional[Path] = None
     target_meta: Optional[Dict[str, Any]] = None
-    replies: List[Tuple[float, str, Path, Dict[str, Any]]] = []
+    replies: List[Tuple[float, int, str, Path, Dict[str, Any]]] = []
+    self_addressed = bool(target_from and target_from == target_to)
 
     for state_label, path in iter_state_files(home, state="all", agent=None):
         try:
@@ -2345,28 +2386,35 @@ def _check_wait_state(
             target_path = path
             target_meta = meta
             continue
+        m_from = str(meta.get("from") or "").strip().lower()
+        # Ignore messages sent by the waiting sender themselves (unless self-addressed),
+        # so follow-up notes or parallel messages on the same thread never falsely wake the sender.
+        if target_from and not self_addressed and m_from == target_from:
+            continue
         in_rep = str(meta.get("in_reply_to") or "")
         m_tid = str(meta.get("thread_id") or "")
         is_direct_reply = bool(in_rep and in_rep == target_id)
+        m_ts = parse_created_at(meta, path).timestamp()
+        m_mtime_ns = _file_mtime_ns(path)
         is_thread_followup = False
         if not is_direct_reply and thread_id and m_tid == thread_id and mid != (target_in_reply_to or ""):
-            m_ts = parse_created_at(meta, path).timestamp()
-            if m_ts > target_created_ts or (m_ts == target_created_ts and mid > target_id):
+            # Break whole-second created_at ties with file mtime_ns (never random hex message IDs).
+            if m_ts > target_created_ts or (m_ts == target_created_ts and m_mtime_ns > target_mtime_ns):
                 is_thread_followup = True
         if is_direct_reply or is_thread_followup:
-            replies.append((parse_created_at(meta, path).timestamp(), state_label, path, meta))
+            replies.append((m_ts, m_mtime_ns, state_label, path, meta))
 
-    replies.sort(key=lambda item: item[0])
+    replies.sort(key=lambda item: (item[0], item[1]))
     reply_summary: Optional[Dict[str, Any]] = None
     if replies:
-        _, r_state, r_path, r_meta = replies[-1]
+        _, _, r_state, r_path, r_meta = replies[-1]
         reply_summary = {
             "id": str(r_meta.get("id") or r_path.stem),
             "from": r_meta.get("from"),
             "to": r_meta.get("to"),
             "subject": r_meta.get("subject"),
             "priority": r_meta.get("priority") or "normal",
-            "rsvp": r_meta.get("rsvp"),
+            "rsvp": safe_normalize_rsvp(r_meta.get("rsvp")),
             "requested_model": r_meta.get("requested_model"),
             "created_at": r_meta.get("created_at"),
             "state": r_state,
@@ -2451,7 +2499,20 @@ def _check_wait_state(
             return payload
 
     if target_state is None and reply_summary is None:
-        raise AmailError(f"Target message {target_id!r} disappeared from {home}.")
+        # If the target started in outbox/ and a gateway removed the outbox file after forwarding
+        # instead of archiving it as 'forwarded', keep waiting for a reply rather than erroring.
+        if started_in_outbox:
+            return None
+        # For a local message removed outside the bus, report a structured closed/unknown event
+        # instead of crashing without JSON output.
+        return {
+            "event": "closed",
+            "target_id": target_id,
+            "thread_id": thread_id,
+            "thread_name": thread_name,
+            "status": "unknown",
+            "missing": True,
+        }
     return None
 
 
@@ -2466,12 +2527,18 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if timeout_s < 0:
         raise AmailError("--timeout must be >= 0.")
 
-    _, target_path, target_meta = _find_wait_target(home, args.target)
+    target_initial_state, target_path, target_meta = _find_wait_target(home, args.target)
     target_id = str(target_meta.get("id") or target_path.stem)
     thread_id = str(target_meta.get("thread_id") or "") or None
     thread_name = str(target_meta.get("thread_name") or "") or None
     target_created_ts = parse_created_at(target_meta, target_path).timestamp()
+    target_mtime_ns = _file_mtime_ns(target_path)
     target_in_reply_to = str(target_meta.get("in_reply_to") or "") or None
+    target_from = str(target_meta.get("from") or "").strip().lower()
+    target_to = str(target_meta.get("to") or "").strip().lower()
+    started_in_outbox = target_initial_state.startswith("outbox") or (
+        target_initial_state.startswith("archive") and str(target_meta.get("status") or "") == "forwarded"
+    )
 
     deadline = time.monotonic() + timeout_s
     while True:
@@ -2481,7 +2548,11 @@ def cmd_wait(args: argparse.Namespace) -> int:
             thread_id=thread_id,
             thread_name=thread_name,
             target_created_ts=target_created_ts,
+            target_mtime_ns=target_mtime_ns,
             target_in_reply_to=target_in_reply_to,
+            target_from=target_from,
+            target_to=target_to,
+            started_in_outbox=started_in_outbox,
             until=until,
         )
         if hit is not None:
@@ -2498,6 +2569,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
                     )
                 else:
                     note = hit.get("close_note") or hit.get("rejection_reason") or hit.get("undeliverable_reason")
+                    if not note and hit.get("missing"):
+                        note = "message removed from bus"
                     note_part = f" — {note}" if note else ""
                     print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
             return 0
@@ -2777,7 +2850,7 @@ def _collect_unread_headers(
                 "requested_model": meta.get("requested_model"),
                 "via": get_message_via(home, msg_id, origins=origins),
                 "priority": str(meta.get("priority") or "normal"),
-                "rsvp": meta.get("rsvp"),
+                "rsvp": safe_normalize_rsvp(meta.get("rsvp")),
                 "subject": str(meta.get("subject") or "(no subject)"),
                 "age": format_age(created_dt, ref=current),
                 "_sort_ts": created_dt.timestamp(),
@@ -2870,10 +2943,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             if len(subj) > 70:
                 subj = subj[:67] + "..."
             pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
-            try:
-                rsvp_val = normalize_rsvp(r.get("rsvp")) if r.get("rsvp") is not None else None
-            except AmailError:
-                rsvp_val = None
+            rsvp_val = safe_normalize_rsvp(r.get("rsvp"))
             rsvp_tag = f" [rsvp:{rsvp_val}]" if rsvp_val else ""
             via_tag = f" [via {r['via']}]" if r.get("via") else ""
             tname = r.get("thread_name") or r["id"]
@@ -3604,7 +3674,10 @@ def build_parser() -> argparse.ArgumentParser:
     # wait (passive background condition wait for thread closure or reply)
     p_wait = subparsers.add_parser(
         "wait",
-        help="Passively wait for a sent message/thread to be closed or replied to (header-only wakeup; exit 5 on timeout).",
+        help=(
+            "Passively wait for a sent message/thread to be closed locally or replied to "
+            "(header-only wakeup; cross-node closes without a reply are not observed; exit 5 on timeout)."
+        ),
     )
     p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
     p_wait.add_argument(

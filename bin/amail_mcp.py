@@ -283,7 +283,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Reply to an existing a-mail by ID or thread_name (auto-inheriting to, thread_id, "
             "thread_name, and 'Re:' subject; 'from' defaults to auto-identified self) and archive "
             "the original as completed in one atomic call. Because each a-mail is hand-delivered by "
-            "the user, skip replying (archive with amail_move instead) when the parent has rsvp='no', "
+            "the user, skip replying (close with amail_close instead) when the parent has rsvp='no', "
             "when a reply would only be a 1-line acknowledgement, or when the deliverable already lives "
             "on a PR/commit. Set rsvp='no' when your reply closes the thread."
         ),
@@ -369,10 +369,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "amail_close",
         "description": (
-            "Close an a-mail thread/message (archive as completed without sending a reply) and wake "
-            "any sender running a background `amail wait` on the thread. Use this instead of amail_reply "
-            "when the parent has rsvp='no' or when the deliverable already lives elsewhere (e.g. a PR, "
-            "commit, or file on disk)."
+            "Close an active a-mail thread/message (archive as completed or rejected without sending "
+            "a reply) and wake any local sender on this bus running a background `amail wait` (note: "
+            "cross-node closes do not emit a gateway receipt to remote senders). Refuses to re-close "
+            "an already-archived message. Use this instead of amail_reply when the parent has rsvp='no' "
+            "or when the deliverable already lives elsewhere (e.g. a PR, commit, or file on disk)."
         ),
         "inputSchema": {
             "type": "object",
@@ -554,6 +555,7 @@ def _dispatch_tool(
                     "target_node": target_node,
                     "via": core.get_message_via(home, msg_id, origins=origins),
                     "priority": meta.get("priority") or "normal",
+                    "rsvp": core.safe_normalize_rsvp(meta.get("rsvp")),
                     "subject": meta.get("subject") or "(no subject)",
                     "created_at": meta.get("created_at") or core.format_iso_timestamp(created_dt),
                     "age": core.format_age(created_dt, ref=current),
@@ -682,7 +684,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")),
             thread_name=_str_or_none(arguments.get("thread_name")),
             priority=str(arguments.get("priority") or "normal"),
-            rsvp=_str_or_none(arguments.get("rsvp")),
+            rsvp=arguments.get("rsvp"),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -736,7 +738,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")) or parent_meta.get("thread_id"),
             thread_name=_str_or_none(arguments.get("thread_name")) or parent_meta.get("thread_name"),
             priority=str(arguments.get("priority") or "normal"),
-            rsvp=_str_or_none(arguments.get("rsvp")),
+            rsvp=arguments.get("rsvp"),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -773,16 +775,11 @@ def _dispatch_tool(
         if arguments.get("target") is None:
             raise core.AmailError("Missing required argument: 'target'.")
         status = _str_or_none(arguments.get("status")) or "completed"
-        if status not in ("completed", "rejected"):
-            raise core.AmailError(f"Invalid status {status!r}. Must be 'completed' or 'rejected'.")
-        note = _str_or_none(arguments.get("note"))
-        return core._move_core(
+        return core._close_core(
             home,
             str(arguments["target"]),
-            "archive",
             status=status,
-            reason=note if status == "rejected" else None,
-            close_note=note if status != "rejected" else None,
+            note=arguments.get("note"),
         )
 
     if name == "amail_reject":

@@ -698,6 +698,41 @@ class TestAmailMCP(unittest.TestCase):
         self.assertEqual(closed_read["frontmatter"]["rsvp"], "no")
         self.assertEqual(closed_read["frontmatter"]["close_note"], "In the basket")
 
+        # Re-closing an already-archived message throws via MCP
+        reclose_resp = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_close",
+                "arguments": {"target": fyi_msg["id"], "status": "rejected", "note": "oops"},
+            },
+        )
+        self.assertTrue(reclose_resp["result"].get("isError"))
+        self.assertIn("already archived", reclose_resp["result"]["content"][0]["text"])
+
+        # JSON boolean rsvp is accepted on amail_send/amail_reply, whitespace note is stripped on amail_close,
+        # and amail_list returns normalized rsvp
+        bool_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-bool-rsvp",
+                "subject": "Boolean RSVP test",
+                "rsvp": True,
+                "body": "Body.",
+            },
+        )
+        self.assertEqual(bool_msg["rsvp"], "yes")
+        listed_mcp = self.call_tool("amail_list", {"agent": "claude/a-mail"})
+        listed_by_id = {m["id"]: m for m in listed_mcp["messages"]}
+        self.assertEqual(listed_by_id[bool_msg["id"]]["rsvp"], "yes")
+
+        ws_close = self.call_tool(
+            "amail_close",
+            {"target": bool_msg["id"], "note": "   "},
+        )
+        self.assertNotIn("close_note", ws_close)
+
 
 if __name__ == "__main__":
     unittest.main()
