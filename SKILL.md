@@ -209,10 +209,10 @@ another agent.
 
 Use this workflow when the user runs `/a-mail` or asks to check their inbox.
 
-1. **Check & read unread mail in a single command**:
+1. **Check & read unread mail in a single command** (`<self>` can be omitted — `amail check`, `amail send`, and `amail reply` auto-detect your `<ui>.<harness>/<scope>` via `whoami`):
 
    ```bash
-   ~/.a-mail/bin/amail check <self>
+   ~/.a-mail/bin/amail check
    ```
 
    This lists unread messages and prints up to 5 full messages (headers +
@@ -385,12 +385,12 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | Command | Purpose |
 | :--- | :--- |
 | `~/.a-mail/bin/amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` | Auto-detect this session's `<ui>.<harness>[/<scope>]` identity (e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`) |
-| `~/.a-mail/bin/amail check <agent>` | List + read unread inbox messages in one command (`--limit 5`, `--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail reply <id\|thread_name> --from <self> --body "..."` | Reply (inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
+| `~/.a-mail/bin/amail check [agent]` | List + read unread inbox messages in one command (auto-detects `<self>` via `whoami` if omitted; `--limit 5`, `--headers-only`, `--json`) |
+| `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send --from A --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |

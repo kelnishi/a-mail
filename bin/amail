@@ -1407,7 +1407,14 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_config(home)
     local_node = get_local_node(cfg)
 
-    sender_agent, sender_scope, sender_node = parse_address(args.sender, field="from")
+    sender_raw = args.sender
+    if not sender_raw:
+        sender_raw = detect_session_identity(home).get("address")
+    if not sender_raw:
+        raise AmailError(
+            "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
+        )
+    sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
     priority = args.priority.strip().lower()
     if priority not in VALID_PRIORITIES:
         raise AmailError(
@@ -1661,7 +1668,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     routing = load_routing_config(cfg)
-    agent, scope, _ = parse_address(args.agent, field="agent")
+    agent_raw = args.agent
+    if not agent_raw:
+        agent_raw = detect_session_identity(home).get("address")
+    if not agent_raw:
+        raise AmailError(
+            "Could not auto-detect session identity; pass an agent (e.g. 'amail check gemini.antigravity/my-repo') or set AMAIL_AGENT."
+        )
+    agent, scope, _ = parse_address(str(agent_raw), field="agent")
     harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     display_addr = format_address(agent, scope)
     files = iter_state_files(home, state="inbox", agent=harness)
@@ -2936,7 +2950,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # send
     p_send = subparsers.add_parser("send", help="Atomically compose and deliver an a-mail.")
-    p_send.add_argument("--from", dest="sender", required=True, help="Sender address (<agent> or <agent>@<node>).")
+    p_send.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional sender address (<ui>.<harness>[/<scope>][@<node>]; auto-detected via whoami if omitted).",
+    )
     p_send.add_argument("--to", dest="to", help="Recipient address (<agent>[/<scope>][@<node>]; inherits sender /<scope> if omitted unless --broadcast).")
     p_send.add_argument(
         "--broadcast",
@@ -2996,7 +3015,12 @@ def build_parser() -> argparse.ArgumentParser:
         "check",
         help="List and read unread inbox messages in one command (replaces list + N*read).",
     )
-    p_check.add_argument("agent", help="Agent ID (e.g. antigravity, claude, codex).")
+    p_check.add_argument(
+        "agent",
+        nargs="?",
+        default=None,
+        help="Optional agent address (e.g. gemini.antigravity/my-repo; auto-detected via whoami if omitted).",
+    )
     p_check.add_argument("--limit", type=int, default=5, help="Max full messages to print (default: 5).")
     p_check.add_argument("--headers-only", action="store_true", help="Show headers only without message bodies.")
     p_check.add_argument("--json", action="store_true", help="Output JSON.")
@@ -3008,7 +3032,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reply to a message (auto-inheriting thread/to/subject) and archive the original in one command.",
     )
     p_reply.add_argument("target", help="Parent message ID or thread_name.")
-    p_reply.add_argument("--from", dest="sender", required=True, help="Sender address (<agent> or <agent>@<node>).")
+    p_reply.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional sender address (<ui>.<harness>[/<scope>][@<node>]; auto-detected via whoami if omitted).",
+    )
     p_reply.add_argument("--to", dest="to", help="Optional recipient override (defaults to parent reply_to/from).")
     p_reply.add_argument("--reply-to", dest="reply_to", help="Optional reply-to override.")
     p_reply.add_argument("--subject", help="Optional subject override (defaults to 'Re: <parent subject>').")

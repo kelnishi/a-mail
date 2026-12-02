@@ -2185,6 +2185,87 @@ class TestAmailCLI(unittest.TestCase):
         bad_val = self.run_amail("config", "set", "routing.inherit_ui", "maybe", expect_ok=False)
         self.assertNotEqual(bad_val.returncode, 0)
 
+        # 8. CLI auto-whoami fallback when omitting --from on send/reply or agent on check
+        self.run_amail("config", "reset", "routing.inherit_scope")
+        t3_agy_env = dict(clean_env)
+        t3_agy_env["ANTIGRAVITY_AGENT"] = "1"
+        t3_cl_env = dict(clean_env)
+        t3_cl_env["CLAUDECODE"] = "1"
+
+        auto_sent = json.loads(
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(AMAIL_BIN),
+                    "send",
+                    "--to",
+                    "t3.claude",
+                    "--thread-name",
+                    "cli-auto-whoami",
+                    "--subject",
+                    "CLI auto-from",
+                    "--body",
+                    "Sent without --from.",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(repo_dir),
+                env=t3_agy_env,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(auto_sent["from"], "t3.antigravity/a-mail")
+        self.assertEqual(auto_sent["to"], "t3.claude/a-mail")
+
+        auto_chk = json.loads(
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "check", "--json"],
+                capture_output=True,
+                text=True,
+                cwd=str(repo_dir),
+                env=t3_cl_env,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(auto_chk["agent"], "t3.claude/a-mail")
+        self.assertIn("cli-auto-whoami", [m["frontmatter"]["thread_name"] for m in auto_chk["shown"]])
+
+        auto_rep = json.loads(
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(AMAIL_BIN),
+                    "reply",
+                    "cli-auto-whoami",
+                    "--body",
+                    "Replied without --from.",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                cwd=str(repo_dir),
+                env=t3_cl_env,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(auto_rep["reply"]["from"], "t3.claude/a-mail")
+        self.assertEqual(auto_rep["reply"]["to"], "t3.antigravity/a-mail")
+
+        # Undetectable environment cleanly fails with exit 1 when omitting agent/--from
+        unk_env = dict(clean_env)
+        unk_env.pop("T3CODE_PROJECT_ROOT", None)
+        unk_chk = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "check"],
+            capture_output=True,
+            text=True,
+            cwd=str(repo_dir),
+            env=unk_env,
+            check=False,
+        )
+        self.assertEqual(unk_chk.returncode, 1)
+        self.assertIn("Could not auto-detect", unk_chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
