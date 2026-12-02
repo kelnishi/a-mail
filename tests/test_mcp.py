@@ -622,5 +622,54 @@ class TestAmailMCP(unittest.TestCase):
         read_fable = self.call_tool("amail_read", {"id": "mcp-fable"})
         self.assertEqual(read_fable["frontmatter"]["requested_model"], "fable-5-2")
 
+        # Replying via MCP amail_reply without explicit 'to' to a legacy '<harness>.<model>' local sender
+        # normalizes to the harness and carries the model in requested_model instead of throwing.
+        subprocess.run(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "send",
+                "--from",
+                "claude.fable-5-2/a-mail",
+                "--to",
+                "antigravity/a-mail",
+                "--thread-name",
+                "legacy-sender-parent",
+                "--subject",
+                "From legacy local sender",
+                "--body",
+                "Please reply.",
+            ],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        rep_legacy = self.call_tool(
+            "amail_reply",
+            {
+                "target": "legacy-sender-parent",
+                "from": "antigravity/a-mail",
+                "body": "Replying cleanly.",
+            },
+        )
+        self.assertEqual(rep_legacy["reply"]["to"], "claude/a-mail")
+        self.assertEqual(rep_legacy["reply"]["requested_model"], "fable-5-2")
+
+        # Explicit invalid 'to' on amail_reply still throws, and explicit requested_model is supported
+        bad_rep = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_reply",
+                "arguments": {
+                    "target": "mcp-fable",
+                    "from": "claude/a-mail",
+                    "to": "claude.opus/a-mail",
+                    "body": "Should reject.",
+                },
+            },
+        )
+        self.assertTrue(bad_rep["result"].get("isError"), f"expected error on bad reply to: {bad_rep}")
+        self.assertIn("requested_model", bad_rep["result"]["content"][0]["text"])
+
 if __name__ == "__main__":
     unittest.main()

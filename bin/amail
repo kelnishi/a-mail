@@ -1544,7 +1544,17 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     is_remote = bool(to_node and to_node != local_node)
     # MCP callers set strict_recipient: an unresolvable local recipient throws instead of
     # landing in an inbox no session reads. A remote node's harnesses are not known here.
+    # For an inherited reply to a legacy '<harness>.<model>' local sender whose harness is
+    # known, normalize to the harness and preserve the model in requested_model so replies
+    # to older local peers still work cleanly.
     if getattr(args, "strict_recipient", False) and not is_remote:
+        if inherited_reply_to:
+            inh_h, inh_ui, inh_model = resolve_agent_routing(to_agent, registered_agents=registered)
+            known = set(DEFAULT_AGENTS) | registered
+            if inh_model and inh_ui is None and inh_h in known:
+                to_agent = inh_h
+                if not requested_model:
+                    requested_model = inh_model
         require_resolvable_recipient(to_agent, registered_agents=registered)
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
@@ -2721,7 +2731,7 @@ def _detect_from_process_ancestry(
             break
         next_pid, comm = entry
         lower_comm = comm.lower()
-        base_name = Path(comm).name
+        base_name = comm.rsplit("/", 1)[-1]
         if not found_ui and (
             "claude.app" in lower_comm
             or "claude desktop" in lower_comm
@@ -2750,18 +2760,19 @@ def _detect_from_process_ancestry(
 def _slugify_scope_name(raw_name: str) -> Optional[str]:
     """Normalize a directory basename into a valid SCOPE_NAME_RE slug (<= 32 chars).
 
-    Slugs longer than 27 chars are truncated to 19 chars and suffixed with an
-    8-char SHA-256 hash of the full lowercased name (e.g. '<prefix>-<8hex>')
-    so repos sharing a long common prefix never collide.
+    Slugs longer than 32 chars are truncated to 23 chars and suffixed with an
+    8-char SHA-256 hash of the full lowercased name (e.g. '<prefix>-<8hex>',
+    at most 32 chars) so repos sharing a long common prefix never collide while
+    preserving all existing valid <= 32-char scopes unchanged.
     """
     slug = re.sub(r"[^a-z0-9_.-]+", "-", raw_name.lower())
     slug = re.sub(r"\.{2,}", ".", slug)
     slug = slug.strip("-._")
     if not slug:
         return None
-    if len(slug) > 27:
+    if len(slug) > 32:
         digest = hashlib.sha256(raw_name.lower().encode("utf-8")).hexdigest()[:8]
-        prefix = slug[:19].rstrip("-._")
+        prefix = slug[:23].rstrip("-._")
         slug = f"{prefix}-{digest}" if prefix else digest
     try:
         return validate_scope_name(slug)

@@ -300,6 +300,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional recipient override (defaults to parent reply_to/from).",
                 },
+                "requested_model": {
+                    "type": "string",
+                    "description": "Optional target model/tier name (e.g. 'Opus', 'Gemini Neon') recorded in frontmatter.",
+                },
                 "subject": {
                     "type": "string",
                     "description": "Optional subject override (defaults to 'Re: <original>').",
@@ -677,7 +681,7 @@ def _dispatch_tool(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")),
             reply_to=_str_or_none(arguments.get("reply_to")),
-            requested_model=None,
+            requested_model=_str_or_none(arguments.get("requested_model")),
             broadcast=not bool(arguments.get("to")),
             any_ui=not bool(arguments.get("to")),
             subject=subject,

@@ -2442,24 +2442,24 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("t3code-normalized", ctx_cl)
         self.assertNotIn("only-for-agy", ctx_cl)
 
-        # 5. detect_project_scope normalizes long (>27 char -> 19-char prefix + 8-char hash),
+        # 5. detect_project_scope normalizes long (>32 char -> 23-char prefix + 8-char hash),
         #    trailing '_', and '..' git repo names
         import hashlib
 
-        exact27_name = "a" * 27
-        exact27_repo = Path(self._tmpdir.name) / exact27_name
-        (exact27_repo / ".git").mkdir(parents=True)
-        who_27 = json.loads(
+        exact32_name = "a" * 32
+        exact32_repo = Path(self._tmpdir.name) / exact32_name
+        (exact32_repo / ".git").mkdir(parents=True)
+        who_32 = json.loads(
             subprocess.run(
                 [sys.executable, str(AMAIL_BIN), "whoami", "--provider", "claude", "--json"],
                 capture_output=True,
                 text=True,
-                cwd=str(exact27_repo),
+                cwd=str(exact32_repo),
                 env=base_env,
                 check=True,
             ).stdout
         )
-        self.assertEqual(who_27["scope"], exact27_name)
+        self.assertEqual(who_32["scope"], exact32_name)
 
         long_name_a = "my-really-long-enterprise-repository-alpha"
         long_name_b = "my-really-long-enterprise-repository-beta"
@@ -2489,8 +2489,9 @@ class TestAmailCLI(unittest.TestCase):
         )
         expected_hash_a = hashlib.sha256(long_name_a.encode("utf-8")).hexdigest()[:8]
         expected_hash_b = hashlib.sha256(long_name_b.encode("utf-8")).hexdigest()[:8]
-        self.assertEqual(who_long_a["scope"], f"my-really-long-ente-{expected_hash_a}")
-        self.assertEqual(who_long_b["scope"], f"my-really-long-ente-{expected_hash_b}")
+        self.assertEqual(who_long_a["scope"], f"my-really-long-enterpri-{expected_hash_a}")
+        self.assertEqual(who_long_b["scope"], f"my-really-long-enterpri-{expected_hash_b}")
+        self.assertLessEqual(len(who_long_a["scope"]), 32)
         self.assertNotEqual(who_long_a["scope"], who_long_b["scope"])
 
         under_repo = Path(self._tmpdir.name) / "_demo_repo_"
