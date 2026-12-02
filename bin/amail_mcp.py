@@ -210,7 +210,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "to": {
                     "type": "string",
-                    "description": "Recipient address (<agent>[/<scope>][@<node>]).",
+                    "description": "Recipient address (<agent>[/<scope>][@<node>]). If /<scope> is omitted and sender has a /<scope>, the sender's project /<scope> is auto-inherited unless broadcast=true.",
+                },
+                "broadcast": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true to keep an unscoped 'to' address unscoped (do not auto-inherit sender's /<scope>).",
                 },
                 "subject": {
                     "type": "string",
@@ -554,6 +559,7 @@ def _dispatch_tool(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")),
             reply_to=_str_or_none(arguments.get("reply_to")),
+            broadcast=bool(arguments.get("broadcast", False)),
             subject=str(arguments["subject"]),
             body_file=None,
             body=str(arguments["body"]),
@@ -603,6 +609,7 @@ def _dispatch_tool(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")) or str(parent_meta.get("reply_to") or parent_meta.get("from") or ""),
             reply_to=_str_or_none(arguments.get("reply_to")),
+            broadcast=not bool(arguments.get("to")),
             subject=subject,
             body_file=None,
             body=str(arguments["body"]),

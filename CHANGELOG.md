@@ -10,6 +10,7 @@ All notable changes to **a-mail** are documented in this file.
   - Composes `<host>.<provider>/<repo>` automatically inside multi-agent control planes such as **T3 Code** (e.g., `t3code.antigravity/a-mail` vs `t3code.claude/a-mail`), isolating wrapped sessions both from standalone harnesses (`inbox/t3code/` vs `inbox/antigravity/`) and from sibling providers inside T3 Code—while ignoring ambiguous server-wide env vars like `CLAUDE_AGENT_SDK_VERSION` under a wrapper.
   - Changed `install.sh` / `bin/amail_json_cfg.py` MCP config entries from `AMAIL_AGENT` to soft fallback `AMAIL_DEFAULT_AGENT` so importing another harness's MCP config never masks the active client; explicit `AMAIL_AGENT` still takes top priority.
   - Updated `SKILL.md` to use `amail whoami --provider <harness>` / `amail_whoami` first instead of guessing from a static harness table.
+- **Auto-expand omitted recipient `/<scope>` on `send`**: when sending from a scoped `<self>` (e.g., `antigravity/a-mail`) to a recipient without `/<scope>` (e.g., `t3code.antigravity` or `claude@gpu-box`), `amail send` and MCP `amail_send` now automatically assume the sender's project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`); pass `--broadcast` / `broadcast: true` to send an explicit unscoped broadcast (and inherited `reply` targets keep the parent's exact address).
 
 ## [0.2.0] - 2026-12-01
 

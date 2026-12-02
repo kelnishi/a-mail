@@ -1086,6 +1086,10 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     if not recipient_raw:
         raise AmailError("Recipient (--to) is required.")
     to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
+    # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply).
+    inherited_reply_to = bool(in_reply_to and not args.to)
+    if not to_scope and sender_scope and not getattr(args, "broadcast", False) and not inherited_reply_to:
+        to_scope = sender_scope
     is_remote = bool(to_node and to_node != local_node)
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
@@ -1376,6 +1380,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
         sender=args.sender,
         to=args.to or str(parent_meta.get("reply_to") or parent_meta.get("from") or ""),
         reply_to=args.reply_to,
+        broadcast=not bool(args.to),
         subject=subject,
         body_file=args.body_file,
         body=args.body,
@@ -2246,7 +2251,12 @@ def build_parser() -> argparse.ArgumentParser:
     # send
     p_send = subparsers.add_parser("send", help="Atomically compose and deliver an a-mail.")
     p_send.add_argument("--from", dest="sender", required=True, help="Sender address (<agent> or <agent>@<node>).")
-    p_send.add_argument("--to", dest="to", help="Recipient address (<agent> or <agent>@<node>; optional if --in-reply-to is found).")
+    p_send.add_argument("--to", dest="to", help="Recipient address (<agent>[/<scope>][@<node>]; inherits sender /<scope> if omitted unless --broadcast).")
+    p_send.add_argument(
+        "--broadcast",
+        action="store_true",
+        help="Keep an unscoped --to address unscoped (do not auto-inherit sender's /<scope>).",
+    )
     p_send.add_argument("--reply-to", dest="reply_to", help="Reply-to address (defaults to --from).")
     p_send.add_argument("--subject", required=True, help="Message subject.")
     p_send.add_argument("--body-file", dest="body_file", help="Path to Markdown body file (use '-' for stdin).")

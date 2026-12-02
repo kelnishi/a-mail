@@ -346,6 +346,24 @@ class TestAmailMCP(unittest.TestCase):
             self.assertEqual(t3_who["address"], "t3code.claude/sample-app")
             self.assertEqual(t3_who["host"], "t3code")
             self.assertEqual(t3_who["provider"], "claude")
+
+            # MCP amail_send auto-expands omitted /<scope> on 'to' using sender's /sample-app
+            r_send = rpc_t3(
+                3,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "t3code.antigravity",
+                        "thread_name": "mcp-auto-scope",
+                        "subject": "Auto scope",
+                        "body": "Hello sibling provider.",
+                    },
+                },
+            )
+            t3_sent = json.loads(r_send["result"]["content"][0]["text"])
+            self.assertEqual(t3_sent["from"], "t3code.claude/sample-app")
+            self.assertEqual(t3_sent["to"], "t3code.antigravity/sample-app")
         finally:
             if t3_proc.stdin and not t3_proc.stdin.closed:
                 t3_proc.stdin.close()

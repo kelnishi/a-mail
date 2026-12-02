@@ -1629,6 +1629,106 @@ class TestAmailCLI(unittest.TestCase):
         chk_st_agy = json.loads(self.run_amail("check", "antigravity/demo-repo", "--json").stdout)
         self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_st_agy["shown"]], ["for-standalone-agy"])
 
+        # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply)
+        exp_local = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "t3code.antigravity",
+                "--thread-name",
+                "auto-scope-local",
+                "--subject",
+                "Auto scope local",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(exp_local["to"], "t3code.antigravity/a-mail")
+
+        exp_remote = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude@gpu-box",
+                "--thread-name",
+                "auto-scope-remote",
+                "--subject",
+                "Auto scope remote",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(exp_remote["to"], "claude/a-mail@gpu-box")
+
+        exp_other = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude/other-repo",
+                "--subject",
+                "Explicit other scope",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(exp_other["to"], "claude/other-repo")
+
+        exp_bcast = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude",
+                "--broadcast",
+                "--subject",
+                "Explicit broadcast",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(exp_bcast["to"], "claude")
+
+        # Inherited reply to an unscoped parent preserves unscoped 'to'
+        unscoped_parent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "claude",
+                "--to",
+                "antigravity/a-mail",
+                "--thread-name",
+                "unscoped-parent",
+                "--subject",
+                "From unscoped",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        rep_unscoped = json.loads(
+            self.run_amail(
+                "reply",
+                unscoped_parent["id"],
+                "--from",
+                "antigravity/a-mail",
+                "--body",
+                "reply",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(rep_unscoped["reply"]["to"], "claude")
+
         # 2. Explicit AMAIL_AGENT override beats T3CODE_* wrapper detection
         override_env = clean_env(
             AMAIL_AGENT="custom-bot",
