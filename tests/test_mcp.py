@@ -734,7 +734,7 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertNotIn("close_note", ws_close)
 
-        # MCP amail_retract pulls back an unread message and refuses once archived
+        # MCP amail_retract refuses when called by receiver, succeeds for sender, and refuses once archived
         ret_msg = self.call_tool(
             "amail_send",
             {
@@ -745,15 +745,28 @@ class TestAmailMCP(unittest.TestCase):
                 "body": "Cancel this.",
             },
         )
+        ret_wrong = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_retract",
+                "arguments": {"target": "mcp-retract-test", "from": "claude/a-mail"},
+            },
+        )
+        self.assertTrue(ret_wrong["result"].get("isError"))
+        self.assertIn("does not match sender", ret_wrong["result"]["content"][0]["text"])
+
         retracted = self.call_tool(
             "amail_retract",
-            {"target": "mcp-retract-test", "reason": "  Changed mind  "},
+            {"target": "mcp-retract-test", "from": "antigravity/a-mail", "reason": "  Changed mind  "},
         )
         self.assertEqual(retracted["status"], "retracted")
         self.assertEqual(retracted["retraction_reason"], "Changed mind")
         ret_again = self.rpc(
             "tools/call",
-            {"name": "amail_retract", "arguments": {"target": ret_msg["id"]}},
+            {
+                "name": "amail_retract",
+                "arguments": {"target": ret_msg["id"], "from": "antigravity/a-mail"},
+            },
         )
         self.assertTrue(ret_again["result"].get("isError"))
         self.assertIn("already archived", ret_again["result"]["content"][0]["text"])

@@ -3001,10 +3001,24 @@ class TestAmailCLI(unittest.TestCase):
             env=self.env,
         )
         try:
+            # Receiver cannot retract mail addressed to it (must match sender unless --force)
+            wrong_caller = self.run_amail(
+                "unsend",
+                "change-mind",
+                "--from",
+                "t3.claude/a-mail",
+                expect_ok=False,
+            )
+            self.assertNotEqual(wrong_caller.returncode, 0)
+            self.assertIn("does not match sender", wrong_caller.stderr)
+            self.assertTrue(Path(retract_local["path"]).exists())
+
             unsent = json.loads(
                 self.run_amail(
                     "unsend",
                     "change-mind",
+                    "--from",
+                    "t3.antigravity/a-mail",
                     "--reason",
                     "Changed approach",
                     "--json",
@@ -3036,11 +3050,11 @@ class TestAmailCLI(unittest.TestCase):
                 retract_waiter.wait()
 
         # Retracting an already-retracted (archived) message is refused
-        retract_again = self.run_amail("retract", retract_local["id"], expect_ok=False)
+        retract_again = self.run_amail("retract", retract_local["id"], "--from", "t3.antigravity/a-mail", expect_ok=False)
         self.assertNotEqual(retract_again.returncode, 0)
         self.assertIn("already archived", retract_again.stderr)
 
-        # Retracting a spooled remote outbox message before forwarding succeeds
+        # Retracting a spooled remote outbox message before forwarding succeeds for matching sender
         retract_remote = json.loads(
             self.run_amail(
                 "send",
@@ -3057,7 +3071,9 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        ret_ob = json.loads(self.run_amail("retract", retract_remote["id"], "--json").stdout)
+        ret_ob = json.loads(
+            self.run_amail("retract", retract_remote["id"], "--from", "t3.antigravity/a-mail", "--json").stdout
+        )
         self.assertEqual(ret_ob["from_state"], "outbox/remote-box")
         self.assertEqual(ret_ob["status"], "retracted")
         self.assertFalse(Path(retract_remote["path"]).exists())
@@ -3080,9 +3096,81 @@ class TestAmailCLI(unittest.TestCase):
             ).stdout
         )
         self.run_amail("move", claimed_msg["id"], "processing")
-        ret_proc = self.run_amail("retract", claimed_msg["id"], expect_ok=False)
+        ret_proc = self.run_amail("retract", claimed_msg["id"], "--from", "t3.antigravity/a-mail", expect_ok=False)
         self.assertNotEqual(ret_proc.returncode, 0)
         self.assertIn("already in processing", ret_proc.stderr)
+
+        # CLI --force bypasses sender check, and inbound gateway mail is refused without --force
+        self.run_amail("node", "set", "local-box")
+        inbound_gw = (
+            "---\n"
+            'id: "amail_20261202_091000_gw01"\n'
+            'thread_id: "thr_gw01"\n'
+            'thread_name: "from-remote"\n'
+            'from: "t3.antigravity/a-mail@other-box"\n'
+            'to: "claude/a-mail@local-box"\n'
+            'subject: "Remote inbound"\n'
+            'created_at: "2026-12-02T09:10:00-08:00"\n'
+            "---\n\nHi.\n"
+        )
+        self.run_amail("receive", "--file", "-", "--via", "gateway:other-box", stdin_text=inbound_gw)
+        ret_gw_refused = self.run_amail(
+            "retract",
+            "amail_20261202_091000_gw01",
+            "--from",
+            "t3.antigravity/a-mail",
+            expect_ok=False,
+        )
+        self.assertNotEqual(ret_gw_refused.returncode, 0)
+        self.assertIn("arrived via", ret_gw_refused.stderr)
+
+        ret_gw_forced = json.loads(
+            self.run_amail("retract", "amail_20261202_091000_gw01", "--force", "--json").stdout
+        )
+        self.assertEqual(ret_gw_forced["status"], "retracted")
+
+        # Rollback on publish failure restores the original file instead of deleting it
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        rb_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "retract-rollback",
+                "--subject",
+                "Rollback test",
+                "--body",
+                "Must survive failed publish.",
+                "--json",
+            ).stdout
+        )
+        rb_path = Path(rb_msg["path"])
+        loader = importlib.machinery.SourceFileLoader("amail_retract_test", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader("amail_retract_test", loader)
+        assert spec is not None
+        amail_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(amail_mod)
+
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            # 1st call: atomic_write_text(staged_path), 2nd call: claim source_path, 3rd call: publish dest_path
+            if calls["n"] == 3:
+                raise OSError("simulated archive publish failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(amail_mod.os, "replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                amail_mod._retract_core(self.home, rb_msg["id"], caller="t3.antigravity/a-mail")
+        self.assertTrue(rb_path.exists(), "original message must be restored on publish failure")
 
 
 if __name__ == "__main__":

@@ -2325,16 +2325,48 @@ def cmd_close(args: argparse.Namespace) -> int:
     return 0
 
 
+def _caller_matches_sender(
+    caller_raw: str,
+    msg_from_raw: str,
+    local_node: str,
+    registered: Collection[str],
+) -> bool:
+    """Return True when caller_raw represents the same sender session as msg_from_raw."""
+    try:
+        c_agent, c_scope, c_node = parse_address(caller_raw, field="from")
+        m_agent, m_scope, m_node = parse_address(msg_from_raw, field="from")
+    except AmailError:
+        return False
+    if m_node and m_node != local_node:
+        return False
+    if c_node and c_node != local_node:
+        return False
+    c_h, c_ui, c_m = resolve_agent_routing(c_agent, registered_agents=registered)
+    m_h, m_ui, m_m = resolve_agent_routing(m_agent, registered_agents=registered)
+    if c_h != m_h:
+        return False
+    if c_ui and m_ui and c_ui != m_ui:
+        return False
+    if c_m and m_m and c_m != m_m:
+        return False
+    if c_scope and m_scope and c_scope != m_scope:
+        return False
+    return True
+
+
 def _retract_core(
     home: Path,
     target: str,
     reason: Optional[str] = None,
+    caller: Optional[str] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Retract (unsend) an unread local inbox message or unsent outbox message.
 
-    Only messages still in inbox/ or outbox/ may be retracted. Atomically claims
-    the source file before archiving with status='retracted' so a message cannot
-    be retracted out from under a receiver that just claimed it into processing/.
+    Only messages still in inbox/ or outbox/ may be retracted, and unless
+    force=True the caller's identity must match the message's 'from' sender
+    (and inbound gateway mail cannot be retracted). Atomically claims the
+    source file before publishing status='retracted', rolling back on failure.
     """
     cleaned_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
     source_state, source_path, meta, body = find_message(home, target)
@@ -2351,6 +2383,31 @@ def _retract_core(
         )
     if not (source_state.startswith("inbox") or source_state.startswith("outbox")):
         raise AmailError(f"Cannot retract {msg_id} from state {source_state!r}.")
+
+    if not force:
+        cfg = load_config(home)
+        local_node = get_local_node(cfg)
+        registered = set((cfg.get("agents") or {}).keys())
+        via = get_message_via(home, msg_id)
+        if via:
+            raise AmailError(
+                f"Cannot retract {msg_id}: message arrived via {via!r} from another sender "
+                "(use 'amail reject' or 'amail close')."
+            )
+        caller_addr = caller
+        if not caller_addr:
+            caller_addr = detect_session_identity(home).get("address")
+        if not caller_addr:
+            raise AmailError(
+                f"Could not auto-detect caller identity to verify sender of {msg_id}; "
+                "pass --from <sender> or --force."
+            )
+        msg_from = str(meta.get("from") or "").strip()
+        if not msg_from or not _caller_matches_sender(str(caller_addr), msg_from, local_node, registered):
+            raise AmailError(
+                f"Cannot retract {msg_id}: caller {caller_addr!r} does not match sender {msg_from!r} "
+                "(use 'amail reject' or 'amail close' for received mail, or --force on the CLI)."
+            )
 
     created_dt = parse_created_at(meta, source_path)
     ym = created_dt.strftime("%Y-%m")
@@ -2381,15 +2438,29 @@ def _retract_core(
             f"Message {msg_id} was already claimed, forwarded, or moved by another session."
         ) from exc
 
+    published = False
     try:
         os.replace(staged_path, dest_path)
+        published = True
+    except OSError:
+        # Roll back: restore the original file if publishing to archive fails so nothing is lost.
+        if claim_path.exists() and not source_path.exists():
+            try:
+                os.replace(claim_path, source_path)
+            except OSError:
+                pass
+        raise
     finally:
-        for leftover in (staged_path, claim_path):
-            if leftover.exists():
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
+        if staged_path.exists():
+            try:
+                staged_path.unlink()
+            except OSError:
+                pass
+        if published and claim_path.exists():
+            try:
+                claim_path.unlink()
+            except OSError:
+                pass
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -2408,7 +2479,13 @@ def _retract_core(
 def cmd_retract(args: argparse.Namespace) -> int:
     """Retract (unsend) an unread inbox or unsent outbox message before the receiver acts on it."""
     home = get_amail_home(args.home)
-    result = _retract_core(home, args.target, reason=args.reason)
+    result = _retract_core(
+        home,
+        args.target,
+        reason=args.reason,
+        caller=getattr(args, "sender", None),
+        force=bool(getattr(args, "force", False)),
+    )
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -3815,10 +3892,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_retract = subparsers.add_parser(
         "retract",
         aliases=["unsend"],
-        help="Retract (unsend) an unread inbox or unsent outbox message before it is claimed or forwarded.",
+        help=(
+            "Retract (unsend) an unread inbox or unsent outbox message sent by you "
+            "(cannot undo a remote gateway forward already in flight)."
+        ),
     )
     p_retract.add_argument("target", help="Message ID or thread_name.")
+    p_retract.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional caller address to verify against message sender (auto-detected via whoami if omitted).",
+    )
     p_retract.add_argument("--reason", help="Optional brief retraction reason stored in frontmatter.")
+    p_retract.add_argument(
+        "--force",
+        action="store_true",
+        help="Skip sender verification (for manual CLI administration).",
+    )
     p_retract.add_argument("--json", action="store_true", help="Output JSON.")
     p_retract.set_defaults(func=cmd_retract)
 

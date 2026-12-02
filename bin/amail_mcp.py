@@ -399,11 +399,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "amail_retract",
         "description": (
-            "Retract / unsend an a-mail that is still unread in inbox/ or unsent in outbox/ "
-            "(archives it with status='retracted' so the recipient never sees it and gateways never "
-            "forward it). Use when the user changes their mind and asks to unsend or cancel a sent "
-            "a-mail; also cancel any background `amail wait` task you started for it. Refuses if the "
-            "message was already claimed in processing/ or archived."
+            "Retract / unsend an a-mail sent by this session while it is still unread in inbox/ or "
+            "unsent in outbox/ (archives it with status='retracted' so local recipients never see it; "
+            "note: an outbox retract cannot undo a remote gateway forward that has already started). "
+            "Use when the user changes their mind and asks to unsend or cancel a sent a-mail; also "
+            "cancel any background `amail wait` task you started for it. Refuses if the caller is not "
+            "the message's sender, if the message arrived via a remote gateway, or if it is already in "
+            "processing/ or archive/."
         ),
         "inputSchema": {
             "type": "object",
@@ -411,6 +413,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "target": {
                     "type": "string",
                     "description": "Message ID or thread_name.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional caller address to verify against the message's sender (defaults to auto-identified self).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to auto-derive caller project /<scope>.",
                 },
                 "reason": {
                     "type": "string",
@@ -809,10 +819,19 @@ def _dispatch_tool(
     if name == "amail_retract":
         if arguments.get("target") is None:
             raise core.AmailError("Missing required argument: 'target'.")
+        caller_raw = arguments.get("from")
+        if not caller_raw:
+            caller_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
+        if not caller_raw:
+            raise core.AmailError(
+                "Could not auto-identify caller to verify sender; pass 'from' or set AMAIL_AGENT."
+            )
         return core._retract_core(
             home,
             str(arguments["target"]),
             reason=arguments.get("reason"),
+            caller=str(caller_raw),
+            force=False,
         )
 
     if name == "amail_reject":

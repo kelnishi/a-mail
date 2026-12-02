@@ -48,7 +48,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
-| `/a-mail unsend <thread_name\|id> [reason]` *(or `/a-mail retract ...`, "unsend that a-mail")* | Cancel any background `amail wait` task you started for it, then pull back the unread inbox / unsent outbox message (`amail_retract` or `amail retract` / `amail unsend`). |
+| `/a-mail unsend <thread_name\|id> [reason]` *(or `/a-mail retract ...`, "unsend that a-mail")* | Cancel any background `amail wait` task you started for it, then pull back the unread inbox / unsent outbox message you sent (`amail_retract` or `amail retract` / `amail unsend`; cannot undo a remote gateway forward already in flight). |
 | `/a-mail config` *(or "configure a-mail preferences/aliases")* | Run **Workflow 4: Configure Preferences & Aliases** (`amail config` / `amail aliases`). |
 
 ## Agent Identity (`<self>`)
@@ -456,7 +456,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail check [agent]` | List + read unread inbox messages in one command (auto-detects `<self>` via `whoami` if omitted; `--limit 5`, `--headers-only`, `--json`) |
 | `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] [--rsvp yes\|optional\|no] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail close <id\|thread_name> [--status completed\|rejected] [--note "..."]` | Close an active message/thread without replying (archives it and triggers any local sender's `amail wait`) |
-| `~/.a-mail/bin/amail retract <id\|thread_name> [--reason "..."]` *(alias: `unsend`)* | Pull back an unread inbox or unsent outbox message (archives as `retracted`; refuses if already claimed in `processing/` or archived) |
+| `~/.a-mail/bin/amail retract <id\|thread_name> [--from <self>] [--reason "..."] [--force]` *(alias: `unsend`)* | Pull back an unread inbox or unsent outbox message you sent (verifies caller matches `from` unless `--force`; archives as `retracted`; refuses if already claimed/archived; cannot undo an in-flight remote forward) |
 | `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
