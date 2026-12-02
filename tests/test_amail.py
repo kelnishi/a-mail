@@ -2992,16 +2992,18 @@ class TestAmailCLI(unittest.TestCase):
             env=self.env,
         )
         try:
-            # Receiver cannot retract mail addressed to it (must match sender unless --force)
-            wrong_caller = self.run_amail(
-                "unsend",
-                "change-mind",
-                "--from",
-                "t3.claude/a-mail",
-                expect_ok=False,
-            )
-            self.assertNotEqual(wrong_caller.returncode, 0)
-            self.assertIn("does not match sender", wrong_caller.stderr)
+            # Receiver cannot retract mail addressed to it (must match sender unless --force),
+            # and a bare/under-qualified caller cannot retract a UI- or scope-qualified sender's mail
+            for bad_caller in ("t3.claude/a-mail", "antigravity", "antigravity/a-mail", "t3.antigravity"):
+                wrong_caller = self.run_amail(
+                    "unsend",
+                    "change-mind",
+                    "--from",
+                    bad_caller,
+                    expect_ok=False,
+                )
+                self.assertNotEqual(wrong_caller.returncode, 0, f"expected refusal for caller {bad_caller!r}")
+                self.assertIn("does not match sender", wrong_caller.stderr)
             self.assertTrue(Path(retract_local["path"]).exists())
 
             unsent = json.loads(

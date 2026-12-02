@@ -2345,11 +2345,11 @@ def _caller_matches_sender(
     m_h, m_ui, m_m = resolve_agent_routing(m_agent, registered_agents=registered)
     if c_h != m_h:
         return False
-    if c_ui and m_ui and c_ui != m_ui:
+    if m_ui and c_ui != m_ui:
         return False
-    if c_m and m_m and c_m != m_m:
+    if m_m and c_m != m_m:
         return False
-    if c_scope and m_scope and c_scope != m_scope:
+    if m_scope and c_scope != m_scope:
         return False
     return True
 
