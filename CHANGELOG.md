@@ -16,7 +16,9 @@ All notable changes to **a-mail** are documented in this file.
   - Added `amail config [get|set|reset <key> [value]]` managing `config.json` preferences with reasonable defaults: `routing.inherit_scope` (`true`), `routing.inherit_ui` (`false` = explicit `t3.`/`desktop.`/`gemini.` prefix; set `true` to inherit `<ui>.` automatically with `--any-ui` / `any_ui: true` opt-out), `routing.receive_unqualified_ui` (`true` = UI-unqualified mail like `/a-mail Opus` is visible to any UI for that harness while other UIs stay hidden; set `false` for strict UI-only checking), `routing.hint_unqualified_inbox` (`true` = surface `also_unread` hints when `receive_unqualified_ui=false`), and `routing.confirm_local_send` (`false` = send local a-mail immediately on user request; cross-node/guest always confirms).
   - Updated `amail hook-check` to auto-disambiguate bare harnesses with their detected `<ui>.<harness>/<repo>`.
   - Added **Workflow 4: Configure Preferences & Aliases** (`/a-mail config`) to `SKILL.md`.
-- **Interactive multiple-choice approval dialogs in `SKILL.md`, `amail_check`, and `hook-check`**: instruct agents to present native multiple-choice confirmation dialogs (`ask_question` / `AskUserQuestion` — e.g. Endorse & execute / Archive / Reject / Leave unread; Send / Edit draft / Cancel) instead of asking users to type `Yes <thread_name>`, with plain-text confirmation only as a fallback when no dialog tool exists.
+- **Interactive multiple-choice approval dialogs & natural-language handoffs in `SKILL.md` and MCP**:
+  - Instruct agents to present native multiple-choice confirmation dialogs (`ask_question` / `AskUserQuestion` — e.g. Endorse & execute / Archive / Reject / Leave unread) instead of asking users to type `Yes <thread_name>`, with plain-text confirmation only as a fallback when no dialog tool exists.
+  - Enriched `SKILL.md` frontmatter/routing and MCP `amail_send` / `amail_check` descriptions so natural delegation phrases (e.g. `"Have Neon review this document"`, `"Ask Opus to do it"`, `"did Opus reply?"`) automatically trigger `a-mail` handoffs and inbox checks.
 
 ## [0.2.0] - 2026-12-01
 

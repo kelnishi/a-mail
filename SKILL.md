@@ -3,11 +3,12 @@ name: a-mail
 argument-hint: "[<agent>[/<scope>][@<node>] <message>]"
 description: >-
   Multi-agent asynchronous handoff and inbox skill using the local ~/.a-mail/
-  message bus. Use when the user types /a-mail (either bare to check inbox, or
-  with a recipient and message like "/a-mail claude/my-repo this proposal"),
-  asks to check mail or inbox, wants to send a task handoff to another AI agent
-  (Antigravity, Claude Code, Codex, etc.), or asks to reply to, archive, or
-  manage an a-mail message.
+  message bus. Use when the user types /a-mail (bare to check inbox, or with a
+  recipient/task like "/a-mail Opus review this"), asks to check mail or see if
+  another agent replied, wants to reply to/archive/manage a-mail, OR naturally
+  delegates a task to another AI model, harness, or UI without saying "a-mail"
+  (e.g., "Have Neon review this document", "Ask Opus to do it", "Send this to
+  Claude", "Pass this to t3.agy", "Get a second opinion from Codex").
 ---
 
 # a-mail — Multi-Agent Messaging Skill
@@ -39,8 +40,9 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 
 | Invocation | Action |
 | :--- | :--- |
-| `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
-| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/my-repo this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| `/a-mail` *(no arguments, or "check mail", "did Opus reply?")* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
+| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail Opus review this`, `/a-mail t3.agy check tests`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| Natural-language delegation to another model/harness/UI *(e.g. "Have Neon review this document", "Ask Opus to do it", "Send this to t3.claude", "Get a second opinion from Codex")* | Treat identically to `/a-mail <recipient> <task>` and run **Workflow 1** immediately (passing the model/harness/UI alias such as `Neon`, `Opus`, `t3.claude`, `codex` as `--to`). |
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
