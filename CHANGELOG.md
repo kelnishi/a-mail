@@ -2,6 +2,27 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.3.0] - 2026-12-02
+
+### Added / Changed
+- **Unified `<ui>.<harness>/<scope>` identity & automatic disambiguation (`amail whoami` & MCP `amail_whoami`)**:
+  - Every session now resolves to a symmetric `<ui>.<harness>/<scope>` address so installed apps and control planes never collide: `gemini.antigravity/<repo>` (Antigravity IDE / Gemini app), `desktop.claude/<repo>` (Claude Desktop), `cli.claude/<repo>` (Claude Code CLI), `t3.claude/<repo>` / `t3.antigravity/<repo>` (T3 Code), `cursor.<harness>/<repo>`, `windsurf.<harness>/<repo>`, `conductor.<harness>/<repo>`, etc.
+  - All UIs for a harness share `~/.a-mail/inbox/<harness>/` with `<ui>.` scoping (zero extra agents to register; LaunchAgent `WatchPaths` and gateway `amail receive` work out of the box).
+  - Long repository directory names (> 32 chars) are truncated to 23 chars and suffixed with an 8-char SHA-256 hash (`<prefix>-<8hex>`, max 32 chars) so repos sharing a long prefix never collide while preserving existing <= 32-char scopes.
+  - **Strict local recipient validation in MCP `amail_send` and `amail_reply`**: throws for unresolvable local recipients instead of delivering into an inbox no session reads. Recipients must resolve to `[<ui>.]<harness>` with a default or registered harness, with the requested model carried in the `requested_model` header (rejecting `<harness>.<model>`, unexpanded harness aliases like `agy.opus`, bare UIs like `t3`, and unknown harnesses; remote `@<node>` recipients are not checked locally).
+  - Added CLI `amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` sharing the same identity resolver as MCP `amail_whoami`, while ignoring ambiguous server-wide env vars like `CLAUDE_AGENT_SDK_VERSION` under control planes.
+  - CLI `amail check`, `amail send`, and `amail reply` now automatically fall back to `whoami` when `agent` / `--from` is omitted, matching MCP's zero-arg ergonomics.
+  - Changed `install.sh` / `bin/amail_json_cfg.py` MCP config entries from `AMAIL_AGENT` to soft fallback `AMAIL_DEFAULT_AGENT` so importing another harness's MCP config never masks the active client; explicit `AMAIL_AGENT` still takes top priority.
+- **Auto-expand omitted recipient `/<scope>` on `send`**: when sending from a scoped `<self>` (e.g., `gemini.antigravity/a-mail`) to a recipient without `/<scope>` (e.g., `t3.antigravity` or `claude@gpu-box`), `amail send` and MCP `amail_send` automatically inherit the sender's project scope (`t3.antigravity/a-mail`, `claude/a-mail@gpu-box`); pass `--broadcast` / `broadcast: true` to opt out (inherited `reply` targets keep the parent's exact address).
+- **Model, harness & UI recipient aliases + `requested_model` header (`amail aliases`)**: built-in aliases (`Opus`, `Sonnet`, `Haiku`, `Fable`, `Neon`, `Gemini`, `GPT`, `o3`, `agy`, `cc`, `t3code`) and custom `config.json["aliases"]` expand automatically on `send` (including dotted forms like `t3.agy`, `t3.opus`, `desktop.opus`, `gemini.agy`, `t3code.agy`) and populate `requested_model` in message frontmatter, `read`, `check`, and `list --json`.
+- **Configurable routing preferences (`amail config`) & cross-inbox hints**:
+  - Added `amail config [get|set|reset <key> [value]]` managing `config.json` preferences with reasonable defaults: `routing.inherit_scope` (`true`), `routing.inherit_ui` (`false` = explicit `t3.`/`desktop.`/`gemini.` prefix; set `true` to inherit `<ui>.` automatically with `--any-ui` / `any_ui: true` opt-out), `routing.receive_unqualified_ui` (`true` = UI-unqualified mail like `/a-mail Opus` is visible to any UI for that harness while other UIs stay hidden; set `false` for strict UI-only checking), `routing.hint_unqualified_inbox` (`true` = surface `also_unread` hints when `receive_unqualified_ui=false`), and `routing.confirm_local_send` (`false` = send local a-mail immediately on user request; cross-node/guest always confirms).
+  - Updated `amail hook-check` to auto-disambiguate bare harnesses with their detected `<ui>.<harness>/<repo>`.
+  - Added **Workflow 4: Configure Preferences & Aliases** (`/a-mail config`) to `SKILL.md`.
+- **Interactive multiple-choice approval dialogs & natural-language handoffs in `SKILL.md` and MCP**:
+  - Instruct agents to present native multiple-choice confirmation dialogs (`ask_question` / `AskUserQuestion` — e.g. Endorse & execute / Archive / Reject / Leave unread) instead of asking users to type `Yes <thread_name>`, with plain-text confirmation only as a fallback when no dialog tool exists.
+  - Enriched `SKILL.md` frontmatter/routing and MCP `amail_send` / `amail_check` descriptions so natural delegation phrases (e.g. `"Have Neon review this document"`, `"Ask Opus to do it"`, `"did Opus reply?"`) automatically trigger `a-mail` handoffs and inbox checks.
+
 ## [0.2.0] - 2026-12-01
 
 ### Breaking Changes

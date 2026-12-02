@@ -24,5 +24,12 @@
   "coda": {
     "enabled": true,
     "always_append": true
+  },
+  "routing": {
+    "inherit_scope": true,
+    "inherit_ui": false,
+    "receive_unqualified_ui": true,
+    "hint_unqualified_inbox": true,
+    "confirm_local_send": false
   }
 }

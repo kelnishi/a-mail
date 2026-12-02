@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.2.0`).
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.3.0`).
 
 ## Invocation
 
@@ -35,10 +35,11 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 
 ### Address Patterns (lowercased before matching)
 
-Canonical format: `<harness>[.<model>][/<project>][@<node>]`.
+Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models travel in the `requested_model` frontmatter header rather than in the address.
 
 - **`<harness>`** owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`.
-- **`.<model>`** is an optional preference filter within `inbox/<harness>/` (like `/<project>`): mail to `claude.fable-5-2/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, and `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail.
+- **`<ui>.`** (e.g. `gemini.antigravity`, `desktop.claude`, `cli.claude`, `t3.claude`) scopes delivery within `inbox/<harness>/`: mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, `amail check t3.claude/my-repo` sees it, and `desktop.claude/my-repo` hides it.
+- Legacy v0.2.0 `<harness>.<model>` addresses are deprecated and rejected by MCP `amail_send`/`amail_reply`, though `receive` continues to tolerate messages from older v0.2.0 peers.
 
 | Part | Pattern | Extra Rules |
 | :--- | :--- | :--- |

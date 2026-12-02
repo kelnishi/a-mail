@@ -197,9 +197,33 @@ class TestAmailMCP(unittest.TestCase):
         sub_dir = repo_dir / "src" / "gateway"
         sub_dir.mkdir(parents=True)
 
-        env = self.env.copy()
-        env.pop("AMAIL_AGENT", None)
-        env.pop("AMAIL_SCOPE", None)
+        env = {
+            k: v
+            for k, v in self.env.items()
+            if not any(
+                k.startswith(pfx)
+                for pfx in (
+                    "AMAIL_AGENT",
+                    "AMAIL_DEFAULT_AGENT",
+                    "AMAIL_SCOPE",
+                    "T3CODE_",
+                    "T3_CODE_",
+                    "CONDUCTOR_",
+                    "CURSOR_",
+                    "WINDSURF_",
+                    "CODEIUM_",
+                    "OPENCODE",
+                    "ANTIGRAVITY_",
+                    "AGY_",
+                    "CLAUDE",
+                    "CODEX_",
+                    "GEMINI_CLI",
+                )
+            )
+        }
+        # Soft AMAIL_DEFAULT_AGENT from an imported config must NOT override MCP clientInfo!
+        env["AMAIL_DEFAULT_AGENT"] = "antigravity"
+        env["AMAIL_NO_PROC_DETECT"] = "1"
         proc = subprocess.Popen(
             [sys.executable, str(AMAIL_BIN), "mcp"],
             stdin=subprocess.PIPE,
@@ -237,33 +261,35 @@ class TestAmailMCP(unittest.TestCase):
                 },
             )
 
-            # amail_whoami should auto-identify as 'claude/sample-app' from clientInfo + .git root!
+            # amail_whoami should auto-identify as 'cli.claude/sample-app' from clientInfo + .git root!
             who = call_local(2, "amail_whoami", {})
-            self.assertEqual(who["address"], "claude/sample-app")
-            self.assertEqual(who["agent"], "claude")
+            self.assertEqual(who["address"], "cli.claude/sample-app")
+            self.assertEqual(who["agent"], "cli.claude")
+            self.assertEqual(who["ui"], "cli")
+            self.assertEqual(who["harness"], "claude")
             self.assertEqual(who["scope"], "sample-app")
-            self.assertEqual(who["sources"]["agent"], "clientInfo:claude-code")
+            self.assertIn("clientInfo:claude-code", who["sources"]["agent"])
             self.assertTrue(str(who["sources"]["scope"]).startswith("git_root:"))
 
-            # amail_send omitting 'from' auto-fills 'claude/sample-app'
+            # amail_send omitting 'from' auto-fills 'cli.claude/sample-app'
             sent = call_local(
                 3,
                 "amail_send",
                 {
-                    "to": "claude/sample-app",
+                    "to": "cli.claude/sample-app",
                     "thread_name": "self-id-check",
                     "subject": "Self-identified send",
                     "body": "Sent without passing from.",
                 },
             )
-            self.assertEqual(sent["from"], "claude/sample-app")
+            self.assertEqual(sent["from"], "cli.claude/sample-app")
 
-            # amail_check omitting 'agent' auto-checks 'claude/sample-app'
+            # amail_check omitting 'agent' auto-checks 'cli.claude/sample-app'
             chk = call_local(4, "amail_check", {})
-            self.assertEqual(chk["agent"], "claude/sample-app")
+            self.assertEqual(chk["agent"], "cli.claude/sample-app")
             self.assertEqual(chk["total_unread"], 1)
 
-            # amail_reply omitting 'from' auto-fills 'claude/sample-app'
+            # amail_reply omitting 'from' auto-fills 'cli.claude/sample-app'
             rep = call_local(
                 5,
                 "amail_reply",
@@ -272,8 +298,8 @@ class TestAmailMCP(unittest.TestCase):
                     "body": "Replied without passing from.",
                 },
             )
-            self.assertEqual(rep["reply"]["from"], "claude/sample-app")
-            self.assertEqual(rep["reply"]["to"], "claude/sample-app")
+            self.assertEqual(rep["reply"]["from"], "cli.claude/sample-app")
+            self.assertEqual(rep["reply"]["to"], "cli.claude/sample-app")
         finally:
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
@@ -282,6 +308,201 @@ class TestAmailMCP(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:
                 proc.stderr.close()
+
+        # Spawn as Claude Desktop (clientInfo 'claude-ai') -> 'desktop.claude/sample-app'
+        desk_proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            cwd=str(sub_dir),
+            env=env,
+            bufsize=1,
+        )
+        try:
+            def rpc_desk(req_id: int, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+                req: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    req["params"] = params
+                assert desk_proc.stdin is not None and desk_proc.stdout is not None
+                desk_proc.stdin.write(json.dumps(req) + "\n")
+                desk_proc.stdin.flush()
+                return json.loads(desk_proc.stdout.readline())
+
+            rpc_desk(
+                1,
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-ai", "version": "1.0"},
+                },
+            )
+            d_who = json.loads(
+                rpc_desk(2, "tools/call", {"name": "amail_whoami", "arguments": {}})["result"]["content"][0]["text"]
+            )
+            self.assertEqual(d_who["address"], "desktop.claude/sample-app")
+            self.assertEqual(d_who["ui"], "desktop")
+            self.assertEqual(d_who["harness"], "claude")
+        finally:
+            if desk_proc.stdin and not desk_proc.stdin.closed:
+                desk_proc.stdin.close()
+            desk_proc.wait(timeout=5)
+            if desk_proc.stdout and not desk_proc.stdout.closed:
+                desk_proc.stdout.close()
+            if desk_proc.stderr and not desk_proc.stderr.closed:
+                desk_proc.stderr.close()
+
+        # Now spawn inside simulated T3 Code env + MCP clientInfo 'claude-code' -> 't3.claude/sample-app'
+        t3_env = dict(env)
+        t3_env["T3CODE_PROJECT_ROOT"] = str(repo_dir)
+        t3_env["T3CODE_THREAD_ID"] = "b8b7391a-6c4b-44f4-8ad1-8cd61571d72f"
+        t3_proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            cwd=str(sub_dir),
+            env=t3_env,
+            bufsize=1,
+        )
+        try:
+            def rpc_t3(req_id: int, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+                req: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    req["params"] = params
+                assert t3_proc.stdin is not None and t3_proc.stdout is not None
+                t3_proc.stdin.write(json.dumps(req) + "\n")
+                t3_proc.stdin.flush()
+                return json.loads(t3_proc.stdout.readline())
+
+            rpc_t3(
+                1,
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "2.0"},
+                },
+            )
+            r_who = rpc_t3(2, "tools/call", {"name": "amail_whoami", "arguments": {}})
+            t3_who = json.loads(r_who["result"]["content"][0]["text"])
+            self.assertEqual(t3_who["address"], "t3.claude/sample-app")
+            self.assertEqual(t3_who["ui"], "t3")
+            self.assertEqual(t3_who["harness"], "claude")
+
+            # MCP amail_send auto-expands omitted /<scope> on 'to' using sender's /sample-app
+            r_send = rpc_t3(
+                3,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "t3.antigravity",
+                        "thread_name": "mcp-auto-scope",
+                        "subject": "Auto scope",
+                        "body": "Hello sibling harness.",
+                    },
+                },
+            )
+            t3_sent = json.loads(r_send["result"]["content"][0]["text"])
+            self.assertEqual(t3_sent["from"], "t3.claude/sample-app")
+            self.assertEqual(t3_sent["to"], "t3.antigravity/sample-app")
+
+            # MCP amail_send also expands model aliases like 'Opus' -> 'claude/sample-app' + requested_model='Opus'
+            r_opus = rpc_t3(
+                4,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "Opus",
+                        "thread_name": "mcp-opus-alias",
+                        "subject": "Review via alias",
+                        "body": "Please review.",
+                    },
+                },
+            )
+            opus_sent = json.loads(r_opus["result"]["content"][0]["text"])
+            self.assertEqual(opus_sent["to"], "claude/sample-app")
+            self.assertEqual(opus_sent["requested_model"], "Opus")
+
+            # With default receive_unqualified_ui=true, t3.claude sees 'claude/sample-app' directly
+            # (while hiding 'cli.claude/sample-app'!)
+            r_chk_def = rpc_t3(5, "tools/call", {"name": "amail_check", "arguments": {}})
+            t3_chk_def = json.loads(r_chk_def["result"]["content"][0]["text"])
+            self.assertEqual(t3_chk_def["agent"], "t3.claude/sample-app")
+            self.assertEqual([m["frontmatter"]["thread_name"] for m in t3_chk_def["shown"]], ["mcp-opus-alias"])
+            self.assertEqual(t3_chk_def["also_unread"], [])
+
+            # With receive_unqualified_ui=false, t3.claude stays strict (0 unread) and surfaces also_unread hint
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "config", "set", "routing.receive_unqualified_ui", "false"],
+                env=t3_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            r_chk = rpc_t3(6, "tools/call", {"name": "amail_check", "arguments": {}})
+            t3_chk = json.loads(r_chk["result"]["content"][0]["text"])
+            self.assertEqual(t3_chk["total_unread"], 0)
+            self.assertEqual(len(t3_chk["also_unread"]), 1)
+            self.assertEqual(t3_chk["also_unread"][0]["agent"], "claude/sample-app")
+            self.assertEqual(t3_chk["also_unread"][0]["count"], 1)
+            self.assertIn("mcp-opus-alias", t3_chk["also_unread"][0]["threads"])
+
+            # Enabling routing.inherit_ui=true makes MCP amail_send inherit 't3.' on bare recipients,
+            # while any_ui=true keeps it UI-unqualified
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "config", "set", "routing.inherit_ui", "true"],
+                env=t3_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            r_inh = rpc_t3(
+                7,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "Neon",
+                        "subject": "Inherited UI via MCP",
+                        "body": "Hello T3 Neon.",
+                    },
+                },
+            )
+            inh_sent = json.loads(r_inh["result"]["content"][0]["text"])
+            self.assertEqual(inh_sent["to"], "t3.antigravity/sample-app")
+            self.assertEqual(inh_sent["requested_model"], "Gemini Neon")
+
+            r_any = rpc_t3(
+                8,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "antigravity",
+                        "any_ui": True,
+                        "subject": "Any-UI override via MCP",
+                        "body": "Hello any antigravity.",
+                    },
+                },
+            )
+            any_sent = json.loads(r_any["result"]["content"][0]["text"])
+            self.assertEqual(any_sent["to"], "antigravity/sample-app")
+        finally:
+            if t3_proc.stdin and not t3_proc.stdin.closed:
+                t3_proc.stdin.close()
+            t3_proc.wait(timeout=5)
+            if t3_proc.stdout and not t3_proc.stdout.closed:
+                t3_proc.stdout.close()
+            if t3_proc.stderr and not t3_proc.stderr.closed:
+                t3_proc.stderr.close()
 
     def test_mcp_group_c_via_outbox_and_undeliverable(self) -> None:
         self.rpc(
@@ -357,33 +578,98 @@ class TestAmailMCP(unittest.TestCase):
         u_chk2 = self.call_tool("amail_check", {"agent": "antigravity"})
         self.assertEqual(u_chk2["undeliverable"], [])
 
-        # Model-qualified <harness>.<model> routes into inbox/<harness>/ and filters like a scope
-        self.call_tool(
+        # The requested model travels in the header: amail_send throws for unresolvable recipients
+        # (a <harness>.<model> address, an unexpanded harness alias, a bare UI, an unknown harness)
+        # instead of delivering into an inbox no session reads.
+        for bad_to, needle in (
+            ("claude.fable-5-2/a-mail", "requested_model"),
+            ("claude.opus", "requested_model='opus'"),
+            ("agy.opus", "known harness"),
+            ("t3", "known harness"),
+            ("nosuchharness", "known harness"),
+        ):
+            resp = self.rpc(
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "from": "antigravity",
+                        "to": bad_to,
+                        "thread_name": "mcp-bad-to",
+                        "subject": "Unresolvable",
+                        "body": "Should not deliver.",
+                    },
+                },
+            )
+            self.assertTrue(resp["result"].get("isError"), f"{bad_to!r} should throw: {resp}")
+            self.assertIn(needle, resp["result"]["content"][0]["text"])
+        inbox_dirs = {d.name for d in (self.home / "inbox").iterdir() if d.is_dir()}
+        self.assertFalse(inbox_dirs & {"agy", "t3", "nosuchharness"}, inbox_dirs)
+
+        # The header form is accepted: harness address plus requested_model
+        ok = self.call_tool(
             "amail_send",
             {
                 "from": "antigravity",
-                "to": "claude.fable-5-2/a-mail",
+                "to": "claude/a-mail",
+                "requested_model": "fable-5-2",
                 "thread_name": "mcp-fable",
                 "subject": "For Fable",
-                "body": "Model scoped.",
+                "body": "Model in header.",
             },
         )
-        self.call_tool(
-            "amail_send",
-            {
-                "from": "antigravity",
-                "to": "claude.other-1/a-mail",
-                "thread_name": "mcp-other",
-                "subject": "For Other",
-                "body": "Other model.",
-            },
-        )
-        chk_fable = self.call_tool("amail_check", {"agent": "claude.fable-5-2/a-mail"})
-        fable_threads = {item["frontmatter"]["thread_name"] for item in chk_fable["shown"]}
-        self.assertIn("mcp-via", fable_threads)
-        self.assertIn("mcp-fable", fable_threads)
-        self.assertNotIn("mcp-other", fable_threads)
+        self.assertEqual(ok["to"], "claude/a-mail")
+        read_fable = self.call_tool("amail_read", {"id": "mcp-fable"})
+        self.assertEqual(read_fable["frontmatter"]["requested_model"], "fable-5-2")
 
+        # Replying via MCP amail_reply without explicit 'to' to a legacy '<harness>.<model>' local sender
+        # normalizes to the harness and carries the model in requested_model instead of throwing.
+        subprocess.run(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "send",
+                "--from",
+                "claude.fable-5-2/a-mail",
+                "--to",
+                "antigravity/a-mail",
+                "--thread-name",
+                "legacy-sender-parent",
+                "--subject",
+                "From legacy local sender",
+                "--body",
+                "Please reply.",
+            ],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        rep_legacy = self.call_tool(
+            "amail_reply",
+            {
+                "target": "legacy-sender-parent",
+                "from": "antigravity/a-mail",
+                "body": "Replying cleanly.",
+            },
+        )
+        self.assertEqual(rep_legacy["reply"]["to"], "claude/a-mail")
+        self.assertEqual(rep_legacy["reply"]["requested_model"], "fable-5-2")
+
+        # Explicit invalid 'to' on amail_reply still throws, and explicit requested_model is supported
+        bad_rep = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_reply",
+                "arguments": {
+                    "target": "mcp-fable",
+                    "from": "claude/a-mail",
+                    "to": "claude.opus/a-mail",
+                    "body": "Should reject.",
+                },
+            },
+        )
+        self.assertTrue(bad_rep["result"].get("isError"), f"expected error on bad reply to: {bad_rep}")
+        self.assertIn("requested_model", bad_rep["result"]["content"][0]["text"])
 
 if __name__ == "__main__":
     unittest.main()

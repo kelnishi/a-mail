@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         entry: Dict[str, Any] = {
             "command": args.amail_cmd,
             "args": ["mcp"],
-            "env": {"AMAIL_AGENT": args.agent},
+            "env": {"AMAIL_DEFAULT_AGENT": args.agent},
         }
         if args.stdio_type:
             entry = {"type": "stdio", **entry}

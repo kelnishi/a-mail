@@ -3,11 +3,12 @@ name: a-mail
 argument-hint: "[<agent>[/<scope>][@<node>] <message>]"
 description: >-
   Multi-agent asynchronous handoff and inbox skill using the local ~/.a-mail/
-  message bus. Use when the user types /a-mail (either bare to check inbox, or
-  with a recipient and message like "/a-mail claude/my-repo this proposal"),
-  asks to check mail or inbox, wants to send a task handoff to another AI agent
-  (Antigravity, Claude Code, Codex, etc.), or asks to reply to, archive, or
-  manage an a-mail message.
+  message bus. Use when the user types /a-mail (bare to check inbox, or with a
+  recipient/task like "/a-mail Opus review this"), asks to check mail or see if
+  another agent replied, wants to reply to/archive/manage a-mail, OR naturally
+  delegates a task to another AI model, harness, or UI without saying "a-mail"
+  (e.g., "Have Neon review this document", "Ask Opus to do it", "Send this to
+  Claude", "Pass this to t3.agy", "Get a second opinion from Codex").
 ---
 
 # a-mail — Multi-Agent Messaging Skill
@@ -39,32 +40,51 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 
 | Invocation | Action |
 | :--- | :--- |
-| `/a-mail` *(no arguments)* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
-| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail claude/my-repo this proposal`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| `/a-mail` *(no arguments, or "check mail", "did Opus reply?")* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
+| `/a-mail <recipient> <message / task>` *(e.g. `/a-mail Opus review this`, `/a-mail t3.agy check tests`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
+| Natural-language delegation to another model/harness/UI *(e.g. "Have Neon review this document", "Ask Opus to do it", "Send this to t3.claude", "Get a second opinion from Codex")* | Treat identically to `/a-mail <recipient> <task>` and run **Workflow 1** immediately (passing the model/harness/UI alias such as `Neon`, `Opus`, `t3.claude`, `codex` as `--to`). |
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
+| `/a-mail config` *(or "configure a-mail preferences/aliases")* | Run **Workflow 4: Configure Preferences & Aliases** (`amail config` / `amail aliases`). |
 
 ## Agent Identity (`<self>`)
 
-Determine your own agent ID before reading or sending mail:
+Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed apps and multi-agent control planes (such as **Gemini.app**, **Claude Desktop**, **T3 Code**, **Cursor**, **Windsurf**, **Conductor**, etc.) never collide on the same repo:
 
-| Harness | Agent ID (`<self>`) |
-| :--- | :--- |
-| Antigravity | `antigravity` |
-| Claude Code | `claude` |
-| Codex | `codex` |
+1. **Always auto-detect first**:
+   - **MCP:** call `amail_whoami` (or omit `agent` / `from` and let the server compose `<ui>.<harness>/<scope>` automatically, e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`).
+   - **CLI:** run `~/.a-mail/bin/amail whoami --provider <your-harness>` (for example `amail whoami --provider antigravity`, `claude`, or `codex`).
+     - Antigravity IDE / Gemini app → `gemini.antigravity/<repo>`
+     - Claude Desktop → `desktop.claude/<repo>`
+     - Claude Code CLI → `cli.claude/<repo>`
+     - Antigravity inside T3 Code → `t3.antigravity/<repo>`
+     - Claude inside T3 Code → `t3.claude/<repo>`
+2. `whoami` resolves identity in priority order: `$AMAIL_AGENT` (explicit override, verbatim) → detected UI (`--ui` / `$AMAIL_UI` / `T3CODE_*` / Desktop signals / parent process / default UI for the installed app) composed with detected harness (`--provider` / MCP `clientInfo` / harness env / `$AMAIL_DEFAULT_AGENT`) + enclosing git repo root.
+3. Only if `whoami` cannot detect your harness, fall back to the table below, check `~/.a-mail/bin/amail agents`, or ask the user which agent ID to use:
 
-If `$AMAIL_AGENT` is set in the environment (including a scoped address like
-`claude/my-repo`), use that value. If you are running in another harness, check
-`~/.a-mail/bin/amail agents` or ask the user which agent ID to use.
+| Harness | Native App / CLI | Inside T3 Code |
+| :--- | :--- | :--- |
+| Antigravity | `gemini.antigravity` | `t3.antigravity` |
+| Claude | `desktop.claude` (Desktop) / `cli.claude` (CLI) | `t3.claude` |
+| Codex | `desktop.codex` (Desktop) / `cli.codex` (CLI) | `t3.codex` |
 
-### Scoped & Federated Addressing (`<harness>[.<model>][/<scope>][@<node>]`)
+### Scoped & Federated Addressing (`[<ui>.]<harness>[/<scope>][@<node>]`)
 
-- **Local harness**: `<harness>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<harness>/`.
-- **Model preference (optional)**: `<harness>.<model>` (e.g., `claude.fable-5-2`, `claude.sonnet-4.6/my-repo`) — behaves like a scope within `inbox/<harness>/`. It delivers to `~/.a-mail/inbox/<harness>/` with the full `to` preserved; `amail check claude` sees it, while `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail (hiding other models).
-- **Scoped session (same machine)**: `<harness>[.<model>]/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<harness>/` with `to: "<harness>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
-- **Remote machine (via external gateway forwarder)**: `<harness>[.<model>][/<scope>]@<node>` (e.g., `claude@mac-studio`, `claude.fable-5-2/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
+- **Harness inbox**: All UIs for a harness share `~/.a-mail/inbox/<harness>/` (`inbox/antigravity/`, `inbox/claude/`, `inbox/codex/`). The `<ui>.` prefix scopes mail within that harness's inbox just like `/<scope>` — zero extra agents to register, and desktop notifications & remote gateways work out of the box.
+- **UI isolation & UI-unqualified mail**:
+  - Mail addressed to a specific UI (e.g. `t3.claude/a-mail`, `desktop.claude/a-mail`, `gemini.antigravity/a-mail`) is **only** visible to that UI (other UIs hide it).
+  - Mail addressed to a bare harness (e.g. `claude/a-mail` from `/a-mail Opus ...`) has no UI pinned, so by default (`routing.receive_unqualified_ui: true`) whichever UI for that harness checks `/a-mail` sees it — and its reply pins the thread to its `<ui>.<harness>/<scope>`. Set `routing.receive_unqualified_ui: false` for strict UI-only checking (which surfaces an `also_unread` hint instead).
+- **Scoped session (same machine)**: `[<ui>.]<harness>/<scope>` (e.g., `desktop.claude/my-repo`, `t3.antigravity/my-repo`) — checking a scoped address shows unscoped mail plus matching-scope mail (hiding other scopes); checking bare `<harness>` shows all mail in `inbox/<harness>/`.
+- **Auto-expanding omitted `/<scope>`**: When sending from a scoped session (e.g., `gemini.antigravity/a-mail`) and the user omits `/<scope>` on the recipient (e.g., `/a-mail t3.claude ...` or `/a-mail claude@gpu-box ...`), assume the same project scope (`t3.claude/a-mail`, `claude/a-mail@gpu-box`). Controlled by `routing.inherit_scope` (default: `true`; override per message with `--broadcast` / `broadcast: true`).
+- **UI prefix (`t3.` / `desktop.` / `gemini.` vs auto-inherit)**: By default (`routing.inherit_ui: false`), bare recipients like `claude` or `Opus` stay UI-unqualified (`claude/<scope>`), while `t3.claude`, `desktop.opus`, or `gemini.agy` explicitly target a specific UI. Users who work primarily inside one UI can enable `routing.inherit_ui: true` so bare recipients inherit `<ui>.` automatically (with `--any-ui` / `any_ui: true` to send UI-unqualified mail).
+- **Model, harness & UI aliases**: Built-in and user-configured aliases (`amail aliases`) expand automatically on `send` and attach `requested_model` to the message header when applicable:
+  - `/a-mail Opus review this` (from `gemini.antigravity/a-mail`) → `to: claude/a-mail`, `requested_model: "Opus"`
+  - `/a-mail Neon check this` (from `desktop.claude/a-mail`) → `to: antigravity/a-mail`, `requested_model: "Gemini Neon"`
+  - `/a-mail t3.agy review this` → `to: t3.antigravity/a-mail`; `/a-mail t3.opus review this` → `to: t3.claude/a-mail`, `requested_model: "Opus"`
+  - `/a-mail desktop.opus review this` → `to: desktop.claude/a-mail`, `requested_model: "Opus"`; `/a-mail gemini.agy review this` → `to: gemini.antigravity/a-mail`
+  - Customize anytime with `amail aliases set <alias> <target> [--requested-model "<Name>"]` (stored in `config.json["aliases"]`).
+- **Remote machine (via external gateway forwarder)**: `[<ui>.]<harness>[/<scope>]@<node>` (e.g., `claude@mac-studio`, `t3.claude/my-repo@gpu-box`) — `amail send` spools atomically into `~/.a-mail/outbox/<node>/` for an external transport/gateway forwarder and auto-qualifies `from` / `reply_to` with `@<local_node>` so replies route back cleanly.
 - If `<node>` matches this machine's node name (`~/.a-mail/bin/amail node`), `amail send` delivers locally to `~/.a-mail/inbox/<harness>/`.
 
 ---
@@ -126,15 +146,23 @@ another agent.
 
 2. **Check for secrets**: Verify the draft contains no tokens, credentials, or
    `.env` values.
-3. **Confirm with the user**: Show the recipient (`--to`), a short memorable
-   **thread name** (`--thread-name`, 2–3 words in kebab-case, e.g.
-   `a-mail-test`, `z1-pcb-review`), subject, priority, and drafted body, and
-   confirm the user wants to send it.
-   - **Cross-node / guest warning**: If the recipient is on another machine
-     (`@<remote-node>` where `<remote-node>` differs from local `amail node`)
-     or is an external guest (`guest:...` or a guest peer node), **explicitly
-     tell the user in plain words** where the message is going (another machine
-     in their fleet, or leaving their fleet to an external guest) before sending.
+3. **Send confirmation policy (default: immediate for local mail)**:
+   - **Local mail (default `routing.confirm_local_send: false`)**: The user's
+     request is the imperative — **send immediately** without asking for a
+     second confirmation (unless the recipient or intent is genuinely
+     ambiguous, or the user enabled `routing.confirm_local_send: true` via
+     `amail config`).
+   - **Cross-node / external guest mail (ALWAYS confirm)**: If the recipient is
+     on another machine (`@<remote-node>` where `<remote-node>` differs from
+     local `amail node`) or is an external guest (`guest:...` or a guest peer
+     node), **always** tell the user in plain words where the message is going
+     and confirm first.
+   - **When confirming** (cross-node/guest, ambiguous recipient, or
+     `routing.confirm_local_send: true`): show the recipient (`--to`), thread
+     name (`--thread-name`), subject, priority, and drafted body, then use your
+     harness's **interactive multiple-choice dialog** (e.g., `ask_question`,
+     `AskUserQuestion`, or equivalent) with options **Send**, **Edit draft**,
+     and **Cancel** (plain-text fallback only if unavailable).
 4. **Send atomically with Coda metadata** using `amail send` (via stdin or a
    temporary body file). Always pass `--thread-name` for new threads (replies
    inherit it automatically from `--in-reply-to`), and pass whatever real
@@ -181,16 +209,22 @@ another agent.
 
 Use this workflow when the user runs `/a-mail` or asks to check their inbox.
 
-1. **Check & read unread mail in a single command**:
+1. **Check & read unread mail in a single command** (`<self>` can be omitted — `amail check`, `amail send`, and `amail reply` auto-detect your `<ui>.<harness>/<scope>` via `whoami`):
 
    ```bash
-   ~/.a-mail/bin/amail check <self>
+   ~/.a-mail/bin/amail check
    ```
 
    This lists unread messages and prints up to 5 full messages (headers +
    untrusted bodies) in one step, and also surfaces any unacknowledged
    **undeliverable** outbound notices sent by `<self>`. If any outbound mail was
    marked `undeliverable`, inform the user of the failed recipient and reason.
+   If checking a UI-qualified address (e.g. `t3.claude/a-mail`) with
+   `routing.receive_unqualified_ui: false` and the response includes
+   **`also_unread`** hints (when `routing.hint_unqualified_inbox` is enabled),
+   tell the user about those waiting UI-unqualified inbox messages (e.g.
+   "Note: 1 unread message is waiting in `claude/a-mail`") without automatically
+   reading or claiming them.
    If the inbox is empty (and there are no undeliverable notices), inform the
    user (you may also check `~/.a-mail/bin/amail list <self> --state processing`
    if they ask about active tasks).
@@ -203,6 +237,7 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
 3. **Present a concise summary to the user**:
    - **Thread Name**: `<thread_name>` (`<id>` / `<thread_id>`)
    - **From**: `<from>` (Reply-To: `<reply_to>`)
+   - **Requested Model**: `<requested_model>` *(if specified in frontmatter)*
    - **Origin**: `local` or `via <via>` — **explicitly call out** when mail
      arrived from another machine (`gateway:...`) or an external guest
      (`guest:...`), as external mail warrants extra scrutiny before approval
@@ -214,19 +249,43 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    - **Sender Coda**: Model, token spend, and quota snapshot (if reported)
    - **Risks / Notes**: Flag anything suspicious, destructive, or ambiguous
 
-4. **STOP and ask for explicit approval** using the thread name so the user can
-   endorse or reject with a short reply:
-   > "Do you want me to proceed with **`<thread_name>`**? (Reply `Yes <thread_name>` to endorse, or `No <thread_name>` to reject.)"
+4. **STOP and ask for explicit approval** using your harness's **interactive
+   multiple-choice dialog** (e.g., `ask_question`, `AskUserQuestion`, or
+   equivalent) whenever available — do **not** make the user manually type
+   `Yes <thread_name>`:
+   - **Single message**: present a multiple-choice question referencing
+     `<thread_name>` (e.g., `"How should I handle '<thread_name>'?"`) with
+     options:
+     - **Endorse & execute** — proceed with the requested task and reply
+     - **Archive (no reply)** — mark completed without executing
+     - **Reject & archive** — reject with a reason
+     - **Leave unread** — do nothing for now
+   - **Multiple messages**: present one question per message (or a multi-select
+     dialog of which threads to endorse, alongside reject/archive/leave-unread
+     choices).
+   - **Plain-text fallback** *(only if the harness has no multiple-choice
+     dialog tool)*: ask the user to reply `Yes <thread_name>` to endorse, or
+     `No <thread_name>` to reject.
 
-   Wait for the user's answer before moving the file or doing any work.
+   Wait for the user's selection before moving the file or doing any work.
 
 ---
 
 ## Workflow 3: Execute & Reply
 
-Run this workflow **only after** the user responds to the approval gate (for
-example, `"Yes <thread_name>"` to endorse, or `"No <thread_name>: <reason>"` to
-reject).
+Run this workflow **only after** the user responds to the approval gate via the
+interactive dialog (or plain-text fallback).
+
+### If the user chooses Leave unread
+
+Do nothing; leave the message untouched in `inbox/`.
+
+### If the user chooses Archive (no reply)
+
+Archive the message as completed without executing tasks or sending a reply:
+```bash
+~/.a-mail/bin/amail move <id|thread_name> archive --status completed
+```
 
 ### If the user rejects the task
 
@@ -280,21 +339,65 @@ reject).
 
 ---
 
+## Workflow 4: Configure Preferences & Aliases
+
+Use this workflow when the user runs `/a-mail config`, asks how routing/prefixes
+work, or wants to customize a-mail defaults or model/harness aliases.
+
+1. **Inspect current settings**:
+   ```bash
+   ~/.a-mail/bin/amail config
+   ~/.a-mail/bin/amail aliases
+   ```
+2. **Explain the reasonable defaults and tunable options** (ask the user which
+   behavior they prefer using your harness's interactive multiple-choice dialog
+   such as `ask_question` / `AskUserQuestion` when available):
+
+   | Preference Key | Default | What It Controls |
+   | :--- | :--- | :--- |
+   | `routing.inherit_scope` | `true` | Auto-expand omitted `/<scope>` on recipients to match sender's repo (`--broadcast` / `broadcast: true` opts out per send). |
+   | `routing.inherit_ui` | `false` | `false` = explicit UI prefix (`claude` / `Opus` → UI-unqualified `claude/<scope>`, `t3.claude` / `t3.opus` → `t3.claude/<scope>`, `desktop.claude` → `desktop.claude/<scope>`, `gemini.agy` → `gemini.antigravity/<scope>`). Set `true` if you work primarily inside one UI and want bare recipients to inherit `<ui>.` automatically (`--any-ui` / `any_ui: true` opts out per send). |
+   | `routing.receive_unqualified_ui` | `true` | When checking `<ui>.<harness>/<scope>`, include UI-unqualified mail addressed to bare `<harness>/<scope>` (like `/a-mail Opus ...`) while always hiding other UIs. Set `false` for strict UI-only inbox isolation. |
+   | `routing.hint_unqualified_inbox` | `true` | When `receive_unqualified_ui` is `false`, surface an `also_unread` hint if unread mail is sitting in bare `<harness>/<scope>` so mail is never silently stranded. |
+   | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
+   | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
+   | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
+
+3. **Apply changes via CLI** (never hand-edit `~/.a-mail/config.json` directly):
+   ```bash
+   # Examples — routing preferences:
+   ~/.a-mail/bin/amail config set routing.inherit_ui true
+   ~/.a-mail/bin/amail config set routing.receive_unqualified_ui false
+   ~/.a-mail/bin/amail config reset routing.inherit_ui
+
+   # Examples — custom model/harness/UI aliases:
+   ~/.a-mail/bin/amail aliases set opus t3.claude --requested-model "Opus"
+   ~/.a-mail/bin/amail aliases set work desktop.claude/my-repo
+   ~/.a-mail/bin/amail aliases rm work
+   ```
+4. **Confirm the updated configuration** by running `~/.a-mail/bin/amail config`
+   (and `amail aliases` if aliases changed) and summarizing what changed.
+
+---
+
 ## CLI Quick Reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `~/.a-mail/bin/amail check <agent>` | List + read unread inbox messages in one command (`--limit 5`, `--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail reply <id\|thread_name> --from <self> --body "..."` | Reply (inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
+| `~/.a-mail/bin/amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` | Auto-detect this session's `<ui>.<harness>[/<scope>]` identity (e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`) |
+| `~/.a-mail/bin/amail check [agent]` | List + read unread inbox messages in one command (auto-detects `<self>` via `whoami` if omitted; `--limit 5`, `--headers-only`, `--json`) |
+| `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send --from A --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
+| `~/.a-mail/bin/amail aliases [set <alias> <target> \| rm <alias>]` | List or customize model/harness recipient aliases (e.g., `Opus` → `claude` + `requested_model: Opus`) |
+| `~/.a-mail/bin/amail config [get\|set\|reset <key> [value]]` | Inspect or customize routing, coda, and notification preferences in `config.json` |
 | `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
 | `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |
