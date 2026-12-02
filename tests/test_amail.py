@@ -2846,39 +2846,53 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        vanish_waiter = subprocess.Popen(
-            [
-                sys.executable,
-                str(AMAIL_BIN),
-                "wait",
-                vanish_msg["id"],
-                "--interval",
-                "0.05",
-                "--timeout",
-                "5",
-                "--json",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=self.env,
-        )
-        try:
-            import time
+        import argparse
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+        from unittest import mock
 
-            time.sleep(0.15)
-            Path(vanish_msg["path"]).unlink()
-            out, err = vanish_waiter.communicate(timeout=5)
-            self.assertEqual(vanish_waiter.returncode, 0, f"vanish waiter failed: {out} {err}")
-            vanish_wake = json.loads(out)
-            self.assertEqual(vanish_wake["event"], "closed")
-            self.assertEqual(vanish_wake["status"], "unknown")
-            self.assertTrue(vanish_wake["missing"])
-        finally:
-            if vanish_waiter.poll() is None:
-                vanish_waiter.kill()
-                vanish_waiter.wait()
+        loader = importlib.machinery.SourceFileLoader("amail_wait_vanish_test", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader("amail_wait_vanish_test", loader)
+        assert spec is not None
+        wait_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(wait_mod)
+
+        def run_wait_unlink_on_first_sleep(msg_id: str, msg_path: Path, timeout_s: float) -> tuple[int, str]:
+            unlinked = {"done": False}
+            real_sleep = wait_mod.time.sleep
+
+            def unlink_then_sleep(sec: float) -> None:
+                if not unlinked["done"] and msg_path.exists():
+                    msg_path.unlink()
+                    unlinked["done"] = True
+                real_sleep(min(sec, 0.01))
+
+            ns = argparse.Namespace(
+                home=str(self.home),
+                target=msg_id,
+                until="done",
+                timeout=timeout_s,
+                interval=0.05,
+                json=True,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(wait_mod.time, "sleep", side_effect=unlink_then_sleep),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = wait_mod.cmd_wait(ns)
+            return rc, buf.getvalue()
+
+        rc_vanish, out_vanish = run_wait_unlink_on_first_sleep(
+            vanish_msg["id"], Path(vanish_msg["path"]), timeout_s=5.0
+        )
+        self.assertEqual(rc_vanish, 0, f"vanish waiter failed: {out_vanish}")
+        vanish_wake = json.loads(out_vanish)
+        self.assertEqual(vanish_wake["event"], "closed")
+        self.assertEqual(vanish_wake["status"], "unknown")
+        self.assertTrue(vanish_wake["missing"])
 
         # Gateway removing an outbox file keeps `amail wait` running cleanly until timeout (exit 5)
         outbox_vanish = json.loads(
@@ -2897,34 +2911,11 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        ob_waiter = subprocess.Popen(
-            [
-                sys.executable,
-                str(AMAIL_BIN),
-                "wait",
-                outbox_vanish["id"],
-                "--interval",
-                "0.05",
-                "--timeout",
-                "0.35",
-                "--json",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=self.env,
+        rc_ob, out_ob = run_wait_unlink_on_first_sleep(
+            outbox_vanish["id"], Path(outbox_vanish["path"]), timeout_s=0.1
         )
-        try:
-            time.sleep(0.1)
-            Path(outbox_vanish["path"]).unlink()
-            out, err = ob_waiter.communicate(timeout=5)
-            self.assertEqual(ob_waiter.returncode, 5, f"expected timeout exit 5, got {ob_waiter.returncode}: {out} {err}")
-            self.assertEqual(json.loads(out)["event"], "timeout")
-        finally:
-            if ob_waiter.poll() is None:
-                ob_waiter.kill()
-                ob_waiter.wait()
+        self.assertEqual(rc_ob, 5, f"expected timeout exit 5, got {rc_ob}: {out_ob}")
+        self.assertEqual(json.loads(out_ob)["event"], "timeout")
 
         # 10. Consistent rsvp normalization across list --json, read, check, and hook-check
         bool_rsvp_path = self.home / "inbox" / "codex" / "20261202-090100_bool_rsvp.md"
