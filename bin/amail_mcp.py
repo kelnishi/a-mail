@@ -37,11 +37,13 @@ class SessionIdentity:
         home: Path,
         cwd: Optional[str] = None,
         provider: Optional[str] = None,
+        ui: Optional[str] = None,
     ) -> Dict[str, Any]:
         return core.detect_session_identity(
             home,
             client_name=self.client_name,
             provider=provider,
+            ui=ui,
             cwd=cwd,
         )
 
@@ -97,16 +99,20 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "amail_whoami",
         "description": (
-            "Return this session's auto-detected a-mail identity (<agent>[/<scope>]) and local "
-            "node name (derived from AMAIL_AGENT, host-wrapper env/process detection such as "
-            "T3 Code, MCP clientInfo, AMAIL_DEFAULT_AGENT, and enclosing git repo root)."
+            "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
+            "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo') and local "
+            "node name."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "provider": {
                     "type": "string",
-                    "description": "Optional underlying harness name (e.g. 'antigravity', 'claude', 'codex') to compose '<host>.<provider>/<scope>' inside multi-agent control planes like T3 Code.",
+                    "description": "Optional underlying harness name (e.g. 'antigravity', 'claude', 'codex') to compose '<ui>.<harness>/<scope>'.",
+                },
+                "ui": {
+                    "type": "string",
+                    "description": "Optional UI prefix override (e.g. 'gemini', 'desktop', 'cli', 't3', 'cursor').",
                 },
                 "cwd": {
                     "type": "string",
@@ -221,10 +227,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "Set true to keep an unscoped 'to' address unscoped (do not auto-inherit sender's /<scope>).",
                 },
-                "standalone": {
+                "any_ui": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Set true to keep a bare 'to' recipient standalone (do not inherit sender's <host>. when routing.inherit_host=true).",
+                    "description": "Set true to keep a bare 'to' recipient UI-unqualified (do not inherit sender's <ui>. when routing.inherit_ui=true).",
                 },
                 "subject": {
                     "type": "string",
@@ -388,6 +394,7 @@ def _dispatch_tool(
             home,
             cwd=cwd_arg,
             provider=_str_or_none(arguments.get("provider")),
+            ui=_str_or_none(arguments.get("ui")),
         )
 
     if name == "amail_agents":
@@ -419,13 +426,17 @@ def _dispatch_tool(
         }
 
     if name == "amail_list":
+        cfg = core.load_config(home)
+        registered = set((cfg.get("agents") or {}).keys())
+        routing = core.load_routing_config(cfg)
         agent_raw = arguments.get("agent")
         harness = None
+        ui = None
         model = None
         scope = None
         if agent_raw:
             agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
-            harness, model = core.split_agent_model(agent, field="agent")
+            harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
         state = str(arguments.get("state") or "inbox")
         if state not in ("inbox", "outbox", "processing", "archive", "all"):
             raise core.AmailError(f"Invalid state {state!r}.")
@@ -438,11 +449,34 @@ def _dispatch_tool(
                 meta, _ = core.parse_message_file(path)
             except core.AmailError:
                 continue
-            if state == "inbox" and not core.matches_inbox_filter(meta, scope, target_model=model):
+            if state == "inbox" and not core.matches_inbox_filter(
+                meta,
+                scope,
+                target_model=model,
+                target_ui=ui,
+                registered_agents=registered,
+                include_unqualified_ui=routing["receive_unqualified_ui"],
+            ):
                 continue
             if harness and state != "inbox":
-                to_match = core.matches_address_filter(meta.get("to"), harness, target_model=model, target_scope=scope)
-                from_match = core.matches_address_filter(meta.get("from"), harness, target_model=model, target_scope=scope)
+                to_match = core.matches_address_filter(
+                    meta.get("to"),
+                    harness,
+                    target_model=model,
+                    target_scope=scope,
+                    target_ui=ui,
+                    registered_agents=registered,
+                    include_unqualified_ui=routing["receive_unqualified_ui"],
+                )
+                from_match = core.matches_address_filter(
+                    meta.get("from"),
+                    harness,
+                    target_model=model,
+                    target_scope=scope,
+                    target_ui=ui,
+                    registered_agents=registered,
+                    include_unqualified_ui=routing["receive_unqualified_ui"],
+                )
                 if not (to_match or from_match):
                     continue
             created_dt = core.parse_created_at(meta, path)
@@ -484,16 +518,19 @@ def _dispatch_tool(
         return {"state": state, "agent": agent_raw, "count": len(rows), "messages": rows}
 
     if name == "amail_check":
+        cfg = core.load_config(home)
+        registered = set((cfg.get("agents") or {}).keys())
+        routing = core.load_routing_config(cfg)
         agent_raw = arguments.get("agent")
         if not agent_raw:
             resolved = sess_id.resolve(core, home, cwd=cwd_arg)
             agent_raw = resolved.get("address")
         if not agent_raw:
             raise core.AmailError(
-                "Could not auto-identify agent; pass 'agent' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
+                "Could not auto-identify agent; pass 'agent' (e.g. 'gemini.antigravity/my-repo' or 'claude/my-repo') or set AMAIL_AGENT."
             )
         agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
-        harness, model = core.split_agent_model(agent, field="agent")
+        harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
         display_addr = core.format_address(agent, scope)
         limit = max(1, int(arguments.get("limit") or 5))
         headers_only = bool(arguments.get("headers_only", False))
@@ -506,7 +543,14 @@ def _dispatch_tool(
                 meta, body = core.parse_message_file(path)
             except core.AmailError:
                 continue
-            if not core.matches_inbox_filter(meta, scope, target_model=model):
+            if not core.matches_inbox_filter(
+                meta,
+                scope,
+                target_model=model,
+                target_ui=ui,
+                registered_agents=registered,
+                include_unqualified_ui=routing["receive_unqualified_ui"],
+            ):
                 continue
             created_dt = core.parse_created_at(meta, path)
             item: Dict[str, Any] = {
@@ -523,9 +567,10 @@ def _dispatch_tool(
         entries.sort(key=lambda e: e["_sort_ts"])
         for e in entries:
             e.pop("_sort_ts", None)
-        cfg = core.load_config(home)
-        undeliverable = core.get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=True)
-        also_unread = core.collect_unqualified_inbox_hints(home, cfg, harness, model, scope)
+        undeliverable = core.get_undeliverable_for_sender(
+            home, harness, scope=scope, model=model, ui=ui, acknowledge=True
+        )
+        also_unread = core.collect_unqualified_inbox_hints(home, cfg, harness, ui, scope)
         return {
             "agent": display_addr,
             "total_unread": len(entries),
@@ -577,7 +622,7 @@ def _dispatch_tool(
             reply_to=_str_or_none(arguments.get("reply_to")),
             requested_model=_str_or_none(arguments.get("requested_model")),
             broadcast=bool(arguments.get("broadcast", False)),
-            standalone=bool(arguments.get("standalone", False)),
+            any_ui=bool(arguments.get("any_ui", False) or arguments.get("standalone", False)),
             subject=str(arguments["subject"]),
             body_file=None,
             body=str(arguments["body"]),
@@ -629,7 +674,7 @@ def _dispatch_tool(
             reply_to=_str_or_none(arguments.get("reply_to")),
             requested_model=None,
             broadcast=not bool(arguments.get("to")),
-            standalone=not bool(arguments.get("to")),
+            any_ui=not bool(arguments.get("to")),
             subject=subject,
             body_file=None,
             body=str(arguments["body"]),

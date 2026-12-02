@@ -1583,61 +1583,92 @@ class TestAmailCLI(unittest.TestCase):
                 stderr=raw.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"),
             )
 
-        # 1. T3 Code host wrapper + --provider composes t3code.<provider>/<repo>,
+        # 1. T3 Code UI + --provider composes t3.<harness>/<repo>,
         #    and ignores ambiguous CLAUDE_AGENT_SDK_VERSION exported by T3 Code server
         t3_env = clean_env(
             T3CODE_PROJECT_ROOT=str(repo_dir),
             T3CODE_THREAD_ID="b8b7391a-6c4b-44f4-8ad1-8cd61571d72f",
             CLAUDE_AGENT_SDK_VERSION="0.3.321",
-            AMAIL_DEFAULT_AGENT="antigravity",
         )
-        # Without --provider, T3 Code resolves cleanly to t3code/demo-repo (NOT t3code.claude!)
+        # Without --provider or AMAIL_DEFAULT_AGENT, T3 Code resolves cleanly to t3/demo-repo (NOT t3.claude!)
         res_t3 = run_whoami(t3_env, "--json")
         self.assertEqual(res_t3.returncode, 0, res_t3.stderr)
         info_t3 = json.loads(res_t3.stdout)
-        self.assertEqual(info_t3["address"], "t3code/demo-repo")
-        self.assertEqual(info_t3["host"], "t3code")
-        self.assertIsNone(info_t3["provider"])
+        self.assertEqual(info_t3["address"], "t3/demo-repo")
+        self.assertEqual(info_t3["ui"], "t3")
+        self.assertIsNone(info_t3["harness"])
         self.assertTrue(str(info_t3["sources"]["agent"]).startswith("env:T3CODE_"))
 
-        # With --provider antigravity / claude, T3 Code disambiguates sibling providers!
+        # With --provider antigravity / claude, T3 Code disambiguates sibling harnesses as t3.<harness>!
         info_t3_agy = json.loads(run_whoami(t3_env, "--provider", "antigravity", "--json").stdout)
-        self.assertEqual(info_t3_agy["address"], "t3code.antigravity/demo-repo")
-        self.assertEqual(info_t3_agy["host"], "t3code")
-        self.assertEqual(info_t3_agy["provider"], "antigravity")
+        self.assertEqual(info_t3_agy["address"], "t3.antigravity/demo-repo")
+        self.assertEqual(info_t3_agy["ui"], "t3")
+        self.assertEqual(info_t3_agy["harness"], "antigravity")
 
         res_plain = run_whoami(t3_env, "--provider", "antigravity")
         self.assertEqual(res_plain.returncode, 0)
-        self.assertEqual(res_plain.stdout.strip(), "t3code.antigravity/demo-repo")
+        self.assertEqual(res_plain.stdout.strip(), "t3.antigravity/demo-repo")
 
         info_t3_claude = json.loads(run_whoami(t3_env, "--provider", "claude", "--json").stdout)
-        self.assertEqual(info_t3_claude["address"], "t3code.claude/demo-repo")
+        self.assertEqual(info_t3_claude["address"], "t3.claude/demo-repo")
 
-        # Standalone --provider antigravity (no T3 Code wrapper) resolves to antigravity/demo-repo
-        info_standalone = json.loads(run_whoami(clean_env(), "--provider", "antigravity", "--json").stdout)
-        self.assertEqual(info_standalone["address"], "antigravity/demo-repo")
-        self.assertIsNone(info_standalone["host"])
+        # Native installed apps get their own default UI prefix:
+        #   Antigravity -> gemini.antigravity/<repo>
+        #   Claude Desktop -> desktop.claude/<repo>
+        #   Claude Code CLI -> cli.claude/<repo>
+        info_gemini = json.loads(run_whoami(clean_env(), "--provider", "antigravity", "--json").stdout)
+        self.assertEqual(info_gemini["address"], "gemini.antigravity/demo-repo")
+        self.assertEqual(info_gemini["ui"], "gemini")
+        self.assertEqual(info_gemini["harness"], "antigravity")
 
-        # End-to-end mailbox isolation: t3code.antigravity, t3code.claude, and standalone antigravity do not collide
-        self.run_amail("send", "--from", "codex", "--to", "t3code.antigravity/demo-repo", "--thread-name", "for-t3-agy", "--subject", "T3 Agy", "--body", "hi")
-        self.run_amail("send", "--from", "codex", "--to", "t3code.claude/demo-repo", "--thread-name", "for-t3-claude", "--subject", "T3 Claude", "--body", "hi")
-        self.run_amail("send", "--from", "codex", "--to", "antigravity/demo-repo", "--thread-name", "for-standalone-agy", "--subject", "Standalone Agy", "--body", "hi")
+        info_desktop_cl = json.loads(
+            run_whoami(clean_env(CLAUDE_CODE_ENTRYPOINT="claude-desktop", CLAUDECODE="1"), "--json").stdout
+        )
+        self.assertEqual(info_desktop_cl["address"], "desktop.claude/demo-repo")
+        self.assertEqual(info_desktop_cl["ui"], "desktop")
+        self.assertEqual(info_desktop_cl["harness"], "claude")
 
-        chk_t3_agy = json.loads(self.run_amail("check", "t3code.antigravity/demo-repo", "--json").stdout)
+        info_cli_cl = json.loads(run_whoami(clean_env(CLAUDECODE="1"), "--json").stdout)
+        self.assertEqual(info_cli_cl["address"], "cli.claude/demo-repo")
+        self.assertEqual(info_cli_cl["ui"], "cli")
+        self.assertEqual(info_cli_cl["harness"], "claude")
+
+        # End-to-end mailbox isolation inside shared inbox/<harness>/:
+        # t3.antigravity, gemini.antigravity, t3.claude, and desktop.claude never collide!
+        m_t3_agy = json.loads(
+            self.run_amail("send", "--from", "cli.codex", "--to", "t3.antigravity/demo-repo", "--thread-name", "for-t3-agy", "--subject", "T3 Agy", "--body", "hi", "--json").stdout
+        )
+        m_gem_agy = json.loads(
+            self.run_amail("send", "--from", "cli.codex", "--to", "gemini.antigravity/demo-repo", "--thread-name", "for-gemini-agy", "--subject", "Gemini Agy", "--body", "hi", "--json").stdout
+        )
+        m_t3_cl = json.loads(
+            self.run_amail("send", "--from", "cli.codex", "--to", "t3.claude/demo-repo", "--thread-name", "for-t3-claude", "--subject", "T3 Claude", "--body", "hi", "--json").stdout
+        )
+        m_desk_cl = json.loads(
+            self.run_amail("send", "--from", "cli.codex", "--to", "desktop.claude/demo-repo", "--thread-name", "for-desktop-claude", "--subject", "Desktop Claude", "--body", "hi", "--json").stdout
+        )
+        self.assertEqual(Path(m_t3_agy["path"]).parent, self.home / "inbox" / "antigravity")
+        self.assertEqual(Path(m_gem_agy["path"]).parent, self.home / "inbox" / "antigravity")
+        self.assertEqual(Path(m_t3_cl["path"]).parent, self.home / "inbox" / "claude")
+        self.assertEqual(Path(m_desk_cl["path"]).parent, self.home / "inbox" / "claude")
+
+        chk_t3_agy = json.loads(self.run_amail("check", "t3.antigravity/demo-repo", "--json").stdout)
         self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_t3_agy["shown"]], ["for-t3-agy"])
-        chk_t3_cl = json.loads(self.run_amail("check", "t3code.claude/demo-repo", "--json").stdout)
+        chk_gem_agy = json.loads(self.run_amail("check", "gemini.antigravity/demo-repo", "--json").stdout)
+        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_gem_agy["shown"]], ["for-gemini-agy"])
+        chk_t3_cl = json.loads(self.run_amail("check", "t3.claude/demo-repo", "--json").stdout)
         self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_t3_cl["shown"]], ["for-t3-claude"])
-        chk_st_agy = json.loads(self.run_amail("check", "antigravity/demo-repo", "--json").stdout)
-        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_st_agy["shown"]], ["for-standalone-agy"])
+        chk_desk_cl = json.loads(self.run_amail("check", "desktop.claude/demo-repo", "--json").stdout)
+        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_desk_cl["shown"]], ["for-desktop-claude"])
 
         # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply)
         exp_local = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
-                "t3code.antigravity",
+                "t3.antigravity",
                 "--thread-name",
                 "auto-scope-local",
                 "--subject",
@@ -1647,13 +1678,13 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(exp_local["to"], "t3code.antigravity/a-mail")
+        self.assertEqual(exp_local["to"], "t3.antigravity/a-mail")
 
         exp_remote = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "claude@gpu-box",
                 "--thread-name",
@@ -1671,9 +1702,9 @@ class TestAmailCLI(unittest.TestCase):
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
-                "claude/other-repo",
+                "desktop.claude/other-repo",
                 "--subject",
                 "Explicit other scope",
                 "--body",
@@ -1681,13 +1712,13 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(exp_other["to"], "claude/other-repo")
+        self.assertEqual(exp_other["to"], "desktop.claude/other-repo")
 
         exp_bcast = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "claude",
                 "--broadcast",
@@ -1705,9 +1736,9 @@ class TestAmailCLI(unittest.TestCase):
             self.run_amail(
                 "send",
                 "--from",
-                "claude",
+                "desktop.claude",
                 "--to",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--thread-name",
                 "unscoped-parent",
                 "--subject",
@@ -1722,15 +1753,15 @@ class TestAmailCLI(unittest.TestCase):
                 "reply",
                 unscoped_parent["id"],
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--body",
                 "reply",
                 "--json",
             ).stdout
         )
-        self.assertEqual(rep_unscoped["reply"]["to"], "claude")
+        self.assertEqual(rep_unscoped["reply"]["to"], "desktop.claude")
 
-        # 2. Explicit AMAIL_AGENT override beats T3CODE_* wrapper detection
+        # 2. Explicit AMAIL_AGENT override beats T3CODE_* wrapper detection (and is used verbatim)
         override_env = clean_env(
             AMAIL_AGENT="custom-bot",
             T3CODE_PROJECT_ROOT=str(repo_dir),
@@ -1739,7 +1770,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(info_ov["address"], "custom-bot/demo-repo")
         self.assertEqual(info_ov["sources"]["agent"], "env:AMAIL_AGENT")
 
-        # 3. Standalone Claude SDK env (no T3 Code wrapper) resolves to claude,
+        # 3. Standalone Claude SDK env (no T3 Code wrapper) resolves to cli.claude,
         #    even if user shell dotfiles export AGY_* feature flags like AGY_ENABLE_HUB
         claude_env = clean_env(
             AGY_ENABLE_HUB="1",
@@ -1747,14 +1778,16 @@ class TestAmailCLI(unittest.TestCase):
             AMAIL_DEFAULT_AGENT="antigravity",
         )
         info_cl = json.loads(run_whoami(claude_env, "--json").stdout)
-        self.assertEqual(info_cl["address"], "claude/demo-repo")
-        self.assertEqual(info_cl["sources"]["agent"], "env:CLAUDE_AGENT_SDK_VERSION")
+        self.assertEqual(info_cl["address"], "cli.claude/demo-repo")
+        self.assertEqual(info_cl["ui"], "cli")
+        self.assertEqual(info_cl["harness"], "claude")
 
         # 4. Soft AMAIL_DEFAULT_AGENT is used when no wrapper or provider signal is present
         fallback_env = clean_env(AMAIL_DEFAULT_AGENT="antigravity")
         info_fb = json.loads(run_whoami(fallback_env, "--json").stdout)
-        self.assertEqual(info_fb["address"], "antigravity/demo-repo")
-        self.assertEqual(info_fb["sources"]["agent"], "env:AMAIL_DEFAULT_AGENT")
+        self.assertEqual(info_fb["address"], "gemini.antigravity/demo-repo")
+        self.assertEqual(info_fb["ui"], "gemini")
+        self.assertEqual(info_fb["harness"], "antigravity")
 
         # 5. Completely undetectable environment (even with AGY_ENABLE_HUB) exits 1 in text mode
         unknown_env = clean_env(AGY_ENABLE_HUB="1")
@@ -1762,6 +1795,25 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(res_unk_txt.returncode, 1)
         info_unk = json.loads(run_whoami(unknown_env, "--json").stdout)
         self.assertIsNone(info_unk["address"])
+
+        # 6. Gateway `amail receive` accepts <ui>.<harness>/<scope>@<node> without registering UIs as agents
+        self.run_amail("node", "set", "macbook")
+        inbound_ui = (
+            "---\n"
+            'id: "amail_20261201_233000_ui01"\n'
+            'thread_id: "thr_ui01"\n'
+            'thread_name: "remote-ui-test"\n'
+            'from: "cli.codex/a-mail@gpu-box"\n'
+            'to: "t3.claude/a-mail@macbook"\n'
+            'subject: "Remote UI-targeted mail"\n'
+            'created_at: "2026-12-01T23:30:00-08:00"\n'
+            "---\n\nHello T3 Claude.\n"
+        )
+        recv_ui = json.loads(
+            self.run_amail("receive", "--file", "-", "--json", stdin_text=inbound_ui).stdout
+        )
+        self.assertEqual(recv_ui["agent"], "claude")
+        self.assertEqual(Path(recv_ui["path"]).parent, self.home / "inbox" / "claude")
 
     def test_recipient_aliases_and_requested_model_header(self) -> None:
         self.run_amail("init")
@@ -1771,7 +1823,7 @@ class TestAmailCLI(unittest.TestCase):
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "Opus",
                 "--thread-name",
@@ -1791,16 +1843,16 @@ class TestAmailCLI(unittest.TestCase):
         read_json = json.loads(self.run_amail("read", "opus-review", "--json").stdout)
         self.assertEqual(read_json["frontmatter"]["requested_model"], "Opus")
         self.assertIn("Req-Model:   Opus", self.run_amail("read", "opus-review").stdout)
-        self.assertIn("Req-Model:  Opus", self.run_amail("check", "claude/a-mail").stdout)
+        self.assertIn("Req-Model:  Opus", self.run_amail("check", "desktop.claude/a-mail").stdout)
         listed = json.loads(self.run_amail("list", "claude/a-mail", "--json").stdout)
         self.assertEqual(listed[0]["requested_model"], "Opus")
 
-        # 2. Dotted host+alias shorthands: 't3.agy' and 't3.opus'
+        # 2. Dotted <ui>.<alias> shorthands: 't3.agy', 't3code.agy', 't3.opus', 'desktop.opus', 'gemini.agy', 'gemini.neon'
         t3_agy = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "claude/a-mail",
+                "desktop.claude/a-mail",
                 "--to",
                 "t3.agy",
                 "--subject",
@@ -1810,15 +1862,31 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(t3_agy["to"], "t3code.antigravity/a-mail")
+        self.assertEqual(t3_agy["to"], "t3.antigravity/a-mail")
         self.assertNotIn("requested_model", t3_agy)
-        self.assertEqual(Path(t3_agy["path"]).parent, self.home / "inbox" / "t3code")
+        self.assertEqual(Path(t3_agy["path"]).parent, self.home / "inbox" / "antigravity")
+
+        t3code_agy = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "desktop.claude/a-mail",
+                "--to",
+                "t3code.agy",
+                "--subject",
+                "Ping T3code alias",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(t3code_agy["to"], "t3.antigravity/a-mail")
 
         t3_opus = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "t3.opus",
                 "--subject",
@@ -1828,21 +1896,59 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(t3_opus["to"], "t3code.claude/a-mail")
+        self.assertEqual(t3_opus["to"], "t3.claude/a-mail")
         self.assertEqual(t3_opus["requested_model"], "Opus")
+        self.assertEqual(Path(t3_opus["path"]).parent, self.home / "inbox" / "claude")
+
+        # Crucial regression check: 'gemini.agy' and 'gemini.antigravity' MUST keep 'gemini.' as UI
+        # (never rewritten by the bare 'gemini' model alias!)
+        gem_agy = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.claude/a-mail",
+                "--to",
+                "gemini.agy",
+                "--subject",
+                "Ping Gemini Agy",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(gem_agy["to"], "gemini.antigravity/a-mail")
+        self.assertNotIn("requested_model", gem_agy)
+        self.assertEqual(Path(gem_agy["path"]).parent, self.home / "inbox" / "antigravity")
+
+        gem_neon = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.claude/a-mail",
+                "--to",
+                "gemini.neon",
+                "--subject",
+                "Ping Gemini Neon",
+                "--body",
+                "hi",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(gem_neon["to"], "gemini.antigravity/a-mail")
+        self.assertEqual(gem_neon["requested_model"], "Gemini Neon")
 
         # 3. Custom aliases via CLI `amail aliases set / list / rm`
         self.run_amail(
             "aliases",
             "set",
             "reviewer",
-            "claude/reviews",
+            "desktop.claude/reviews",
             "--requested-model",
             "Claude Opus 4.6",
         )
         all_aliases = json.loads(self.run_amail("aliases", "--json").stdout)
         by_key = {r["alias"]: r for r in all_aliases}
-        self.assertEqual(by_key["reviewer"]["to"], "claude/reviews")
+        self.assertEqual(by_key["reviewer"]["to"], "desktop.claude/reviews")
         self.assertEqual(by_key["reviewer"]["requested_model"], "Claude Opus 4.6")
         self.assertEqual(by_key["reviewer"]["source"], "config")
 
@@ -1850,7 +1956,7 @@ class TestAmailCLI(unittest.TestCase):
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "reviewer",
                 "--subject",
@@ -1860,7 +1966,7 @@ class TestAmailCLI(unittest.TestCase):
                 "--json",
             ).stdout
         )
-        self.assertEqual(rev_msg["to"], "claude/reviews")
+        self.assertEqual(rev_msg["to"], "desktop.claude/reviews")
         self.assertEqual(rev_msg["requested_model"], "Claude Opus 4.6")
 
         rm_res = json.loads(self.run_amail("aliases", "rm", "reviewer", "--json").stdout)
@@ -1872,7 +1978,7 @@ class TestAmailCLI(unittest.TestCase):
             self.run_amail(
                 "send",
                 "--from",
-                "claude/a-mail",
+                "desktop.claude/a-mail",
                 "--to",
                 "gemini",
                 "--subject",
@@ -1892,16 +1998,17 @@ class TestAmailCLI(unittest.TestCase):
         cfg_json = json.loads(self.run_amail("config", "--json").stdout)
         by_key = {r["key"]: r for r in cfg_json["settings"]}
         self.assertIs(by_key["routing.inherit_scope"]["value"], True)
-        self.assertIs(by_key["routing.inherit_host"]["value"], False)
+        self.assertIs(by_key["routing.inherit_ui"]["value"], False)
+        self.assertIs(by_key["routing.receive_unqualified_ui"]["value"], True)
         self.assertIs(by_key["routing.hint_unqualified_inbox"]["value"], True)
-        self.assertEqual(self.run_amail("config", "get", "routing.inherit_host").stdout.strip(), "false")
+        self.assertEqual(self.run_amail("config", "get", "routing.inherit_ui").stdout.strip(), "false")
 
-        # 2. Default inherit_host=false keeps bare 'claude' standalone from a t3code sender
-        standalone_msg = json.loads(
+        # 2. Default inherit_ui=false keeps bare 'claude' UI-unqualified from a t3 sender
+        bare_msg = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "t3code.antigravity/a-mail",
+                "t3.antigravity/a-mail",
                 "--to",
                 "claude",
                 "--thread-name",
@@ -1909,114 +2016,104 @@ class TestAmailCLI(unittest.TestCase):
                 "--subject",
                 "Bare ping",
                 "--body",
-                "Hello standalone claude.",
+                "Hello any claude UI.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(standalone_msg["to"], "claude/a-mail")
+        self.assertEqual(bare_msg["to"], "claude/a-mail")
 
-        # 3. Checking t3code.claude/a-mail stays isolated (0 unread) but surfaces also_unread hint
-        t3_chk_json = json.loads(self.run_amail("check", "t3code.claude/a-mail", "--json").stdout)
-        self.assertEqual(t3_chk_json["total_unread"], 0)
-        self.assertEqual(len(t3_chk_json["also_unread"]), 1)
-        self.assertEqual(t3_chk_json["also_unread"][0]["agent"], "claude/a-mail")
-        self.assertEqual(t3_chk_json["also_unread"][0]["count"], 1)
-        self.assertIn("bare-claude-ping", t3_chk_json["also_unread"][0]["threads"])
+        # 3. Default receive_unqualified_ui=true lets t3.claude/a-mail see bare claude/a-mail directly
+        t3_chk_default = json.loads(self.run_amail("check", "t3.claude/a-mail", "--json").stdout)
+        self.assertEqual(t3_chk_default["total_unread"], 1)
+        self.assertEqual(t3_chk_default["also_unread"], [])
 
-        t3_chk_txt = self.run_amail("check", "t3code.claude/a-mail").stdout
-        self.assertIn("Inbox for t3code.claude/a-mail is empty.", t3_chk_txt)
+        # Setting receive_unqualified_ui=false enforces strict UI-only inbox + surfaces also_unread hint
+        self.run_amail("config", "set", "routing.receive_unqualified_ui", "false")
+        t3_chk_strict = json.loads(self.run_amail("check", "t3.claude/a-mail", "--json").stdout)
+        self.assertEqual(t3_chk_strict["total_unread"], 0)
+        self.assertEqual(len(t3_chk_strict["also_unread"]), 1)
+        self.assertEqual(t3_chk_strict["also_unread"][0]["agent"], "claude/a-mail")
+        self.assertEqual(t3_chk_strict["also_unread"][0]["count"], 1)
+        self.assertIn("bare-claude-ping", t3_chk_strict["also_unread"][0]["threads"])
+
+        t3_chk_txt = self.run_amail("check", "t3.claude/a-mail").stdout
+        self.assertIn("Inbox for t3.claude/a-mail is empty.", t3_chk_txt)
         self.assertIn("1 unread message also waiting in claude/a-mail", t3_chk_txt)
 
         # Disabling hint_unqualified_inbox suppresses the hint
         self.run_amail("config", "set", "routing.hint_unqualified_inbox", "false")
-        t3_chk_quiet = json.loads(self.run_amail("check", "t3code.claude/a-mail", "--json").stdout)
+        t3_chk_quiet = json.loads(self.run_amail("check", "t3.claude/a-mail", "--json").stdout)
         self.assertEqual(t3_chk_quiet["also_unread"], [])
         self.run_amail("config", "reset", "routing.hint_unqualified_inbox")
 
-        # 4. Enabling routing.inherit_host=true auto-prepends sender's <host>. to bare recipients & model aliases
-        self.run_amail("config", "set", "routing.inherit_host", "true")
+        # 4. Enabling routing.inherit_ui=true auto-prepends sender's <ui>. to bare recipients & model aliases
+        self.run_amail("config", "set", "routing.inherit_ui", "true")
         inherited_opus = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "t3code.antigravity/a-mail",
+                "t3.antigravity/a-mail",
                 "--to",
                 "Opus",
                 "--thread-name",
                 "t3-inherited-opus",
                 "--subject",
-                "Inherited host + model alias",
+                "Inherited UI + model alias",
                 "--body",
-                "Should reach t3code.claude/a-mail.",
+                "Should reach t3.claude/a-mail.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(inherited_opus["to"], "t3code.claude/a-mail")
+        self.assertEqual(inherited_opus["to"], "t3.claude/a-mail")
         self.assertEqual(inherited_opus["requested_model"], "Opus")
 
-        # --standalone opts out of inherit_host=true
-        explicit_standalone = json.loads(
+        # --any-ui opts out of inherit_ui=true
+        explicit_any_ui = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "t3code.antigravity/a-mail",
+                "t3.antigravity/a-mail",
                 "--to",
                 "claude",
-                "--standalone",
+                "--any-ui",
                 "--subject",
-                "Explicit standalone",
+                "Explicit any-ui",
                 "--body",
-                "Reach standalone claude.",
+                "Reach any claude UI.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(explicit_standalone["to"], "claude/a-mail")
+        self.assertEqual(explicit_any_ui["to"], "claude/a-mail")
 
-        # Already-dotted recipient and bare host name are not double-prefixed
-        other_host = json.loads(
+        # Already-dotted recipient is not double-prefixed
+        other_ui = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "t3code.antigravity/a-mail",
+                "t3.antigravity/a-mail",
                 "--to",
-                "cursor.claude",
+                "desktop.claude",
                 "--subject",
-                "Other host",
+                "Other UI",
                 "--body",
-                "Reach cursor.",
+                "Reach desktop claude.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(other_host["to"], "cursor.claude/a-mail")
+        self.assertEqual(other_ui["to"], "desktop.claude/a-mail")
 
-        bare_host = json.loads(
+        # Reply from t3.claude/a-mail to gemini.antigravity/a-mail MUST NOT mutate reply_to
+        from_gemini = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "t3code.antigravity/a-mail",
-                "--to",
-                "t3code",
-                "--subject",
-                "Host broadcast",
-                "--body",
-                "Reach t3code.",
-                "--json",
-            ).stdout
-        )
-        self.assertEqual(bare_host["to"], "t3code/a-mail")
-
-        # Reply from t3code.claude/a-mail to standalone antigravity/a-mail MUST NOT mutate reply_to
-        from_standalone = json.loads(
-            self.run_amail(
-                "send",
-                "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "t3.claude",
                 "--thread-name",
-                "standalone-to-t3",
+                "gemini-to-t3",
                 "--subject",
-                "Standalone ping",
+                "Gemini ping",
                 "--body",
                 "Ping.",
                 "--json",
@@ -2025,24 +2122,24 @@ class TestAmailCLI(unittest.TestCase):
         reply_back = json.loads(
             self.run_amail(
                 "reply",
-                from_standalone["id"],
+                from_gemini["id"],
                 "--from",
-                "t3code.claude/a-mail",
+                "t3.claude/a-mail",
                 "--body",
                 "Pong.",
                 "--json",
             ).stdout
         )
-        self.assertEqual(reply_back["reply"]["to"], "antigravity/a-mail")
+        self.assertEqual(reply_back["reply"]["to"], "gemini.antigravity/a-mail")
 
         # 5. Disabling routing.inherit_scope keeps omitted /<scope> unscoped
         self.run_amail("config", "set", "routing.inherit_scope", "false")
-        self.run_amail("config", "set", "routing.inherit_host", "false")
+        self.run_amail("config", "set", "routing.inherit_ui", "false")
         no_scope = json.loads(
             self.run_amail(
                 "send",
                 "--from",
-                "antigravity/a-mail",
+                "gemini.antigravity/a-mail",
                 "--to",
                 "claude",
                 "--subject",
@@ -2054,7 +2151,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertEqual(no_scope["to"], "claude")
 
-        # 6. hook-check auto-disambiguates bare provider when running inside T3 Code
+        # 6. hook-check auto-disambiguates bare harness when running inside T3 Code (with strict UI)
         repo_dir = Path(self._tmpdir.name) / "a-mail"
         (repo_dir / ".git").mkdir(parents=True)
         clean_env = {
@@ -2065,6 +2162,7 @@ class TestAmailCLI(unittest.TestCase):
             )
         }
         clean_env["AMAIL_HOME"] = str(self.home)
+        clean_env["AMAIL_NO_PROC_DETECT"] = "1"
         clean_env["T3CODE_PROJECT_ROOT"] = str(repo_dir)
         hook_proc = subprocess.run(
             [sys.executable, str(AMAIL_BIN), "hook-check", "claude", "--format", "claude"],
@@ -2076,14 +2174,14 @@ class TestAmailCLI(unittest.TestCase):
         )
         hook_out = json.loads(hook_proc.stdout)
         ctx = hook_out["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("t3code.claude/a-mail", ctx)
+        self.assertIn("t3.claude/a-mail", ctx)
         self.assertIn("t3-inherited-opus", ctx)
         self.assertNotIn("bare-claude-ping", ctx)
 
         # 7. Invalid config key/value returns non-zero cleanly
         bad_key = self.run_amail("config", "set", "routing.bogus", "true", expect_ok=False)
         self.assertNotEqual(bad_key.returncode, 0)
-        bad_val = self.run_amail("config", "set", "routing.inherit_host", "maybe", expect_ok=False)
+        bad_val = self.run_amail("config", "set", "routing.inherit_ui", "maybe", expect_ok=False)
         self.assertNotEqual(bad_val.returncode, 0)
 
 

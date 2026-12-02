@@ -27,7 +27,8 @@
   },
   "routing": {
     "inherit_scope": true,
-    "inherit_host": false,
+    "inherit_ui": false,
+    "receive_unqualified_ui": true,
     "hint_unqualified_inbox": true
   }
 }

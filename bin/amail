@@ -18,13 +18,14 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
 VERSION = "0.2.0"
 
-# Canonical address format: <harness>[.<model>][/<project>][@<node>]
+# Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
+# (Also accepts legacy v0.2.0 <harness>.<model>[/<project>][@<node>].)
 # <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
-# <model> is an optional preference filter within that harness's inbox (like /<project>).
+# <ui> (e.g. gemini, desktop, cli, t3, cursor) scopes mail within inbox/<harness>/.
 HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
 SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
@@ -35,12 +36,12 @@ VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
 
-# Host-wrapper env vars take priority over underlying provider SDK vars and MCP clientInfo
-# so wrappers like T3 Code don't collide with standalone Antigravity / Claude / Codex.
+# Multi-harness UI / control-plane env vars take priority over underlying harness SDK vars
+# and MCP clientInfo so sessions in T3 Code / Cursor / Windsurf / Conductor get their own <ui>. prefix.
 # Patterns ending in '_' match by prefix; others match exact variable names.
-HOST_WRAPPER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("T3CODE_", "t3code"),
-    ("T3_CODE_", "t3code"),
+UI_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("T3CODE_", "t3"),
+    ("T3_CODE_", "t3"),
     ("CONDUCTOR_WORKSPACE_PATH", "conductor"),
     ("CONDUCTOR_ROOT_PATH", "conductor"),
     ("CURSOR_TRACE_ID", "cursor"),
@@ -52,9 +53,9 @@ HOST_WRAPPER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
 )
 
 CLIENT_NAME_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("t3code", "t3code"),
-    ("t3-code", "t3code"),
-    ("t3 code", "t3code"),
+    ("t3code", "t3"),
+    ("t3-code", "t3"),
+    ("t3 code", "t3"),
     ("conductor", "conductor"),
     ("cursor", "cursor"),
     ("windsurf", "windsurf"),
@@ -81,11 +82,19 @@ PROVIDER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
 # regardless of which underlying provider is active, so they should not infer provider under a wrapper.
 WRAPPER_AMBIGUOUS_PROVIDER_ENVS = ("CLAUDE_AGENT_SDK_",)
 
-HOST_WRAPPER_NAMES = frozenset({"t3code", "conductor", "cursor", "windsurf", "opencode"})
+CONTROL_PLANE_UIS = frozenset({"t3", "conductor", "cursor", "windsurf", "opencode"})
+UI_NAMES = frozenset({"gemini", "desktop", "cli", "t3", "t3code", "conductor", "cursor", "windsurf", "opencode"})
+
+# Default UI prefix for each harness when running in its own installed app (not inside a control plane)
+DEFAULT_UI_BY_HARNESS: Dict[str, str] = {
+    "antigravity": "gemini",
+    "claude": "cli",
+    "codex": "cli",
+}
 
 PROCESS_ANCESTRY_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("t3 code", "t3code"),
-    ("t3code", "t3code"),
+    ("t3 code", "t3"),
+    ("t3code", "t3"),
     ("conductor", "conductor"),
     ("cursor", "cursor"),
     ("windsurf", "windsurf"),
@@ -108,12 +117,14 @@ DEFAULT_ALIASES: Dict[str, Dict[str, Optional[str]]] = {
     # Harness shorthand aliases
     "agy": {"to": "antigravity", "requested_model": None},
     "cc": {"to": "claude", "requested_model": None},
-    "t3": {"to": "t3code", "requested_model": None},
+    # UI shorthand aliases
+    "t3code": {"to": "t3", "requested_model": None},
 }
 
 DEFAULT_ROUTING: Dict[str, bool] = {
     "inherit_scope": True,
-    "inherit_host": False,
+    "inherit_ui": False,
+    "receive_unqualified_ui": True,
     "hint_unqualified_inbox": True,
 }
 
@@ -127,19 +138,26 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         True,
         "Auto-expand omitted /<scope> on recipients to match sender's project scope.",
     ),
-    "routing.inherit_host": (
+    "routing.inherit_ui": (
         "routing",
-        "inherit_host",
+        "inherit_ui",
         "bool",
         False,
-        "When sending from <host>.<provider>, auto-prepend <host>. to bare recipients (false = explicit 't3.' prefix).",
+        "When sending from <ui>.<harness>, auto-prepend <ui>. to bare recipients (false = explicit 't3.'/'desktop.'/'gemini.' prefix).",
+    ),
+    "routing.receive_unqualified_ui": (
+        "routing",
+        "receive_unqualified_ui",
+        "bool",
+        True,
+        "When checking <ui>.<harness>, include UI-unqualified mail addressed to bare <harness> (false = strict UI-only inbox).",
     ),
     "routing.hint_unqualified_inbox": (
         "routing",
         "hint_unqualified_inbox",
         "bool",
         True,
-        "When checking <host>.<provider>, print a hint if unread mail is waiting in standalone <provider>.",
+        "When receive_unqualified_ui=false, print a hint if unread mail is waiting in bare <harness>.",
     ),
     "coda.enabled": (
         "coda",
@@ -303,24 +321,55 @@ def address_for_filename(address: str) -> str:
     return address.replace("/", "~")
 
 
-def agent_harness(address: Any) -> str:
-    """Return the inbox-owning <harness> from '<harness>[.<model>][/<scope>][@<node>]'."""
+def resolve_agent_routing(
+    address: Any,
+    registered_agents: Optional[Collection[str]] = None,
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Resolve an address into (inbox_harness, ui, legacy_model).
+
+    Supports:
+      - '<ui>.<harness>[/<scope>][@<node>]' (canonical, e.g. 'gemini.antigravity', 'desktop.claude', 't3.claude'):
+          -> (harness, ui, None)
+      - '<harness>.<model>[/<scope>][@<node>]' (legacy v0.2.0, e.g. 'claude.fable-5-2'):
+          -> (harness, None, model)
+      - '<harness>[/<scope>][@<node>]' (UI-unqualified, e.g. 'claude', 'antigravity'):
+          -> (harness, None, None)
+    """
     text = str(address or "").strip().lower()
     agent_part = text.split("@", 1)[0].split("/", 1)[0]
-    return agent_part.split(".", 1)[0]
+    if "." not in agent_part:
+        return agent_part, None, None
+    left, right = agent_part.split(".", 1)
+    if not right:
+        return left, None, None
+    known_harnesses = set(DEFAULT_AGENTS)
+    if registered_agents:
+        known_harnesses.update(str(a).strip().lower() for a in registered_agents)
+    if right in known_harnesses and (left in UI_NAMES or left not in known_harnesses):
+        return right, left, None
+    return left, None, right
 
 
-def agent_model(address: Any) -> Optional[str]:
-    """Return the optional <model> qualifier from '<harness>[.<model>][/<scope>][@<node>]'."""
-    text = str(address or "").strip().lower()
-    agent_part = text.split("@", 1)[0].split("/", 1)[0]
-    if "." in agent_part:
-        return agent_part.split(".", 1)[1] or None
-    return None
+def agent_harness(address: Any, registered_agents: Optional[Collection[str]] = None) -> str:
+    """Return the inbox-owning <harness> from '[<ui>.]<harness>[/<scope>][@<node>]'."""
+    harness, _, _ = resolve_agent_routing(address, registered_agents=registered_agents)
+    return harness
 
 
-def bare_agent(address: Any) -> str:
-    return agent_harness(address)
+def agent_ui(address: Any, registered_agents: Optional[Collection[str]] = None) -> Optional[str]:
+    """Return the optional <ui> prefix from '<ui>.<harness>[/<scope>][@<node>]'."""
+    _, ui, _ = resolve_agent_routing(address, registered_agents=registered_agents)
+    return ui
+
+
+def agent_model(address: Any, registered_agents: Optional[Collection[str]] = None) -> Optional[str]:
+    """Return the optional legacy <model> qualifier from '<harness>.<model>[/<scope>][@<node>]'."""
+    _, _, model = resolve_agent_routing(address, registered_agents=registered_agents)
+    return model
+
+
+def bare_agent(address: Any, registered_agents: Optional[Collection[str]] = None) -> str:
+    return agent_harness(address, registered_agents=registered_agents)
 
 
 def address_scope(address: Any) -> Optional[str]:
@@ -335,12 +384,21 @@ def matches_address_filter(
     target_harness: str,
     target_model: Optional[str] = None,
     target_scope: Optional[str] = None,
+    target_ui: Optional[str] = None,
+    registered_agents: Optional[Collection[str]] = None,
+    include_unqualified_ui: bool = True,
 ) -> bool:
-    """Match an address against <harness>[.<model>][/<scope>] using scope-like semantics."""
-    if agent_harness(address) != target_harness:
+    """Match an address against [<ui>.]<harness>[.<model>][/<scope>] using scope-like semantics."""
+    msg_harness, msg_ui, msg_model = resolve_agent_routing(address, registered_agents=registered_agents)
+    if msg_harness != target_harness:
         return False
+    if target_ui:
+        if msg_ui is None:
+            if not include_unqualified_ui:
+                return False
+        elif msg_ui != target_ui:
+            return False
     if target_model:
-        msg_model = agent_model(address)
         if msg_model is not None and msg_model != target_model:
             return False
     if target_scope:
@@ -354,10 +412,19 @@ def matches_inbox_filter(
     meta: Dict[str, Any],
     target_scope: Optional[str],
     target_model: Optional[str] = None,
+    target_ui: Optional[str] = None,
+    registered_agents: Optional[Collection[str]] = None,
+    include_unqualified_ui: bool = True,
 ) -> bool:
-    """When checking '<harness>[.<model>][/<scope>]', include unqualified + matching model/scope."""
+    """When checking '[<ui>.]<harness>[/<scope>]', match UI (optionally including bare harness), model, and scope."""
+    _, msg_ui, msg_model = resolve_agent_routing(meta.get("to"), registered_agents=registered_agents)
+    if target_ui:
+        if msg_ui is None:
+            if not include_unqualified_ui:
+                return False
+        elif msg_ui != target_ui:
+            return False
     if target_model:
-        msg_model = agent_model(meta.get("to"))
         if msg_model is not None and msg_model != target_model:
             return False
     if target_scope:
@@ -412,17 +479,19 @@ def resolve_recipient_alias(
     to_node: Optional[str],
     cfg: Dict[str, Any],
 ) -> Tuple[str, Optional[str], Optional[str], Optional[str]]:
-    """Expand model/harness aliases in recipient address.
+    """Expand model, harness, and UI aliases in recipient address.
 
     Supports:
       - Direct alias: 'opus' -> ('claude', None, None, 'Opus')
-      - Alias with scope/node: 'opus/izakaya@gpu-box' -> ('claude', 'izakaya', 'gpu-box', 'Opus')
-      - Dotted host + alias: 't3.agy' -> ('t3code.antigravity', ...), 't3.opus' -> ('t3code.claude', ..., 'Opus')
+      - Alias with scope/node: 'opus/my-repo@gpu-box' -> ('claude', 'my-repo', 'gpu-box', 'Opus')
+      - Dotted <ui>.<alias>: 't3.agy' -> ('t3.antigravity', ...), 't3.opus' -> ('t3.claude', ..., 'Opus'),
+        'desktop.opus' -> ('desktop.claude', ..., 'Opus'), 'gemini.agy' -> ('gemini.antigravity', ...),
+        't3code.agy' -> ('t3.antigravity', ...)
     """
     aliases = load_aliases(cfg)
     requested_model: Optional[str] = None
 
-    # 1. Exact agent-level alias match (e.g. 'opus', 'agy', 't3', or custom 't3.opus')
+    # 1. Exact agent-level alias match (e.g. 'opus', 'agy', 't3code', or custom 't3.opus')
     direct = aliases.get(to_agent)
     if direct:
         target_agent, alias_scope, alias_node = parse_address(str(direct["to"]), field="alias target")
@@ -434,25 +503,27 @@ def resolve_recipient_alias(
             requested_model,
         )
 
-    # 2. Dotted <host>.<qualifier> where either side is an alias (e.g. 't3.agy', 't3.opus', 't3code.opus')
+    # 2. Dotted <ui>.<harness|model> where UI may be a UI shorthand (e.g. 't3code' -> 't3')
+    #    and right side may be a harness/model alias (e.g. 'agy' -> 'antigravity', 'opus' -> 'claude').
     if "." in to_agent:
-        h_raw, q_raw = to_agent.split(".", 1)
-        new_h = h_raw
+        ui_raw, q_raw = to_agent.split(".", 1)
+        new_ui = ui_raw
         new_q = q_raw
-        h_alias = aliases.get(h_raw)
-        if h_alias:
-            h_target, _, _ = parse_address(str(h_alias["to"]), field="alias target")
-            if "." not in h_target:
-                new_h = h_target
+        ui_alias = aliases.get(ui_raw)
+        if ui_alias and not ui_alias.get("requested_model"):
+            ui_target, _, _ = parse_address(str(ui_alias["to"]), field="alias target")
+            if "." not in ui_target and (ui_target in UI_NAMES or ui_raw not in UI_NAMES):
+                new_ui = ui_target
         q_alias = aliases.get(q_raw)
         if q_alias:
             q_target, alias_scope, alias_node = parse_address(str(q_alias["to"]), field="alias target")
-            new_q = q_target
-            requested_model = q_alias.get("requested_model")
-            to_scope = to_scope or alias_scope
-            to_node = to_node or alias_node
-        if new_h != h_raw or new_q != q_raw:
-            rebuilt = validate_agent_name(f"{new_h}.{new_q}", field="to")
+            if "." not in q_target:
+                new_q = q_target
+                requested_model = q_alias.get("requested_model")
+                to_scope = to_scope or alias_scope
+                to_node = to_node or alias_node
+        if new_ui != ui_raw or new_q != q_raw:
+            rebuilt = validate_agent_name(f"{new_ui}.{new_q}", field="to")
             return rebuilt, to_scope, to_node, requested_model
 
     return to_agent, to_scope, to_node, None
@@ -482,26 +553,40 @@ def collect_unqualified_inbox_hints(
     home: Path,
     cfg: Dict[str, Any],
     harness: str,
-    model: Optional[str],
+    ui: Optional[str],
     scope: Optional[str],
 ) -> List[Dict[str, Any]]:
-    """When checking '<host>.<provider>[/<scope>]', check if bare '<provider>[/<scope>]' also has unread mail."""
+    """When receive_unqualified_ui=false and checking '<ui>.<harness>[/<scope>]',
+    surface a hint if unread UI-unqualified mail is waiting for bare '<harness>[/<scope>]'."""
     routing = load_routing_config(cfg)
-    if not routing["hint_unqualified_inbox"]:
+    if routing["receive_unqualified_ui"] or not routing["hint_unqualified_inbox"]:
         return []
-    if harness not in HOST_WRAPPER_NAMES or not model:
+    if not ui:
         return []
-    if "." in model or not HARNESS_NAME_RE.match(model):
+    registered = set((cfg.get("agents") or {}).keys())
+    files = iter_state_files(home, state="inbox", agent=harness)
+    unqualified_threads: List[str] = []
+    for _, path in files:
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        _, msg_ui, msg_model = resolve_agent_routing(meta.get("to"), registered_agents=registered)
+        if msg_ui is not None or msg_model is not None:
+            continue
+        if scope:
+            msg_scope = address_scope(meta.get("to"))
+            if msg_scope is not None and msg_scope != scope:
+                continue
+        unqualified_threads.append(str(meta.get("thread_name") or meta.get("id") or path.stem))
+    if not unqualified_threads:
         return []
-    fallback_rows = _collect_unread_headers(home, model, scope=scope, model=None)
-    if not fallback_rows:
-        return []
-    fallback_addr = format_address(model, scope)
+    fallback_addr = format_address(harness, scope)
     return [
         {
             "agent": fallback_addr,
-            "count": len(fallback_rows),
-            "threads": [r.get("thread_name") or r["id"] for r in fallback_rows[:5]],
+            "count": len(unqualified_threads),
+            "threads": unqualified_threads[:5],
         }
     ]
 
@@ -815,9 +900,14 @@ def get_undeliverable_for_sender(
     scope: Optional[str] = None,
     acknowledge: bool = False,
     model: Optional[str] = None,
+    ui: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    harness = agent_harness(agent)
-    target_model = model if model is not None else agent_model(agent)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
+    routing = load_routing_config(cfg)
+    harness, parsed_ui, parsed_model = resolve_agent_routing(agent, registered_agents=registered)
+    target_ui = ui if ui is not None else parsed_ui
+    target_model = model if model is not None else parsed_model
     table = load_undeliverable(home)
     matched: List[Dict[str, Any]] = []
     changed = False
@@ -825,7 +915,15 @@ def get_undeliverable_for_sender(
         if not isinstance(entry, dict) or entry.get("acknowledged"):
             continue
         sender_raw = str(entry.get("from") or "")
-        if not matches_address_filter(sender_raw, harness, target_model=target_model, target_scope=scope):
+        if not matches_address_filter(
+            sender_raw,
+            harness,
+            target_model=target_model,
+            target_scope=scope,
+            target_ui=target_ui,
+            registered_agents=registered,
+            include_unqualified_ui=routing["receive_unqualified_ui"],
+        ):
             continue
         matched.append(dict(entry))
         if acknowledge:
@@ -1117,13 +1215,17 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
+    routing = load_routing_config(cfg)
     agent: Optional[str] = None
     harness: Optional[str] = None
+    ui: Optional[str] = None
     model: Optional[str] = None
     scope: Optional[str] = None
     if args.agent:
         agent, scope, _ = parse_address(args.agent, field="agent")
-        harness, model = split_agent_model(agent, field="agent")
+        harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     state = args.state
 
     files = iter_state_files(home, state=state, agent=harness)
@@ -1136,12 +1238,35 @@ def cmd_list(args: argparse.Namespace) -> int:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if state == "inbox" and not matches_inbox_filter(meta, scope, target_model=model):
+        if state == "inbox" and not matches_inbox_filter(
+            meta,
+            scope,
+            target_model=model,
+            target_ui=ui,
+            registered_agents=registered,
+            include_unqualified_ui=routing["receive_unqualified_ui"],
+        ):
             continue
         if harness and state != "inbox":
-            # Filter outbox/processing/archive by recipient or sender matching harness (and model/scope if given)
-            to_match = matches_address_filter(meta.get("to"), harness, target_model=model, target_scope=scope)
-            from_match = matches_address_filter(meta.get("from"), harness, target_model=model, target_scope=scope)
+            # Filter outbox/processing/archive by recipient or sender matching harness (and ui/model/scope if given)
+            to_match = matches_address_filter(
+                meta.get("to"),
+                harness,
+                target_model=model,
+                target_scope=scope,
+                target_ui=ui,
+                registered_agents=registered,
+                include_unqualified_ui=routing["receive_unqualified_ui"],
+            )
+            from_match = matches_address_filter(
+                meta.get("from"),
+                harness,
+                target_model=model,
+                target_scope=scope,
+                target_ui=ui,
+                registered_agents=registered,
+                include_unqualified_ui=routing["receive_unqualified_ui"],
+            )
             if not (to_match or from_match):
                 continue
         created_dt = parse_created_at(meta, path)
@@ -1315,20 +1440,21 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             to_agent, to_scope, to_node, cfg
         )
     routing = load_routing_config(cfg)
-    # Optional host inheritance (off by default: explicit 't3.' prefix).
-    # When routing.inherit_host=true, sending from '<host>.<provider>' to a bare provider
-    # inherits '<host>.', unless --standalone or inherited reply.
-    sender_harness, sender_sub = split_agent_model(sender_agent, field="from")
+    registered = set((cfg.get("agents") or {}).keys())
+    # Optional UI inheritance (off by default: explicit 't3.' / 'desktop.' / 'gemini.' prefix).
+    # When routing.inherit_ui=true, sending from '<ui>.<harness>' to a bare harness
+    # inherits '<ui>.', unless --any-ui / --standalone or inherited reply.
+    _, sender_ui, _ = resolve_agent_routing(sender_agent, registered_agents=registered)
+    skip_ui_inherit = bool(getattr(args, "any_ui", False) or getattr(args, "standalone", False))
     if (
-        routing["inherit_host"]
+        routing["inherit_ui"]
         and not inherited_reply_to
-        and not getattr(args, "standalone", False)
-        and sender_harness in HOST_WRAPPER_NAMES
-        and sender_sub is not None
+        and not skip_ui_inherit
+        and sender_ui is not None
         and "." not in to_agent
-        and to_agent not in HOST_WRAPPER_NAMES
+        and to_agent not in UI_NAMES
     ):
-        to_agent = validate_agent_name(f"{sender_harness}.{to_agent}", field="to")
+        to_agent = validate_agent_name(f"{sender_ui}.{to_agent}", field="to")
     # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (when routing.inherit_scope=true,
     # unless --broadcast or inherited reply).
     if (
@@ -1461,7 +1587,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         dest_dir = home / "outbox" / str(to_node)
         delivery = "outbox"
     else:
-        dest_dir = home / "inbox" / agent_harness(to_agent)
+        dest_dir = home / "inbox" / agent_harness(to_agent, registered_agents=registered)
         delivery = "local"
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1524,8 +1650,11 @@ def cmd_send(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     """List and read unread inbox messages in a single command (replaces list + N*read)."""
     home = get_amail_home(args.home)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
+    routing = load_routing_config(cfg)
     agent, scope, _ = parse_address(args.agent, field="agent")
-    harness, model = split_agent_model(agent, field="agent")
+    harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     display_addr = format_address(agent, scope)
     files = iter_state_files(home, state="inbox", agent=harness)
     origins = load_origins(home)
@@ -1537,7 +1666,14 @@ def cmd_check(args: argparse.Namespace) -> int:
             meta, body = parse_message_file(path)
         except AmailError:
             continue
-        if not matches_inbox_filter(meta, scope, target_model=model):
+        if not matches_inbox_filter(
+            meta,
+            scope,
+            target_model=model,
+            target_ui=ui,
+            registered_agents=registered,
+            include_unqualified_ui=routing["receive_unqualified_ui"],
+        ):
             continue
         created_dt = parse_created_at(meta, path)
         entries.append(
@@ -1556,9 +1692,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     for e in entries:
         e.pop("_sort_ts", None)
 
-    cfg = load_config(home)
-    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=True)
-    also_unread = collect_unqualified_inbox_hints(home, cfg, harness, model, scope)
+    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
+    also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -1788,8 +1923,8 @@ def cmd_receive(args: argparse.Namespace) -> int:
                 f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
             )
 
-    to_harness, _ = split_agent_model(to_agent, field="to")
     registered_agents = set((cfg.get("agents") or {}).keys())
+    to_harness, _, _ = resolve_agent_routing(to_agent, registered_agents=registered_agents)
     if not args.allow_unregistered and to_harness not in registered_agents:
         raise AmailError(
             f"Inbound message addressed to unregistered agent harness {to_harness!r}. "
@@ -2191,9 +2326,14 @@ def _collect_unread_headers(
     agent: str,
     scope: Optional[str] = None,
     model: Optional[str] = None,
+    ui: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    harness = agent_harness(agent)
-    target_model = model if model is not None else agent_model(agent)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
+    routing = load_routing_config(cfg)
+    harness, parsed_ui, parsed_model = resolve_agent_routing(agent, registered_agents=registered)
+    target_ui = ui if ui is not None else parsed_ui
+    target_model = model if model is not None else parsed_model
     files = iter_state_files(home, state="inbox", agent=harness)
     origins = load_origins(home)
     current = now_local()
@@ -2203,7 +2343,14 @@ def _collect_unread_headers(
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if not matches_inbox_filter(meta, scope, target_model=target_model):
+        if not matches_inbox_filter(
+            meta,
+            scope,
+            target_model=target_model,
+            target_ui=target_ui,
+            registered_agents=registered,
+            include_unqualified_ui=routing["receive_unqualified_ui"],
+        ):
             continue
         created_dt = parse_created_at(meta, path)
         msg_id = str(meta.get("id") or path.stem)
@@ -2230,10 +2377,12 @@ def _collect_unread_headers(
 def cmd_count(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     if args.agent:
+        cfg = load_config(home)
+        registered = set((cfg.get("agents") or {}).keys())
         agent, scope, _ = parse_address(args.agent, field="agent")
-        harness, model = split_agent_model(agent, field="agent")
+        harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
         display_addr: Optional[str] = format_address(agent, scope)
-        count = len(_collect_unread_headers(home, harness, scope=scope, model=model))
+        count = len(_collect_unread_headers(home, harness, scope=scope, model=model, ui=ui))
     else:
         display_addr = None
         count = len(iter_state_files(home, state="inbox", agent=None))
@@ -2254,18 +2403,20 @@ def cmd_count(args: argparse.Namespace) -> int:
 def cmd_hook_check(args: argparse.Namespace) -> int:
     """Emit a passive, header-only unread-mail poke formatted for a harness lifecycle hook."""
     home = get_amail_home(args.home)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
     raw_agent = args.agent
-    # If configured for a bare provider (e.g. 'claude' or 'antigravity'), auto-disambiguate
-    # when running inside a control-plane host wrapper (e.g. T3 Code -> 't3code.claude/<repo>').
+    # If configured for a bare harness (e.g. 'claude' or 'antigravity'), auto-disambiguate
+    # with the detected UI + project scope (e.g. 't3.claude/a-mail', 'gemini.antigravity/a-mail').
     if "." not in raw_agent and "/" not in raw_agent and "@" not in raw_agent:
         detected = detect_session_identity(home, provider=raw_agent)
-        if detected.get("host") and detected.get("address"):
+        if detected.get("ui") and detected.get("address"):
             raw_agent = str(detected["address"])
     agent, scope, _ = parse_address(raw_agent, field="agent")
-    harness, model = split_agent_model(agent, field="agent")
+    harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     display_addr = format_address(agent, scope)
-    rows = _collect_unread_headers(home, harness, scope=scope, model=model)
-    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=False)
+    rows = _collect_unread_headers(home, harness, scope=scope, model=model, ui=ui)
+    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=False)
     fmt = args.format
 
     if not rows and not undeliverable:
@@ -2288,7 +2439,8 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             pri_tag = f" [{r['priority']}]" if r["priority"] in ("high", "urgent") else ""
             via_tag = f" [via {r['via']}]" if r.get("via") else ""
             tname = r.get("thread_name") or r["id"]
-            to_tag = f" -> {r['to']}" if (address_scope(r.get("to")) or agent_model(r.get("to"))) else ""
+            _, r_ui, r_model = resolve_agent_routing(r.get("to"), registered_agents=registered)
+            to_tag = f" -> {r['to']}" if (address_scope(r.get("to")) or r_ui or r_model) else ""
             previews.append(f"[{tname}] ({r['id']}) from {r['from']}{to_tag}{via_tag}{pri_tag}: \"{subj}\"")
             md_items.append(f"`{tname}` from `{r['from']}`{to_tag}{via_tag}{pri_tag}: *{subj}*")
         if count > 5:
@@ -2384,6 +2536,30 @@ def _match_env_patterns(
     return None, None
 
 
+def _detect_desktop_ui(
+    env: Mapping[str, str],
+    client_name: str = "",
+) -> Tuple[Optional[str], Optional[str]]:
+    """Detect native Desktop app UI signals (e.g. Claude Desktop, Codex Desktop)."""
+    entrypoint = str(env.get("CLAUDE_CODE_ENTRYPOINT", "")).strip().lower()
+    if "desktop" in entrypoint:
+        return "desktop", "env:CLAUDE_CODE_ENTRYPOINT"
+    for key in ("CLAUDE_DESKTOP", "CODEX_APP", "CODEX_DESKTOP"):
+        if str(env.get(key, "")).strip():
+            return "desktop", f"env:{key}"
+    for key, val in env.items():
+        if key.startswith(("CLAUDE_DESKTOP_", "CODEX_DESKTOP_")) and str(val).strip():
+            return "desktop", f"env:{key}"
+    lower_client = client_name.strip().lower()
+    if lower_client and (
+        "desktop" in lower_client
+        or lower_client == "claude-ai"
+        or "claude-ai" in lower_client
+    ):
+        return "desktop", f"clientInfo:{client_name}"
+    return None, None
+
+
 def _detect_agent_from_process_ancestry(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
     if os.name == "nt" or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
         return None, None
@@ -2416,6 +2592,8 @@ def _detect_agent_from_process_ancestry(env: Mapping[str, str]) -> Tuple[Optiona
             break
         comm = parts[1].strip()
         lower_comm = comm.lower()
+        if "claude.app" in lower_comm or "claude desktop" in lower_comm or "codex.app" in lower_comm:
+            return "desktop", f"proc:{Path(comm).name}"
         for needle, agent_id in PROCESS_ANCESTRY_PATTERNS:
             if needle in lower_comm:
                 return agent_id, f"proc:{Path(comm).name}"
@@ -2468,7 +2646,7 @@ def detect_project_scope(
             except AmailError:
                 pass
 
-    # 3. Host wrapper project root env var (e.g. T3CODE_PROJECT_ROOT)
+    # 3. Control-plane project root env var (e.g. T3CODE_PROJECT_ROOT)
     if not start_dir:
         for key in ("T3CODE_PROJECT_ROOT", "CONDUCTOR_WORKSPACE_PATH"):
             raw_root = str(environ.get(key, "")).strip()
@@ -2493,37 +2671,46 @@ def detect_session_identity(
     home: Path,
     client_name: str = "",
     provider: Optional[str] = None,
+    ui: Optional[str] = None,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve this session's canonical <harness>[.<provider>][/<scope>] without collisions.
+    """Resolve this session's canonical <ui>.<harness>[/<scope>] without collisions.
+
+    Examples:
+      - Antigravity IDE / Gemini app -> 'gemini.antigravity/a-mail'
+      - Claude Desktop               -> 'desktop.claude/a-mail'
+      - Claude Code CLI              -> 'cli.claude/a-mail'
+      - T3 Code + Claude             -> 't3.claude/a-mail'
+      - T3 Code + Antigravity        -> 't3.antigravity/a-mail'
 
     Precedence:
-      1. AMAIL_AGENT (explicit user override)
-      2. Compose detected host wrapper (e.g. t3code from T3CODE_* / parent process)
-         with detected or explicit provider (e.g. antigravity, claude, codex)
-         -> 't3code.antigravity/a-mail', 't3code.claude/a-mail', etc.
-      3. Standalone provider (from --provider, MCP clientInfo, provider env vars, or process)
-         -> 'antigravity/a-mail', 'claude/a-mail', 'codex/a-mail'
-      4. AMAIL_DEFAULT_AGENT (soft fallback from harness MCP configs)
+      1. AMAIL_AGENT (explicit user override, used verbatim)
+      2. Compose detected UI (--ui / AMAIL_UI / T3CODE_* / Desktop / parent process / default UI for harness)
+         with detected harness (--provider / MCP clientInfo / harness env / AMAIL_DEFAULT_AGENT)
     """
     environ = env if env is not None else os.environ
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
     agent: Optional[str] = None
     scope: Optional[str] = None
     agent_source: Optional[str] = None
     scope_source: Optional[str] = None
-    host_wrapper: Optional[str] = None
-    wrapper_src: Optional[str] = None
-    detected_provider: Optional[str] = None
-    provider_src: Optional[str] = None
+    detected_ui: Optional[str] = None
+    ui_src: Optional[str] = None
+    detected_harness: Optional[str] = None
+    harness_src: Optional[str] = None
 
-    # 1. Explicit user override
+    # 1. Explicit user override (used verbatim)
     env_agent = str(environ.get("AMAIL_AGENT", "")).strip()
     if env_agent:
         try:
             a, s, _ = parse_address(env_agent, field="AMAIL_AGENT")
             agent = a
             agent_source = "env:AMAIL_AGENT"
+            h_parsed, u_parsed, _ = resolve_agent_routing(a, registered_agents=registered)
+            detected_harness = h_parsed
+            detected_ui = u_parsed
             if s:
                 scope = s
                 scope_source = "env:AMAIL_AGENT"
@@ -2531,71 +2718,108 @@ def detect_session_identity(
             pass
 
     if not agent:
-        # 2a. Detect host wrapper (control plane like T3 Code, Cursor, Windsurf, Conductor)
-        host_wrapper, wrapper_src = _match_env_patterns(environ, HOST_WRAPPER_ENV_PATTERNS)
+        # 2a. Detect UI (--ui / AMAIL_UI -> control-plane env -> MCP clientInfo -> desktop signals)
+        if ui and ui.strip():
+            detected_ui = validate_harness_name(ui, field="ui")
+            ui_src = "arg:ui"
+        else:
+            env_ui = str(environ.get("AMAIL_UI", "")).strip()
+            if env_ui:
+                try:
+                    detected_ui = validate_harness_name(env_ui, field="AMAIL_UI")
+                    ui_src = "env:AMAIL_UI"
+                except AmailError:
+                    pass
+
+        if not detected_ui:
+            detected_ui, ui_src = _match_env_patterns(environ, UI_ENV_PATTERNS)
 
         mapped_client = map_client_name_to_agent(client_name) if client_name else None
-        if not host_wrapper and mapped_client in HOST_WRAPPER_NAMES:
-            host_wrapper = mapped_client
-            wrapper_src = f"clientInfo:{client_name}"
+        if not detected_ui and mapped_client in CONTROL_PLANE_UIS:
+            detected_ui = mapped_client
+            ui_src = f"clientInfo:{client_name}"
 
-        # 2b. Detect underlying provider (--provider -> MCP clientInfo -> provider env)
+        if not detected_ui:
+            desk_ui, desk_src = _detect_desktop_ui(environ, client_name=client_name)
+            if desk_ui:
+                detected_ui = desk_ui
+                ui_src = desk_src
+
+        # 2b. Detect underlying harness (--provider -> MCP clientInfo -> harness env)
         if provider and provider.strip():
-            detected_provider = validate_harness_name(provider, field="provider")
-            provider_src = "arg:provider"
-        elif mapped_client and mapped_client not in HOST_WRAPPER_NAMES:
-            detected_provider = mapped_client
-            provider_src = f"clientInfo:{client_name}"
+            detected_harness = validate_harness_name(provider, field="provider")
+            harness_src = "arg:provider"
+        elif mapped_client and mapped_client not in CONTROL_PLANE_UIS:
+            detected_harness = mapped_client
+            harness_src = f"clientInfo:{client_name}"
         else:
             env_patterns = (
                 tuple(
                     p for p in PROVIDER_ENV_PATTERNS
                     if p[0] not in WRAPPER_AMBIGUOUS_PROVIDER_ENVS
                 )
-                if host_wrapper
+                if detected_ui in CONTROL_PLANE_UIS
                 else PROVIDER_ENV_PATTERNS
             )
             prov_agent, prov_src = _match_env_patterns(environ, env_patterns)
             if prov_agent:
-                detected_provider = prov_agent
-                provider_src = prov_src
+                detected_harness = prov_agent
+                harness_src = prov_src
 
         # 2c. Parent process ancestry fallback (POSIX):
-        #     - detects wrapper even when --provider is passed (e.g. T3 Code without env)
+        #     - detects control-plane UI or Desktop app even when --provider is passed
         #     - or detects standalone harness when nothing else matched
-        if not host_wrapper:
+        if not detected_ui or not detected_harness:
             proc_agent, proc_src = _detect_agent_from_process_ancestry(environ)
-            if proc_agent in HOST_WRAPPER_NAMES:
-                host_wrapper = proc_agent
-                wrapper_src = proc_src
-            elif proc_agent and not detected_provider:
-                detected_provider = proc_agent
-                provider_src = proc_src
+            if not detected_ui and proc_agent in (CONTROL_PLANE_UIS | {"desktop"}):
+                detected_ui = proc_agent
+                ui_src = proc_src
+            elif proc_agent and proc_agent not in (CONTROL_PLANE_UIS | {"desktop"}) and not detected_harness:
+                detected_harness = proc_agent
+                harness_src = proc_src
 
-        # 2d. Compose <wrapper>.<provider> when wrapped, else standalone <wrapper> or <provider>
-        if host_wrapper and detected_provider and detected_provider != host_wrapper:
-            agent = f"{host_wrapper}.{detected_provider}"
-            agent_source = f"{wrapper_src}+{provider_src}"
-        elif host_wrapper:
-            agent = host_wrapper
-            agent_source = wrapper_src
-        elif detected_provider:
-            agent = detected_provider
-            agent_source = provider_src
+        # 2d. Soft default harness from MCP config (yields to any explicit or detected harness)
+        if not detected_harness:
+            default_agent = str(environ.get("AMAIL_DEFAULT_AGENT", "")).strip()
+            if default_agent:
+                try:
+                    a, s, _ = parse_address(default_agent, field="AMAIL_DEFAULT_AGENT")
+                    if "." in a and not detected_ui:
+                        # Respect already-qualified default agent (e.g. 'desktop.claude')
+                        h_def, u_def, _ = resolve_agent_routing(a, registered_agents=registered)
+                        detected_harness = h_def
+                        detected_ui = u_def
+                        harness_src = "env:AMAIL_DEFAULT_AGENT"
+                        ui_src = "env:AMAIL_DEFAULT_AGENT"
+                    else:
+                        detected_harness = a
+                        harness_src = "env:AMAIL_DEFAULT_AGENT"
+                    if s and not scope:
+                        scope = s
+                        scope_source = "env:AMAIL_DEFAULT_AGENT"
+                except AmailError:
+                    pass
 
-    # 3. Soft default from harness MCP config (yields to any explicit or detected client/wrapper)
-    if not agent:
-        default_agent = str(environ.get("AMAIL_DEFAULT_AGENT", "")).strip()
-        if default_agent:
-            try:
-                a, s, _ = parse_address(default_agent, field="AMAIL_DEFAULT_AGENT")
-                agent = a
-                agent_source = "env:AMAIL_DEFAULT_AGENT"
-                if s and not scope:
-                    scope = s
-                    scope_source = "env:AMAIL_DEFAULT_AGENT"
-            except AmailError:
-                pass
+        # 2e. Assign default UI prefix for installed native apps (e.g. antigravity -> gemini, claude -> cli)
+        if detected_harness and not detected_ui:
+            default_ui = DEFAULT_UI_BY_HARNESS.get(detected_harness)
+            if default_ui:
+                detected_ui = default_ui
+                ui_src = f"default_ui:{default_ui}"
+
+        # 2f. Compose <ui>.<harness>
+        if detected_ui and detected_harness and detected_ui != detected_harness:
+            agent = f"{detected_ui}.{detected_harness}"
+            if ui_src == harness_src:
+                agent_source = ui_src
+            else:
+                agent_source = f"{ui_src}+{harness_src}"
+        elif detected_harness:
+            agent = detected_harness
+            agent_source = harness_src
+        elif detected_ui:
+            agent = detected_ui
+            agent_source = ui_src
 
     env_scope = str(environ.get("AMAIL_SCOPE", "")).strip()
     if not scope and env_scope:
@@ -2611,14 +2835,13 @@ def detect_session_identity(
             scope = detected_scope
             scope_source = detected_src
 
-    cfg = load_config(home)
     node = get_local_node(cfg)
     address = format_address(agent, scope) if agent else None
     return {
         "address": address,
         "agent": agent,
-        "host": host_wrapper,
-        "provider": detected_provider,
+        "ui": detected_ui,
+        "harness": detected_harness,
         "scope": scope,
         "node": node,
         "sources": {
@@ -2630,9 +2853,14 @@ def detect_session_identity(
 
 
 def cmd_whoami(args: argparse.Namespace) -> int:
-    """Print this session's auto-detected <agent>[/<scope>] identity."""
+    """Print this session's auto-detected <ui>.<harness>[/<scope>] identity."""
     home = get_amail_home(args.home)
-    info = detect_session_identity(home, provider=args.provider, cwd=args.cwd)
+    info = detect_session_identity(
+        home,
+        provider=args.provider,
+        ui=getattr(args, "ui", None),
+        cwd=args.cwd,
+    )
     if args.json:
         print(json.dumps(info, indent=2))
         return 0
@@ -2708,9 +2936,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep an unscoped --to address unscoped (do not auto-inherit sender's /<scope>).",
     )
     p_send.add_argument(
+        "--any-ui",
         "--standalone",
+        dest="any_ui",
         action="store_true",
-        help="Keep a bare --to recipient standalone (do not inherit sender's <host>. when routing.inherit_host=true).",
+        help="Keep a bare --to recipient UI-unqualified (do not inherit sender's <ui>. when routing.inherit_ui=true).",
     )
     p_send.add_argument(
         "--requested-model",
@@ -2937,12 +3167,19 @@ def build_parser() -> argparse.ArgumentParser:
     # whoami
     p_whoami = subparsers.add_parser(
         "whoami",
-        help="Auto-detect this session's <harness>[.<provider>][/<scope>] identity (for CLI parity with MCP amail_whoami).",
+        help="Auto-detect this session's <ui>.<harness>[/<scope>] identity (for CLI parity with MCP amail_whoami).",
     )
     p_whoami.add_argument(
         "--provider",
+        "--harness",
+        dest="provider",
         default=None,
-        help="Optional underlying harness name (e.g. antigravity, claude, codex); composed as <host>.<provider> inside wrappers like T3 Code.",
+        help="Optional underlying harness name (e.g. antigravity, claude, codex); composed as <ui>.<harness> (e.g. gemini.antigravity, desktop.claude, t3.claude).",
+    )
+    p_whoami.add_argument(
+        "--ui",
+        default=None,
+        help="Optional UI prefix override (e.g. gemini, desktop, cli, t3, cursor).",
     )
     p_whoami.add_argument(
         "--cwd",
