@@ -35,7 +35,7 @@ NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_RSVP = ("yes", "optional", "no")
-VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable")
+VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable", "retracted")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
 
@@ -231,6 +231,7 @@ FRONTMATTER_KEY_ORDER = (
     "archived_at",
     "close_note",
     "rejection_reason",
+    "retraction_reason",
     "undeliverable_reason",
 )
 
@@ -1498,6 +1499,8 @@ def cmd_read(args: argparse.Namespace) -> int:
         print(f"Close-Note:  {meta.get('close_note')}")
     if meta.get("rejection_reason"):
         print(f"Rejection:   {meta.get('rejection_reason')}")
+    if meta.get("retraction_reason"):
+        print(f"Retracted:   {meta.get('retraction_reason')}")
     if meta.get("undeliverable_reason"):
         print(f"Undelivered: {meta.get('undeliverable_reason')}")
 
@@ -2219,6 +2222,8 @@ def _move_core(
             if reason:
                 if resolved_status == "undeliverable":
                     meta["undeliverable_reason"] = reason
+                elif resolved_status == "retracted":
+                    meta["retraction_reason"] = reason
                 else:
                     meta["rejection_reason"] = reason
             if close_note:
@@ -2257,6 +2262,8 @@ def _move_core(
         result["close_note"] = meta["close_note"]
     if meta.get("rejection_reason"):
         result["rejection_reason"] = meta["rejection_reason"]
+    if meta.get("retraction_reason"):
+        result["retraction_reason"] = meta["retraction_reason"]
     return result
 
 
@@ -2315,6 +2322,100 @@ def cmd_close(args: argparse.Namespace) -> int:
         note = result.get("close_note") or result.get("rejection_reason")
         note_str = f" — {note}" if note else ""
         print(f"Closed {tlabel} ({result['id']}, status={result['status']}{note_str}) -> {result['path']}")
+    return 0
+
+
+def _retract_core(
+    home: Path,
+    target: str,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retract (unsend) an unread local inbox message or unsent outbox message.
+
+    Only messages still in inbox/ or outbox/ may be retracted. Atomically claims
+    the source file before archiving with status='retracted' so a message cannot
+    be retracted out from under a receiver that just claimed it into processing/.
+    """
+    cleaned_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    source_state, source_path, meta, body = find_message(home, target)
+    msg_id = str(meta.get("id") or source_path.stem)
+
+    if source_state == "processing":
+        raise AmailError(
+            f"Cannot retract {msg_id}: message is already in processing (claimed by receiver)."
+        )
+    if source_state.startswith("archive"):
+        existing_status = str(meta.get("status") or "archived")
+        raise AmailError(
+            f"Cannot retract {msg_id}: message is already archived (status={existing_status})."
+        )
+    if not (source_state.startswith("inbox") or source_state.startswith("outbox")):
+        raise AmailError(f"Cannot retract {msg_id} from state {source_state!r}.")
+
+    created_dt = parse_created_at(meta, source_path)
+    ym = created_dt.strftime("%Y-%m")
+    dest_dir = home / "archive" / ym
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / source_path.name
+    meta["status"] = "retracted"
+    meta["archived_at"] = format_iso_timestamp(now_local())
+    if cleaned_reason:
+        meta["retraction_reason"] = cleaned_reason
+    updated = render_message(meta, body)
+
+    # Pre-stage the archived file on disk before claiming source_path so the window
+    # between removing source_path and publishing dest_path is a single rename syscall.
+    staged_path = dest_dir / f".retract-dest.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    claim_path = dest_dir / f".retract-claim.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    atomic_write_text(staged_path, updated)
+
+    try:
+        os.replace(source_path, claim_path)
+    except FileNotFoundError as exc:
+        if staged_path.exists():
+            try:
+                staged_path.unlink()
+            except OSError:
+                pass
+        raise AmailError(
+            f"Message {msg_id} was already claimed, forwarded, or moved by another session."
+        ) from exc
+
+    try:
+        os.replace(staged_path, dest_path)
+    finally:
+        for leftover in (staged_path, claim_path):
+            if leftover.exists():
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
+
+    result: Dict[str, Any] = {
+        "id": msg_id,
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "from_state": source_state,
+        "to_state": f"archive/{dest_path.parent.name}",
+        "status": "retracted",
+        "path": str(dest_path),
+    }
+    if cleaned_reason:
+        result["retraction_reason"] = cleaned_reason
+    return result
+
+
+def cmd_retract(args: argparse.Namespace) -> int:
+    """Retract (unsend) an unread inbox or unsent outbox message before the receiver acts on it."""
+    home = get_amail_home(args.home)
+    result = _retract_core(home, args.target, reason=args.reason)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        tlabel = result.get("thread_name") or result["id"]
+        reason = result.get("retraction_reason")
+        reason_str = f" — {reason}" if reason else ""
+        print(f"Retracted {tlabel} ({result['id']} from {result['from_state']}{reason_str}) -> {result['path']}")
     return 0
 
 
@@ -2423,7 +2524,24 @@ def _check_wait_state(
 
     is_archived = bool(target_state and target_state.startswith("archive"))
     archived_status = str((target_meta or {}).get("status") or "completed") if is_archived else None
-    is_closed = bool(is_archived and archived_status != "forwarded")
+    is_retracted = bool(is_archived and archived_status == "retracted")
+    is_closed = bool(is_archived and archived_status not in ("forwarded", "retracted"))
+
+    # Retraction cancels any waiter immediately with event='retracted' (exit code 6),
+    # distinct from receiver completion ('closed') or reply ('replied').
+    if is_retracted and target_meta is not None and target_path is not None:
+        payload: Dict[str, Any] = {
+            "event": "retracted",
+            "target_id": target_id,
+            "thread_id": thread_id,
+            "thread_name": thread_name,
+            "status": "retracted",
+            "archived_at": target_meta.get("archived_at"),
+            "path": str(target_path),
+        }
+        if target_meta.get("retraction_reason"):
+            payload["retraction_reason"] = target_meta["retraction_reason"]
+        return payload
 
     if until == "done":
         if reply_summary is not None:
@@ -2449,6 +2567,8 @@ def _check_wait_state(
                 payload["close_note"] = target_meta["close_note"]
             if target_meta.get("rejection_reason"):
                 payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("retraction_reason"):
+                payload["retraction_reason"] = target_meta["retraction_reason"]
             if target_meta.get("undeliverable_reason"):
                 payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
             return payload
@@ -2467,6 +2587,8 @@ def _check_wait_state(
                 payload["close_note"] = target_meta["close_note"]
             if target_meta.get("rejection_reason"):
                 payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("retraction_reason"):
+                payload["retraction_reason"] = target_meta["retraction_reason"]
             if target_meta.get("undeliverable_reason"):
                 payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
             if reply_summary is not None:
@@ -2494,6 +2616,8 @@ def _check_wait_state(
             }
             if target_meta.get("rejection_reason"):
                 payload["rejection_reason"] = target_meta["rejection_reason"]
+            if target_meta.get("retraction_reason"):
+                payload["retraction_reason"] = target_meta["retraction_reason"]
             if target_meta.get("undeliverable_reason"):
                 payload["undeliverable_reason"] = target_meta["undeliverable_reason"]
             return payload
@@ -2541,6 +2665,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     )
 
     deadline = time.monotonic() + timeout_s
+    missing_strikes = 0
     while True:
         hit = _check_wait_state(
             home,
@@ -2556,11 +2681,21 @@ def cmd_wait(args: argparse.Namespace) -> int:
             until=until,
         )
         if hit is not None:
+            # Debounce transient disappearance during atomic move/retract/close renames
+            # by confirming once after a brief pause before reporting missing/unknown.
+            if hit.get("missing") and missing_strikes == 0:
+                missing_strikes = 1
+                time.sleep(min(0.1, interval_s))
+                continue
             if args.json:
                 print(json.dumps(hit, indent=2))
             else:
                 tlabel = thread_name or target_id
-                if hit["event"] == "replied":
+                if hit["event"] == "retracted":
+                    reason = hit.get("retraction_reason")
+                    reason_part = f" — {reason}" if reason else ""
+                    print(f"Cancelled wait for {tlabel} ({target_id}): retracted{reason_part}", file=sys.stderr)
+                elif hit["event"] == "replied":
                     rep = hit["reply"]
                     rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
                     print(
@@ -2568,12 +2703,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
                         f"\"{rep['subject']}\" (run `amail check` before reading body)"
                     )
                 else:
-                    note = hit.get("close_note") or hit.get("rejection_reason") or hit.get("undeliverable_reason")
+                    note = (
+                        hit.get("close_note")
+                        or hit.get("rejection_reason")
+                        or hit.get("undeliverable_reason")
+                    )
                     if not note and hit.get("missing"):
                         note = "message removed from bus"
                     note_part = f" — {note}" if note else ""
                     print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
-            return 0
+            return 6 if hit["event"] == "retracted" else 0
+        missing_strikes = 0
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -3671,12 +3811,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--json", action="store_true", help="Output JSON.")
     p_close.set_defaults(func=cmd_close)
 
+    # retract / unsend (pull back an unread inbox or unsent outbox message)
+    p_retract = subparsers.add_parser(
+        "retract",
+        aliases=["unsend"],
+        help="Retract (unsend) an unread inbox or unsent outbox message before it is claimed or forwarded.",
+    )
+    p_retract.add_argument("target", help="Message ID or thread_name.")
+    p_retract.add_argument("--reason", help="Optional brief retraction reason stored in frontmatter.")
+    p_retract.add_argument("--json", action="store_true", help="Output JSON.")
+    p_retract.set_defaults(func=cmd_retract)
+
     # wait (passive background condition wait for thread closure or reply)
     p_wait = subparsers.add_parser(
         "wait",
         help=(
             "Passively wait for a sent message/thread to be closed locally or replied to "
-            "(header-only wakeup; cross-node closes without a reply are not observed; exit 5 on timeout)."
+            "(header-only wakeup; cross-node closes without a reply are not observed; "
+            "exit 0 on close/reply, 5 on timeout, 6 if retracted)."
         ),
     )
     p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")

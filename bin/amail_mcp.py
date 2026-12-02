@@ -355,7 +355,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "status": {
                     "type": "string",
-                    "enum": ["completed", "rejected", "forwarded", "undeliverable"],
+                    "enum": ["completed", "rejected", "forwarded", "undeliverable", "retracted"],
                     "description": "Archive status (only valid when destination is 'archive').",
                 },
                 "reason": {
@@ -391,6 +391,30 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "note": {
                     "type": "string",
                     "description": "Optional brief completion note (or rejection reason) surfaced to any waiting sender.",
+                },
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "amail_retract",
+        "description": (
+            "Retract / unsend an a-mail that is still unread in inbox/ or unsent in outbox/ "
+            "(archives it with status='retracted' so the recipient never sees it and gateways never "
+            "forward it). Use when the user changes their mind and asks to unsend or cancel a sent "
+            "a-mail; also cancel any background `amail wait` task you started for it. Refuses if the "
+            "message was already claimed in processing/ or archived."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID or thread_name.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional brief reason for retracting the message.",
                 },
             },
             "required": ["target"],
@@ -780,6 +804,15 @@ def _dispatch_tool(
             str(arguments["target"]),
             status=status,
             note=arguments.get("note"),
+        )
+
+    if name == "amail_retract":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        return core._retract_core(
+            home,
+            str(arguments["target"]),
+            reason=arguments.get("reason"),
         )
 
     if name == "amail_reject":

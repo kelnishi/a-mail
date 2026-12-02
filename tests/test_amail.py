@@ -1233,6 +1233,8 @@ class TestAmailCLI(unittest.TestCase):
             ("list", "--help"),
             ("move", "--help"),
             ("close", "--help"),
+            ("retract", "--help"),
+            ("unsend", "--help"),
             ("wait", "--help"),
             ("whoami", "--help"),
             ("aliases", "--help"),
@@ -2957,6 +2959,130 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(codex_list["amail_20261202_090100_br01"]["rsvp"], "yes")
         self.assertIsNone(codex_list["amail_20261202_090101_br02"]["rsvp"])
         self.assertNotIn("RSVP:", self.run_amail("read", "amail_20261202_090101_br02").stdout)
+
+        # 11. Retract / unsend pulls back unread inbox and unsent outbox messages, wakes `amail wait`,
+        #     and refuses once claimed in processing/ or archived
+        retract_local = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "change-mind",
+                "--subject",
+                "Never mind this task",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Please ignore.",
+                "--json",
+            ).stdout
+        )
+        retract_waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                retract_local["id"],
+                "--until",
+                "reply",
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            unsent = json.loads(
+                self.run_amail(
+                    "unsend",
+                    "change-mind",
+                    "--reason",
+                    "Changed approach",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(unsent["status"], "retracted")
+            self.assertEqual(unsent["retraction_reason"], "Changed approach")
+            self.assertEqual(unsent["from_state"], "inbox/claude")
+            self.assertTrue(unsent["to_state"].startswith("archive/"))
+
+            # Recipient no longer sees the retracted message in inbox
+            chk_after_unsend = json.loads(self.run_amail("check", "t3.claude/a-mail", "--json").stdout)
+            self.assertNotIn(
+                retract_local["id"],
+                [m["frontmatter"]["id"] for m in chk_after_unsend["shown"]],
+            )
+            self.assertIn("Retracted:   Changed approach", self.run_amail("read", retract_local["id"]).stdout)
+
+            # Any orphaned waiter (including --until reply) cancels cleanly with exit code 6
+            out, err = retract_waiter.communicate(timeout=5)
+            self.assertEqual(retract_waiter.returncode, 6, f"expected cancel exit 6, got {retract_waiter.returncode}: {out} {err}")
+            wake_ret = json.loads(out)
+            self.assertEqual(wake_ret["event"], "retracted")
+            self.assertEqual(wake_ret["status"], "retracted")
+            self.assertEqual(wake_ret["retraction_reason"], "Changed approach")
+        finally:
+            if retract_waiter.poll() is None:
+                retract_waiter.kill()
+                retract_waiter.wait()
+
+        # Retracting an already-retracted (archived) message is refused
+        retract_again = self.run_amail("retract", retract_local["id"], expect_ok=False)
+        self.assertNotEqual(retract_again.returncode, 0)
+        self.assertIn("already archived", retract_again.stderr)
+
+        # Retracting a spooled remote outbox message before forwarding succeeds
+        retract_remote = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "claude@remote-box",
+                "--thread-name",
+                "cancel-remote",
+                "--subject",
+                "Cancel before gateway",
+                "--body",
+                "Wait.",
+                "--json",
+            ).stdout
+        )
+        ret_ob = json.loads(self.run_amail("retract", retract_remote["id"], "--json").stdout)
+        self.assertEqual(ret_ob["from_state"], "outbox/remote-box")
+        self.assertEqual(ret_ob["status"], "retracted")
+        self.assertFalse(Path(retract_remote["path"]).exists())
+
+        # Retracting a message already claimed in processing/ is refused
+        claimed_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "already-claimed",
+                "--subject",
+                "Already started",
+                "--body",
+                "Started.",
+                "--json",
+            ).stdout
+        )
+        self.run_amail("move", claimed_msg["id"], "processing")
+        ret_proc = self.run_amail("retract", claimed_msg["id"], expect_ok=False)
+        self.assertNotEqual(ret_proc.returncode, 0)
+        self.assertIn("already in processing", ret_proc.stderr)
 
 
 if __name__ == "__main__":

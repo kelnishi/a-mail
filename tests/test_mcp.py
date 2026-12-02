@@ -115,6 +115,7 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_send",
                 "amail_reply",
                 "amail_close",
+                "amail_retract",
                 "amail_move",
                 "amail_reject",
                 "amail_agents",
@@ -732,6 +733,30 @@ class TestAmailMCP(unittest.TestCase):
             {"target": bool_msg["id"], "note": "   "},
         )
         self.assertNotIn("close_note", ws_close)
+
+        # MCP amail_retract pulls back an unread message and refuses once archived
+        ret_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-retract-test",
+                "subject": "Oops, retract me",
+                "body": "Cancel this.",
+            },
+        )
+        retracted = self.call_tool(
+            "amail_retract",
+            {"target": "mcp-retract-test", "reason": "  Changed mind  "},
+        )
+        self.assertEqual(retracted["status"], "retracted")
+        self.assertEqual(retracted["retraction_reason"], "Changed mind")
+        ret_again = self.rpc(
+            "tools/call",
+            {"name": "amail_retract", "arguments": {"target": ret_msg["id"]}},
+        )
+        self.assertTrue(ret_again["result"].get("isError"))
+        self.assertIn("already archived", ret_again["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":
