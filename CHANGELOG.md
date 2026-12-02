@@ -12,6 +12,10 @@ All notable changes to **a-mail** are documented in this file.
   - Updated `SKILL.md` to use `amail whoami --provider <harness>` / `amail_whoami` first instead of guessing from a static harness table.
 - **Auto-expand omitted recipient `/<scope>` on `send`**: when sending from a scoped `<self>` (e.g., `antigravity/a-mail`) to a recipient without `/<scope>` (e.g., `t3code.antigravity` or `claude@gpu-box`), `amail send` and MCP `amail_send` now automatically assume the sender's project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`); pass `--broadcast` / `broadcast: true` to send an explicit unscoped broadcast (and inherited `reply` targets keep the parent's exact address).
 - **Model & harness recipient aliases + `requested_model` header (`amail aliases`)**: built-in aliases (`Opus`, `Sonnet`, `Haiku`, `Fable`, `Neon`, `Gemini`, `GPT`, `o3`, `agy`, `cc`, `t3`) and custom `config.json["aliases"]` expand automatically on `send` (including dotted forms like `t3.agy` and `t3.opus`) and populate `requested_model` in message frontmatter, `read`, `check`, and `list --json`.
+- **Configurable routing preferences (`amail config`) & cross-inbox hints**:
+  - Added `amail config [get|set|reset <key> [value]]` managing `config.json` preferences with reasonable defaults: `routing.inherit_scope` (`true`), `routing.inherit_host` (`false` = explicit `t3.` prefix; set `true` to inherit `<host>.` automatically with `--standalone` / `standalone: true` opt-out), and `routing.hint_unqualified_inbox` (`true` = keep `<host>.<provider>` isolation strict while surfacing `also_unread` hints if unread mail is sitting in standalone `<provider>/<scope>`).
+  - Updated `amail hook-check` to auto-disambiguate bare providers inside control-plane wrappers (e.g., `t3code.claude/<repo>`).
+  - Added **Workflow 4: Configure Preferences & Aliases** (`/a-mail config`) to `SKILL.md` so agents can inspect and guide users through setting up routing and alias preferences.
 
 ## [0.2.0] - 2026-12-01
 

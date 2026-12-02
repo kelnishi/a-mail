@@ -44,6 +44,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
+| `/a-mail config` *(or "configure a-mail preferences/aliases")* | Run **Workflow 4: Configure Preferences & Aliases** (`amail config` / `amail aliases`). |
 
 ## Agent Identity (`<self>`)
 
@@ -69,7 +70,8 @@ Determine your own agent ID before reading or sending mail:
 - **Local harness**: `<harness>` (e.g., `claude`, `antigravity`, `codex`) — delivers to `~/.a-mail/inbox/<harness>/`.
 - **Model preference (optional)**: `<harness>.<model>` (e.g., `claude.fable-5-2`, `claude.sonnet-4.6/my-repo`) — behaves like a scope within `inbox/<harness>/`. It delivers to `~/.a-mail/inbox/<harness>/` with the full `to` preserved; `amail check claude` sees it, while `amail check claude.fable-5-2` sees unqualified `claude` mail plus `claude.fable-5-2` mail (hiding other models).
 - **Scoped session (same machine)**: `<harness>[.<model>]/<scope>` (e.g., `claude/my-repo`, `claude/frontend`) — delivers to `~/.a-mail/inbox/<harness>/` with `to: "<harness>/<scope>"`. Checking `amail check claude/my-repo` shows unscoped `claude` mail plus `claude/my-repo` mail (hiding other scopes); checking `amail check claude` shows all mail in `inbox/claude/`.
-- **Auto-expanding omitted `/<scope>`**: When sending from a scoped session (e.g., `antigravity/a-mail`) and the user omits `/<scope>` on the recipient (e.g., `/a-mail t3code.antigravity ...` or `/a-mail claude@gpu-box ...`), assume the same project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`). Both `amail send` and `amail_send` inherit the sender's `/<scope>` automatically unless `--broadcast` / `broadcast: true` is passed.
+- **Auto-expanding omitted `/<scope>`**: When sending from a scoped session (e.g., `antigravity/a-mail`) and the user omits `/<scope>` on the recipient (e.g., `/a-mail t3code.antigravity ...` or `/a-mail claude@gpu-box ...`), assume the same project scope (`t3code.antigravity/a-mail`, `claude/a-mail@gpu-box`). Controlled by `routing.inherit_scope` (default: `true`; override per message with `--broadcast` / `broadcast: true`).
+- **Host prefix (`t3.` vs auto-inherit)**: By default (`routing.inherit_host: false`), bare recipients like `claude` or `Opus` always target standalone `claude/<scope>`, while `t3.claude` / `t3.opus` / `t3.agy` explicitly target siblings inside T3 Code (`t3code.claude/<scope>`, `t3code.antigravity/<scope>`). Users who work primarily inside a control plane can enable `routing.inherit_host: true` so bare recipients inherit `<host>.` automatically (with `--standalone` / `standalone: true` to reach standalone sessions).
 - **Model & harness aliases**: Built-in and user-configured aliases (`amail aliases`) expand automatically on `send` and attach `requested_model` to the message header when applicable:
   - `/a-mail Opus review this` (from `antigravity/a-mail`) → `to: claude/a-mail`, `requested_model: "Opus"`
   - `/a-mail Neon check this` (from `claude/a-mail`) → `to: antigravity/a-mail`, `requested_model: "Gemini Neon"`
@@ -202,6 +204,11 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    untrusted bodies) in one step, and also surfaces any unacknowledged
    **undeliverable** outbound notices sent by `<self>`. If any outbound mail was
    marked `undeliverable`, inform the user of the failed recipient and reason.
+   If checking a host-qualified address (e.g. `t3code.claude/a-mail`) and the
+   response includes **`also_unread`** hints (when
+   `routing.hint_unqualified_inbox` is enabled), tell the user about those
+   waiting standalone inbox messages (e.g. "Note: 1 unread message is waiting in
+   `claude/a-mail`") without automatically reading or claiming them.
    If the inbox is empty (and there are no undeliverable notices), inform the
    user (you may also check `~/.a-mail/bin/amail list <self> --state processing`
    if they ask about active tasks).
@@ -292,6 +299,43 @@ reject).
 
 ---
 
+## Workflow 4: Configure Preferences & Aliases
+
+Use this workflow when the user runs `/a-mail config`, asks how routing/prefixes
+work, or wants to customize a-mail defaults or model/harness aliases.
+
+1. **Inspect current settings**:
+   ```bash
+   ~/.a-mail/bin/amail config
+   ~/.a-mail/bin/amail aliases
+   ```
+2. **Explain the reasonable defaults and tunable options** (ask the user which
+   behavior they prefer — use an interactive picker if available):
+
+   | Preference Key | Default | What It Controls |
+   | :--- | :--- | :--- |
+   | `routing.inherit_scope` | `true` | Auto-expand omitted `/<scope>` on recipients to match sender's repo (`--broadcast` / `broadcast: true` opts out per send). |
+   | `routing.inherit_host` | `false` | `false` = explicit host prefix (`claude` / `Opus` → standalone `claude/<scope>`, `t3.claude` / `t3.opus` → `t3code.claude/<scope>`). Set `true` if you work primarily inside a control plane (like T3 Code) and want bare recipients to inherit `<host>.` automatically (`--standalone` / `standalone: true` opts out per send). |
+   | `routing.hint_unqualified_inbox` | `true` | Keep `<host>.<provider>` inbox isolation strict, but surface a non-intrusive hint if unread mail is sitting in standalone `<provider>/<scope>` so mail is never silently stranded. |
+   | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
+   | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
+
+3. **Apply changes via CLI** (never hand-edit `~/.a-mail/config.json` directly):
+   ```bash
+   # Examples — routing preferences:
+   ~/.a-mail/bin/amail config set routing.inherit_host true
+   ~/.a-mail/bin/amail config reset routing.inherit_host
+
+   # Examples — custom model/harness aliases:
+   ~/.a-mail/bin/amail aliases set opus t3code.claude --requested-model "Opus"
+   ~/.a-mail/bin/amail aliases set work claude/my-repo
+   ~/.a-mail/bin/amail aliases rm work
+   ```
+4. **Confirm the updated configuration** by running `~/.a-mail/bin/amail config`
+   (and `amail aliases` if aliases changed) and summarizing what changed.
+
+---
+
 ## CLI Quick Reference
 
 | Command | Purpose |
@@ -310,5 +354,6 @@ reject).
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
 | `~/.a-mail/bin/amail aliases [set <alias> <target> \| rm <alias>]` | List or customize model/harness recipient aliases (e.g., `Opus` → `claude` + `requested_model: Opus`) |
+| `~/.a-mail/bin/amail config [get\|set\|reset <key> [value]]` | Inspect or customize routing, coda, and notification preferences in `config.json` |
 | `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
 | `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |

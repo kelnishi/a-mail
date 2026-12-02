@@ -382,6 +382,57 @@ class TestAmailMCP(unittest.TestCase):
             opus_sent = json.loads(r_opus["result"]["content"][0]["text"])
             self.assertEqual(opus_sent["to"], "claude/sample-app")
             self.assertEqual(opus_sent["requested_model"], "Opus")
+
+            # MCP amail_check as t3code.claude/sample-app stays isolated (0 unread) but hints about claude/sample-app
+            r_chk = rpc_t3(5, "tools/call", {"name": "amail_check", "arguments": {}})
+            t3_chk = json.loads(r_chk["result"]["content"][0]["text"])
+            self.assertEqual(t3_chk["agent"], "t3code.claude/sample-app")
+            self.assertEqual(t3_chk["total_unread"], 0)
+            self.assertEqual(len(t3_chk["also_unread"]), 1)
+            self.assertEqual(t3_chk["also_unread"][0]["agent"], "claude/sample-app")
+            self.assertGreaterEqual(t3_chk["also_unread"][0]["count"], 1)
+            self.assertIn("mcp-opus-alias", t3_chk["also_unread"][0]["threads"])
+
+            # Enabling routing.inherit_host=true makes MCP amail_send inherit 't3code.' on bare recipients,
+            # while standalone=true keeps it standalone
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "config", "set", "routing.inherit_host", "true"],
+                env=t3_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            r_inh = rpc_t3(
+                6,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "Neon",
+                        "subject": "Inherited host via MCP",
+                        "body": "Hello T3 Neon.",
+                    },
+                },
+            )
+            inh_sent = json.loads(r_inh["result"]["content"][0]["text"])
+            self.assertEqual(inh_sent["to"], "t3code.antigravity/sample-app")
+            self.assertEqual(inh_sent["requested_model"], "Gemini Neon")
+
+            r_std = rpc_t3(
+                7,
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "to": "antigravity",
+                        "standalone": True,
+                        "subject": "Standalone override via MCP",
+                        "body": "Hello standalone antigravity.",
+                    },
+                },
+            )
+            std_sent = json.loads(r_std["result"]["content"][0]["text"])
+            self.assertEqual(std_sent["to"], "antigravity/sample-app")
         finally:
             if t3_proc.stdin and not t3_proc.stdin.closed:
                 t3_proc.stdin.close()

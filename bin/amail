@@ -111,6 +111,66 @@ DEFAULT_ALIASES: Dict[str, Dict[str, Optional[str]]] = {
     "t3": {"to": "t3code", "requested_model": None},
 }
 
+DEFAULT_ROUTING: Dict[str, bool] = {
+    "inherit_scope": True,
+    "inherit_host": False,
+    "hint_unqualified_inbox": True,
+}
+
+# Tunable dotted config keys for `amail config [get|set|reset]`:
+# key -> (section, field, type_name, default_value, description)
+CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
+    "routing.inherit_scope": (
+        "routing",
+        "inherit_scope",
+        "bool",
+        True,
+        "Auto-expand omitted /<scope> on recipients to match sender's project scope.",
+    ),
+    "routing.inherit_host": (
+        "routing",
+        "inherit_host",
+        "bool",
+        False,
+        "When sending from <host>.<provider>, auto-prepend <host>. to bare recipients (false = explicit 't3.' prefix).",
+    ),
+    "routing.hint_unqualified_inbox": (
+        "routing",
+        "hint_unqualified_inbox",
+        "bool",
+        True,
+        "When checking <host>.<provider>, print a hint if unread mail is waiting in standalone <provider>.",
+    ),
+    "coda.enabled": (
+        "coda",
+        "enabled",
+        "bool",
+        True,
+        "Enable standardized Coda footer sections on outgoing mail.",
+    ),
+    "coda.always_append": (
+        "coda",
+        "always_append",
+        "bool",
+        True,
+        "Automatically append a Coda section even when no metric flags are passed.",
+    ),
+    "notifications.enabled": (
+        "notifications",
+        "enabled",
+        "bool",
+        True,
+        "Enable passive desktop notifications via amail-notify.sh.",
+    ),
+    "notifications.max_subject_length": (
+        "notifications",
+        "max_subject_length",
+        "int",
+        80,
+        "Maximum subject length shown in desktop notifications (>= 20).",
+    ),
+}
+
 FRONTMATTER_KEY_ORDER = (
     "id",
     "thread_id",
@@ -398,6 +458,54 @@ def resolve_recipient_alias(
     return to_agent, to_scope, to_node, None
 
 
+def load_routing_config(cfg: Dict[str, Any]) -> Dict[str, bool]:
+    """Return effective routing preferences merged over DEFAULT_ROUTING."""
+    resolved = dict(DEFAULT_ROUTING)
+    raw = cfg.get("routing")
+    if isinstance(raw, dict):
+        for key in DEFAULT_ROUTING:
+            if key in raw and isinstance(raw[key], bool):
+                resolved[key] = raw[key]
+    return resolved
+
+
+def parse_bool_value(raw: str, field: str = "value") -> bool:
+    cleaned = raw.strip().lower()
+    if cleaned in ("true", "yes", "on", "1"):
+        return True
+    if cleaned in ("false", "no", "off", "0"):
+        return False
+    raise AmailError(f"Invalid boolean for {field}: {raw!r}. Use 'true' or 'false'.")
+
+
+def collect_unqualified_inbox_hints(
+    home: Path,
+    cfg: Dict[str, Any],
+    harness: str,
+    model: Optional[str],
+    scope: Optional[str],
+) -> List[Dict[str, Any]]:
+    """When checking '<host>.<provider>[/<scope>]', check if bare '<provider>[/<scope>]' also has unread mail."""
+    routing = load_routing_config(cfg)
+    if not routing["hint_unqualified_inbox"]:
+        return []
+    if harness not in HOST_WRAPPER_NAMES or not model:
+        return []
+    if "." in model or not HARNESS_NAME_RE.match(model):
+        return []
+    fallback_rows = _collect_unread_headers(home, model, scope=scope, model=None)
+    if not fallback_rows:
+        return []
+    fallback_addr = format_address(model, scope)
+    return [
+        {
+            "agent": fallback_addr,
+            "count": len(fallback_rows),
+            "threads": [r.get("thread_name") or r["id"] for r in fallback_rows[:5]],
+        }
+    ]
+
+
 def get_local_node(cfg: Dict[str, Any]) -> str:
     env_node = os.environ.get("AMAIL_NODE")
     if env_node and env_node.strip():
@@ -611,6 +719,7 @@ def load_config(home: Path) -> Dict[str, Any]:
                 "enabled": True,
                 "always_append": True,
             },
+            "routing": dict(DEFAULT_ROUTING),
         }
     try:
         raw_cfg = cfg_path.read_text(encoding="utf-8")
@@ -759,6 +868,7 @@ def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
                 "enabled": True,
                 "always_append": True,
             },
+            "routing": dict(DEFAULT_ROUTING),
         }
         save_config(home, cfg)
     return home
@@ -1204,8 +1314,30 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         to_agent, to_scope, to_node, alias_requested_model = resolve_recipient_alias(
             to_agent, to_scope, to_node, cfg
         )
-    # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (unless --broadcast or inherited reply).
-    if not to_scope and sender_scope and not getattr(args, "broadcast", False) and not inherited_reply_to:
+    routing = load_routing_config(cfg)
+    # Optional host inheritance (off by default: explicit 't3.' prefix).
+    # When routing.inherit_host=true, sending from '<host>.<provider>' to a bare provider
+    # inherits '<host>.', unless --standalone or inherited reply.
+    sender_harness, sender_sub = split_agent_model(sender_agent, field="from")
+    if (
+        routing["inherit_host"]
+        and not inherited_reply_to
+        and not getattr(args, "standalone", False)
+        and sender_harness in HOST_WRAPPER_NAMES
+        and sender_sub is not None
+        and "." not in to_agent
+        and to_agent not in HOST_WRAPPER_NAMES
+    ):
+        to_agent = validate_agent_name(f"{sender_harness}.{to_agent}", field="to")
+    # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (when routing.inherit_scope=true,
+    # unless --broadcast or inherited reply).
+    if (
+        routing["inherit_scope"]
+        and not to_scope
+        and sender_scope
+        and not getattr(args, "broadcast", False)
+        and not inherited_reply_to
+    ):
         to_scope = sender_scope
     explicit_req_model = getattr(args, "requested_model", None)
     requested_model = (
@@ -1424,7 +1556,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     for e in entries:
         e.pop("_sort_ts", None)
 
+    cfg = load_config(home)
     undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, acknowledge=True)
+    also_unread = collect_unqualified_inbox_hints(home, cfg, harness, model, scope)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -1445,14 +1579,27 @@ def cmd_check(args: argparse.Namespace) -> int:
                     "shown": out,
                     "omitted": len(remaining),
                     "undeliverable": undeliverable,
+                    "also_unread": also_unread,
                 },
                 indent=2,
             )
         )
         return 0
 
+    def _print_also_unread() -> None:
+        for hint in also_unread:
+            cnt = hint["count"]
+            noun = "message" if cnt == 1 else "messages"
+            thr_str = ", ".join(hint["threads"])
+            extra = f" ({thr_str})" if thr_str else ""
+            print(
+                f"Note: {cnt} unread {noun} also waiting in {hint['agent']}{extra}.\n"
+                f"      Run `amail check {hint['agent']}` if meant for this session."
+            )
+
     if not entries and not undeliverable:
         print(f"Inbox for {display_addr} is empty.")
+        _print_also_unread()
         return 0
 
     if entries:
@@ -1483,6 +1630,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     else:
         print(f"Inbox for {display_addr} is empty.")
 
+    if also_unread:
+        print("")
+        _print_also_unread()
+
     if undeliverable:
         print(f"\n=== {len(undeliverable)} undeliverable outbound message(s) ===")
         for u in undeliverable:
@@ -1507,9 +1658,11 @@ def cmd_reply(args: argparse.Namespace) -> int:
 
     send_ns = argparse.Namespace(
         sender=args.sender,
-        to=args.to or str(parent_meta.get("reply_to") or parent_meta.get("from") or ""),
+        to=args.to,
         reply_to=args.reply_to,
+        requested_model=None,
         broadcast=not bool(args.to),
+        standalone=not bool(args.to),
         subject=subject,
         body_file=args.body_file,
         body=args.body,
@@ -1934,6 +2087,105 @@ def cmd_aliases(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_config_rows(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for key, (section, field, type_name, default_val, desc) in CONFIG_KEY_SPECS.items():
+        sec_obj = cfg.get(section)
+        has_override = isinstance(sec_obj, dict) and field in sec_obj
+        val = sec_obj[field] if has_override else default_val
+        rows.append(
+            {
+                "key": key,
+                "value": val,
+                "default": default_val,
+                "source": "config" if has_override else "default",
+                "type": type_name,
+                "description": desc,
+            }
+        )
+    return rows
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Show, get, set, or reset tunable a-mail preferences in config.json."""
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+
+    if args.config_cmd == "get":
+        key = args.key.strip().lower()
+        if key not in CONFIG_KEY_SPECS:
+            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+            raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
+        row = next(r for r in _resolve_config_rows(cfg) if r["key"] == key)
+        if args.json:
+            print(json.dumps(row, indent=2))
+        else:
+            val_str = str(row["value"]).lower() if row["type"] == "bool" else str(row["value"])
+            print(val_str)
+        return 0
+
+    if args.config_cmd == "set":
+        key = args.key.strip().lower()
+        if key not in CONFIG_KEY_SPECS:
+            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+            raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
+        section, field, type_name, _, _ = CONFIG_KEY_SPECS[key]
+        if type_name == "bool":
+            parsed: Any = parse_bool_value(args.value, field=key)
+        elif type_name == "int":
+            try:
+                parsed = int(args.value.strip())
+            except ValueError as exc:
+                raise AmailError(f"Invalid integer for {key}: {args.value!r}.") from exc
+            if key == "notifications.max_subject_length" and parsed < 20:
+                raise AmailError("notifications.max_subject_length must be >= 20.")
+        else:
+            parsed = args.value.strip()
+
+        init_home(home)
+        cfg = load_config(home)
+        sec_obj = cfg.get(section)
+        if not isinstance(sec_obj, dict):
+            sec_obj = {}
+            cfg[section] = sec_obj
+        sec_obj[field] = parsed
+        save_config(home, cfg)
+        payload = {"key": key, "value": parsed, "source": "config"}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            val_str = str(parsed).lower() if type_name == "bool" else str(parsed)
+            print(f"Set {key} = {val_str}")
+        return 0
+
+    if args.config_cmd == "reset":
+        key = args.key.strip().lower()
+        if key not in CONFIG_KEY_SPECS:
+            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+            raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
+        section, field, type_name, default_val, _ = CONFIG_KEY_SPECS[key]
+        sec_obj = cfg.get(section)
+        removed = isinstance(sec_obj, dict) and (sec_obj.pop(field, None) is not None)
+        if removed:
+            save_config(home, cfg)
+        payload = {"key": key, "value": default_val, "reset": removed}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            val_str = str(default_val).lower() if type_name == "bool" else str(default_val)
+            print(f"Reset {key} -> {val_str} (default)")
+        return 0
+
+    rows = _resolve_config_rows(cfg)
+    if args.json:
+        print(json.dumps({"node": get_local_node(cfg), "settings": rows}, indent=2))
+        return 0
+    for r in rows:
+        val_str = str(r["value"]).lower() if r["type"] == "bool" else str(r["value"])
+        print(f"{r['key']:<32} = {val_str:<6} ({r['source']})  # {r['description']}")
+    return 0
+
+
 def _collect_unread_headers(
     home: Path,
     agent: str,
@@ -2002,7 +2254,14 @@ def cmd_count(args: argparse.Namespace) -> int:
 def cmd_hook_check(args: argparse.Namespace) -> int:
     """Emit a passive, header-only unread-mail poke formatted for a harness lifecycle hook."""
     home = get_amail_home(args.home)
-    agent, scope, _ = parse_address(args.agent, field="agent")
+    raw_agent = args.agent
+    # If configured for a bare provider (e.g. 'claude' or 'antigravity'), auto-disambiguate
+    # when running inside a control-plane host wrapper (e.g. T3 Code -> 't3code.claude/<repo>').
+    if "." not in raw_agent and "/" not in raw_agent and "@" not in raw_agent:
+        detected = detect_session_identity(home, provider=raw_agent)
+        if detected.get("host") and detected.get("address"):
+            raw_agent = str(detected["address"])
+    agent, scope, _ = parse_address(raw_agent, field="agent")
     harness, model = split_agent_model(agent, field="agent")
     display_addr = format_address(agent, scope)
     rows = _collect_unread_headers(home, harness, scope=scope, model=model)
@@ -2449,6 +2708,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep an unscoped --to address unscoped (do not auto-inherit sender's /<scope>).",
     )
     p_send.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Keep a bare --to recipient standalone (do not inherit sender's <host>. when routing.inherit_host=true).",
+    )
+    p_send.add_argument(
         "--requested-model",
         dest="requested_model",
         help="Optional requested recipient model stored in frontmatter (auto-populated from model aliases like 'Opus' or 'Neon').",
@@ -2587,6 +2851,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_aliases_rm.add_argument("alias", help="Alias name to remove.")
     p_aliases_rm.add_argument("--json", action="store_true", help="Output JSON.")
     p_aliases.set_defaults(func=cmd_aliases)
+
+    # config
+    p_config = subparsers.add_parser("config", help="Show, get, set, or reset a-mail preferences in config.json.")
+    p_config.add_argument("--json", action="store_true", help="Output JSON.")
+    config_sub = p_config.add_subparsers(dest="config_cmd")
+    p_config_get = config_sub.add_parser("get", help="Read a single preference value (e.g. 'routing.inherit_host').")
+    p_config_get.add_argument("key", help="Dotted preference key.")
+    p_config_get.add_argument("--json", action="store_true", help="Output JSON.")
+    p_config_set = config_sub.add_parser("set", help="Set a preference value in config.json.")
+    p_config_set.add_argument("key", help="Dotted preference key (e.g. 'routing.inherit_host').")
+    p_config_set.add_argument("value", help="New value (e.g. 'true', 'false', '80').")
+    p_config_set.add_argument("--json", action="store_true", help="Output JSON.")
+    p_config_reset = config_sub.add_parser("reset", help="Reset a preference back to its built-in default.")
+    p_config_reset.add_argument("key", help="Dotted preference key to reset.")
+    p_config_reset.add_argument("--json", action="store_true", help="Output JSON.")
+    p_config.set_defaults(func=cmd_config)
 
     # count
     p_count = subparsers.add_parser("count", help="Print unread inbox message count (for status bars/prompts).")

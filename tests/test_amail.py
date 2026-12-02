@@ -1885,6 +1885,207 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(gem_msg["to"], "gemini/a-mail")
         self.assertNotIn("requested_model", gem_msg)
 
+    def test_routing_config_and_cross_inbox_hints_and_hook_disambiguation(self) -> None:
+        self.run_amail("init")
+
+        # 1. Default config values via `amail config`
+        cfg_json = json.loads(self.run_amail("config", "--json").stdout)
+        by_key = {r["key"]: r for r in cfg_json["settings"]}
+        self.assertIs(by_key["routing.inherit_scope"]["value"], True)
+        self.assertIs(by_key["routing.inherit_host"]["value"], False)
+        self.assertIs(by_key["routing.hint_unqualified_inbox"]["value"], True)
+        self.assertEqual(self.run_amail("config", "get", "routing.inherit_host").stdout.strip(), "false")
+
+        # 2. Default inherit_host=false keeps bare 'claude' standalone from a t3code sender
+        standalone_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3code.antigravity/a-mail",
+                "--to",
+                "claude",
+                "--thread-name",
+                "bare-claude-ping",
+                "--subject",
+                "Bare ping",
+                "--body",
+                "Hello standalone claude.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(standalone_msg["to"], "claude/a-mail")
+
+        # 3. Checking t3code.claude/a-mail stays isolated (0 unread) but surfaces also_unread hint
+        t3_chk_json = json.loads(self.run_amail("check", "t3code.claude/a-mail", "--json").stdout)
+        self.assertEqual(t3_chk_json["total_unread"], 0)
+        self.assertEqual(len(t3_chk_json["also_unread"]), 1)
+        self.assertEqual(t3_chk_json["also_unread"][0]["agent"], "claude/a-mail")
+        self.assertEqual(t3_chk_json["also_unread"][0]["count"], 1)
+        self.assertIn("bare-claude-ping", t3_chk_json["also_unread"][0]["threads"])
+
+        t3_chk_txt = self.run_amail("check", "t3code.claude/a-mail").stdout
+        self.assertIn("Inbox for t3code.claude/a-mail is empty.", t3_chk_txt)
+        self.assertIn("1 unread message also waiting in claude/a-mail", t3_chk_txt)
+
+        # Disabling hint_unqualified_inbox suppresses the hint
+        self.run_amail("config", "set", "routing.hint_unqualified_inbox", "false")
+        t3_chk_quiet = json.loads(self.run_amail("check", "t3code.claude/a-mail", "--json").stdout)
+        self.assertEqual(t3_chk_quiet["also_unread"], [])
+        self.run_amail("config", "reset", "routing.hint_unqualified_inbox")
+
+        # 4. Enabling routing.inherit_host=true auto-prepends sender's <host>. to bare recipients & model aliases
+        self.run_amail("config", "set", "routing.inherit_host", "true")
+        inherited_opus = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3code.antigravity/a-mail",
+                "--to",
+                "Opus",
+                "--thread-name",
+                "t3-inherited-opus",
+                "--subject",
+                "Inherited host + model alias",
+                "--body",
+                "Should reach t3code.claude/a-mail.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(inherited_opus["to"], "t3code.claude/a-mail")
+        self.assertEqual(inherited_opus["requested_model"], "Opus")
+
+        # --standalone opts out of inherit_host=true
+        explicit_standalone = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3code.antigravity/a-mail",
+                "--to",
+                "claude",
+                "--standalone",
+                "--subject",
+                "Explicit standalone",
+                "--body",
+                "Reach standalone claude.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(explicit_standalone["to"], "claude/a-mail")
+
+        # Already-dotted recipient and bare host name are not double-prefixed
+        other_host = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3code.antigravity/a-mail",
+                "--to",
+                "cursor.claude",
+                "--subject",
+                "Other host",
+                "--body",
+                "Reach cursor.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(other_host["to"], "cursor.claude/a-mail")
+
+        bare_host = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3code.antigravity/a-mail",
+                "--to",
+                "t3code",
+                "--subject",
+                "Host broadcast",
+                "--body",
+                "Reach t3code.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(bare_host["to"], "t3code/a-mail")
+
+        # Reply from t3code.claude/a-mail to standalone antigravity/a-mail MUST NOT mutate reply_to
+        from_standalone = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "t3.claude",
+                "--thread-name",
+                "standalone-to-t3",
+                "--subject",
+                "Standalone ping",
+                "--body",
+                "Ping.",
+                "--json",
+            ).stdout
+        )
+        reply_back = json.loads(
+            self.run_amail(
+                "reply",
+                from_standalone["id"],
+                "--from",
+                "t3code.claude/a-mail",
+                "--body",
+                "Pong.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(reply_back["reply"]["to"], "antigravity/a-mail")
+
+        # 5. Disabling routing.inherit_scope keeps omitted /<scope> unscoped
+        self.run_amail("config", "set", "routing.inherit_scope", "false")
+        self.run_amail("config", "set", "routing.inherit_host", "false")
+        no_scope = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "antigravity/a-mail",
+                "--to",
+                "claude",
+                "--subject",
+                "No scope",
+                "--body",
+                "Unscoped.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(no_scope["to"], "claude")
+
+        # 6. hook-check auto-disambiguates bare provider when running inside T3 Code
+        repo_dir = Path(self._tmpdir.name) / "a-mail"
+        (repo_dir / ".git").mkdir(parents=True)
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(
+                ("AMAIL_", "T3CODE_", "CONDUCTOR_", "CURSOR_", "WINDSURF_", "OPENCODE_", "ANTIGRAVITY_", "CLAUDE", "CODEX_", "GEMINI_CLI")
+            )
+        }
+        clean_env["AMAIL_HOME"] = str(self.home)
+        clean_env["T3CODE_PROJECT_ROOT"] = str(repo_dir)
+        hook_proc = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "hook-check", "claude", "--format", "claude"],
+            capture_output=True,
+            text=True,
+            cwd=str(repo_dir),
+            env=clean_env,
+            check=True,
+        )
+        hook_out = json.loads(hook_proc.stdout)
+        ctx = hook_out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("t3code.claude/a-mail", ctx)
+        self.assertIn("t3-inherited-opus", ctx)
+        self.assertNotIn("bare-claude-ping", ctx)
+
+        # 7. Invalid config key/value returns non-zero cleanly
+        bad_key = self.run_amail("config", "set", "routing.bogus", "true", expect_ok=False)
+        self.assertNotEqual(bad_key.returncode, 0)
+        bad_val = self.run_amail("config", "set", "routing.inherit_host", "maybe", expect_ok=False)
+        self.assertNotEqual(bad_val.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
