@@ -77,7 +77,7 @@ OUT_TMP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$TMP_MAIL" --dry-run)
 [[ -z "$OUT_TMP" ]] || fail "hidden .tmp file should have been ignored, got: $OUT_TMP"
 rm -f "$TMP_MAIL"
 
-echo "[4/8] Verify dedup tracking and config enabled=false"
+echo "[4/8] Verify dedup tracking, coda.enabled isolation, max_subject_length, and notifications.enabled=false"
 printf '%s\n' "$MSG1_ID" >> "$AMAIL_HOME/state/notified.txt"
 OUT_SCAN_DUP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --scan --dry-run)"
 [[ -z "$OUT_SCAN_DUP" ]] || fail "expected dedup to suppress already-notified message, got: $OUT_SCAN_DUP"
@@ -85,15 +85,30 @@ OUT_SCAN_DUP="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --scan --dry-run)"
 OUT_FORCE="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
 assert_contains "$OUT_FORCE" "title=a-mail for claude" "--force did not override dedup"
 
-"$PYTHON_BIN" - "$AMAIL_HOME/config.json" <<'PYEOF'
-import json, sys
-p = sys.argv[1]
-cfg = json.load(open(p))
-cfg["notifications"]["enabled"] = False
-json.dump(cfg, open(p, "w"), indent=2)
-PYEOF
+# Disabling coda.enabled must NOT disable desktop notifications
+"$PYTHON_BIN" "$AMAIL_BIN" config set coda.enabled false >/dev/null
+OUT_CODA_OFF="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
+assert_contains "$OUT_CODA_OFF" "title=a-mail for claude" "coda.enabled=false must not disable notifications"
+
+# Verify notifications.max_subject_length is honored by amail-notify.sh
+"$PYTHON_BIN" "$AMAIL_BIN" config set notifications.max_subject_length 40 >/dev/null
+LONG_SUBJ="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+MSG_LONG_JSON="$("$PYTHON_BIN" "$AMAIL_BIN" send \
+  --from antigravity \
+  --to claude \
+  --thread-name long-subj-test \
+  --subject "$LONG_SUBJ" \
+  --body 'Long subject test.' \
+  --json)"
+MSG_LONG_PATH="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["path"])' "$MSG_LONG_JSON")"
+OUT_TRUNC="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG_LONG_PATH" --force --dry-run)"
+assert_contains "$OUT_TRUNC" "message=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789a..." "expected subject truncated to 40 chars (37 + ...)"
+"$PYTHON_BIN" "$AMAIL_BIN" config reset notifications.max_subject_length >/dev/null
+"$PYTHON_BIN" "$AMAIL_BIN" config reset coda.enabled >/dev/null
+
+"$PYTHON_BIN" "$AMAIL_BIN" config set notifications.enabled false >/dev/null
 OUT_DISABLED="$(bash "$NOTIFY_BIN" --home "$AMAIL_HOME" --file "$MSG1_PATH" --force --dry-run)"
-[[ -z "$OUT_DISABLED" ]] || fail "notifications should be suppressed when enabled=false"
+[[ -z "$OUT_DISABLED" ]] || fail "notifications should be suppressed when notifications.enabled=false"
 
 echo "[5/8] Verify install.sh in isolated HOME (symlinks, 0600 permissions, hooks, MCP, legacy migration)"
 FAKE_HOME="$TMP_ROOT/fakehome"

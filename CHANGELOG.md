@@ -2,7 +2,7 @@
 
 All notable changes to **a-mail** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-02
 
 ### Added / Changed
 - **Unified `<ui>.<harness>/<scope>` identity & automatic disambiguation (`amail whoami` & MCP `amail_whoami`)**:

@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.2.0`).
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.3.0`).
 
 ## Invocation
 

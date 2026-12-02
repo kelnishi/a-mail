@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""

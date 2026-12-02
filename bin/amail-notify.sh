@@ -102,15 +102,77 @@ CONFIG_FILE="$AMAIL_HOME/config.json"
 mkdir -p "$STATE_DIR"
 touch "$NOTIFIED_FILE"
 
-# Check if notifications are disabled in config.json (lightweight grep/awk check, no Python startup needed).
-notifications_enabled() {
+# Extract the body of the "notifications": { ... } JSON object from config.json (no Python startup needed).
+extract_notifications_block() {
   if [[ ! -f "$CONFIG_FILE" ]]; then
     return 0
   fi
-  if grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false' "$CONFIG_FILE"; then
+  awk '
+    { buf = buf $0 "\n" }
+    END {
+      if (match(buf, /"notifications"[[:space:]]*:[[:space:]]*\{/)) {
+        rest = substr(buf, RSTART + RLENGTH)
+        depth = 1
+        in_str = 0
+        esc = 0
+        n = length(rest)
+        for (i = 1; i <= n; i++) {
+          ch = substr(rest, i, 1)
+          if (in_str) {
+            if (esc) { esc = 0 }
+            else if (ch == "\\") { esc = 1 }
+            else if (ch == "\"") { in_str = 0 }
+          } else {
+            if (ch == "\"") { in_str = 1 }
+            else if (ch == "{") { depth++ }
+            else if (ch == "}") {
+              depth--
+              if (depth == 0) {
+                print substr(rest, 1, i - 1)
+                exit
+              }
+            }
+          }
+        }
+      }
+    }
+  ' "$CONFIG_FILE"
+}
+
+# Check if notifications are disabled in config.json["notifications"]["enabled"].
+notifications_enabled() {
+  local block
+  block="$(extract_notifications_block)"
+  if [[ -z "$block" ]]; then
+    return 0
+  fi
+  if printf '%s\n' "$block" | grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false([^a-zA-Z0-9_]|$)'; then
     return 1
   fi
   return 0
+}
+
+# Read config.json["notifications"]["max_subject_length"] (default 80, minimum 20).
+notifications_max_subject_length() {
+  local block val
+  block="$(extract_notifications_block)"
+  if [[ -n "$block" ]]; then
+    val="$(printf '%s\n' "$block" | awk '
+      { buf = buf $0 " " }
+      END {
+        if (match(buf, /"max_subject_length"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+          seg = substr(buf, RSTART, RLENGTH)
+          sub(/^.*:[[:space:]]*/, "", seg)
+          print seg
+        }
+      }
+    ')"
+    if [[ "$val" =~ ^[0-9]+$ && "$val" -ge 20 ]]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  fi
+  printf '80\n'
 }
 
 # Extract a single scalar field from YAML frontmatter (lines between opening/closing ---).
@@ -262,8 +324,9 @@ notify_file() {
   elif [[ "$priority" == "high" || "$priority" == "urgent" ]]; then
     subtitle="From ${from_agent} [${priority}]"
   fi
-  local body_line
-  body_line="$(truncate_str "$subject" 80)"
+  local max_subject_len body_line
+  max_subject_len="$(notifications_max_subject_length)"
+  body_line="$(truncate_str "$subject" "$max_subject_len")"
 
   send_os_notification "$title" "$subtitle" "$body_line"
   if [[ "$DRY_RUN" -eq 0 ]]; then

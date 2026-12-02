@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # (Also accepts legacy v0.2.0 <harness>.<model>[/<project>][@<node>].)
@@ -83,7 +83,19 @@ PROVIDER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
 WRAPPER_AMBIGUOUS_PROVIDER_ENVS = ("CLAUDE_AGENT_SDK_",)
 
 CONTROL_PLANE_UIS = frozenset({"t3", "conductor", "cursor", "windsurf", "opencode"})
-UI_NAMES = frozenset({"gemini", "desktop", "cli", "t3", "t3code", "conductor", "cursor", "windsurf", "opencode"})
+UI_NAMES = frozenset({"gemini", "desktop", "cli", "t3", "conductor", "cursor", "windsurf", "opencode"})
+UI_ALIASES: Dict[str, str] = {
+    "t3code": "t3",
+    "t3-code": "t3",
+}
+
+
+def normalize_ui_name(ui: Optional[str]) -> Optional[str]:
+    """Canonicalize UI shorthands (e.g. 't3code' -> 't3')."""
+    if not ui:
+        return None
+    cleaned = ui.strip().lower()
+    return UI_ALIASES.get(cleaned, cleaned)
 
 # Default UI prefix for each harness when running in its own installed app (not inside a control plane)
 DEFAULT_UI_BY_HARNESS: Dict[str, str] = {
@@ -353,8 +365,9 @@ def resolve_agent_routing(
     known_harnesses = set(DEFAULT_AGENTS)
     if registered_agents:
         known_harnesses.update(str(a).strip().lower() for a in registered_agents)
-    if right in known_harnesses and (left in UI_NAMES or left not in known_harnesses):
-        return right, left, None
+    norm_left = normalize_ui_name(left)
+    if right in known_harnesses and (norm_left in UI_NAMES or left not in known_harnesses):
+        return right, norm_left, None
     return left, None, right
 
 
@@ -513,15 +526,29 @@ def resolve_recipient_alias(
 
     # 2. Dotted <ui>.<harness|model> where UI may be a UI shorthand (e.g. 't3code' -> 't3')
     #    and right side may be a harness/model alias (e.g. 'agy' -> 'antigravity', 'opus' -> 'claude').
+    #    Legacy <harness>.<model> recipients (e.g. 'claude.opus', 'antigravity.gemini') are left untouched.
     if "." in to_agent:
         ui_raw, q_raw = to_agent.split(".", 1)
-        new_ui = ui_raw
+        known_harnesses = set(DEFAULT_AGENTS)
+        known_harnesses.update(str(a).strip().lower() for a in (cfg.get("agents") or {}).keys())
+        norm_ui_raw = normalize_ui_name(ui_raw) or ui_raw
+
+        # If the left side is a known/registered harness (and not a UI name/alias), treat as legacy <harness>.<model>.
+        if ui_raw in known_harnesses and norm_ui_raw not in UI_NAMES:
+            return to_agent, to_scope, to_node, None
+
+        new_ui = norm_ui_raw
         new_q = q_raw
         ui_alias = aliases.get(ui_raw)
         if ui_alias and not ui_alias.get("requested_model"):
             ui_target, _, _ = parse_address(str(ui_alias["to"]), field="alias target")
-            if "." not in ui_target and (ui_target in UI_NAMES or ui_raw not in UI_NAMES):
-                new_ui = ui_target
+            norm_ui_target = normalize_ui_name(ui_target) or ui_target
+            if "." not in ui_target:
+                # If ui_raw is a harness alias (e.g. 'agy' -> 'antigravity') rather than a UI, do not rewrite.
+                if ui_target in known_harnesses and norm_ui_raw not in UI_NAMES:
+                    return to_agent, to_scope, to_node, None
+                if norm_ui_target in UI_NAMES or ui_target not in known_harnesses:
+                    new_ui = norm_ui_target
         q_alias = aliases.get(q_raw)
         if q_alias:
             q_target, alias_scope, alias_node = parse_address(str(q_alias["to"]), field="alias target")
@@ -1447,7 +1474,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     if not recipient_raw:
         raise AmailError("Recipient (--to) is required.")
     to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
-    # Resolve model/harness aliases (e.g. 'opus' -> 'claude' + requested_model='Opus', 't3.agy' -> 't3code.antigravity').
+    # Resolve model/harness aliases (e.g. 'opus' -> 'claude' + requested_model='Opus', 't3.agy' -> 't3.antigravity').
     inherited_reply_to = bool(in_reply_to and not args.to)
     alias_requested_model: Optional[str] = None
     if not inherited_reply_to:
@@ -1467,7 +1494,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         and not skip_ui_inherit
         and sender_ui is not None
         and "." not in to_agent
-        and to_agent not in UI_NAMES
+        and (normalize_ui_name(to_agent) or to_agent) not in UI_NAMES
     ):
         to_agent = validate_agent_name(f"{sender_ui}.{to_agent}", field="to")
     # Auto-expand omitted /<scope> on recipient to match sender's /<scope> (when routing.inherit_scope=true,
@@ -2430,10 +2457,28 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     raw_agent = args.agent
     # If configured for a bare harness (e.g. 'claude' or 'antigravity'), auto-disambiguate
     # with the detected UI + project scope (e.g. 't3.claude/a-mail', 'gemini.antigravity/a-mail').
+    # Ignore AMAIL_AGENT when it points to a different harness so one harness's hook never
+    # silently reads another harness's inbox.
     if "." not in raw_agent and "/" not in raw_agent and "@" not in raw_agent:
-        detected = detect_session_identity(home, provider=raw_agent)
-        if detected.get("ui") and detected.get("address"):
-            raw_agent = str(detected["address"])
+        target_harness = validate_harness_name(raw_agent, field="agent")
+        ignore_env_agent = False
+        env_agent = str(os.environ.get("AMAIL_AGENT", "")).strip()
+        if env_agent:
+            try:
+                env_a, _, _ = parse_address(env_agent, field="AMAIL_AGENT")
+                env_h, _, _ = resolve_agent_routing(env_a, registered_agents=registered)
+                if env_h != target_harness:
+                    ignore_env_agent = True
+            except AmailError:
+                ignore_env_agent = True
+        detected = detect_session_identity(
+            home,
+            provider=target_harness,
+            ignore_env_agent=ignore_env_agent,
+        )
+        if detected.get("harness") == target_harness and detected.get("address"):
+            if detected.get("ui") or detected.get("scope"):
+                raw_agent = str(detected["address"])
     agent, scope, _ = parse_address(raw_agent, field="agent")
     harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     display_addr = format_address(agent, scope)
@@ -2582,45 +2627,107 @@ def _detect_desktop_ui(
     return None, None
 
 
-def _detect_agent_from_process_ancestry(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
-    if os.name == "nt" or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
-        return None, None
+def _detect_from_process_ancestry(
+    env: Mapping[str, str],
+    need_ui: bool = True,
+    need_harness: bool = True,
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Walk up to 8 parent processes via a single POSIX `ps` call to detect (ui, ui_src, harness, harness_src).
+
+    Continues walking past harness matches (e.g. 'claude', 'codex') while still looking for an
+    enclosing control-plane UI or Desktop app (e.g. 'T3 Code', 'Cursor', 'Claude.app').
+    """
+    if (
+        os.name == "nt"
+        or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1"
+        or (not need_ui and not need_harness)
+    ):
+        return None, None, None, None
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,comm="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None, None, None
+    if proc.returncode != 0 or not proc.stdout:
+        return None, None, None, None
+
+    proc_table: Dict[int, Tuple[int, str]] = {}
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            p_pid = int(parts[0])
+            p_ppid = int(parts[1])
+        except ValueError:
+            continue
+        proc_table[p_pid] = (p_ppid, parts[2].strip())
+
+    found_ui: Optional[str] = None
+    found_ui_src: Optional[str] = None
+    found_harness: Optional[str] = None
+    found_harness_src: Optional[str] = None
+
+    ui_targets = CONTROL_PLANE_UIS | {"desktop"}
     pid = os.getppid()
     seen = set()
-    for _ in range(6):
+    for _ in range(8):
         if pid <= 1 or pid in seen:
             break
         seen.add(pid)
-        try:
-            proc = subprocess.run(
-                ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=1.0,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
+        entry = proc_table.get(pid)
+        if not entry:
             break
-        line = proc.stdout.strip()
-        if not line:
-            break
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            break
-        try:
-            next_pid = int(parts[0])
-        except ValueError:
-            break
-        comm = parts[1].strip()
+        next_pid, comm = entry
         lower_comm = comm.lower()
-        if "claude.app" in lower_comm or "claude desktop" in lower_comm or "codex.app" in lower_comm:
-            return "desktop", f"proc:{Path(comm).name}"
+        base_name = Path(comm).name
+        if not found_ui and (
+            "claude.app" in lower_comm
+            or "claude desktop" in lower_comm
+            or "codex.app" in lower_comm
+        ):
+            found_ui = "desktop"
+            found_ui_src = f"proc:{base_name}"
         for needle, agent_id in PROCESS_ANCESTRY_PATTERNS:
             if needle in lower_comm:
-                return agent_id, f"proc:{Path(comm).name}"
+                if agent_id in ui_targets:
+                    if not found_ui:
+                        found_ui = agent_id
+                        found_ui_src = f"proc:{base_name}"
+                else:
+                    if not found_harness:
+                        found_harness = agent_id
+                        found_harness_src = f"proc:{base_name}"
+                if (not need_ui or found_ui) and (not need_harness or found_harness):
+                    break
+        if (not need_ui or found_ui) and (not need_harness or found_harness):
+            break
         pid = next_pid
-    return None, None
+    return found_ui, found_ui_src, found_harness, found_harness_src
+
+
+def _slugify_scope_name(raw_name: str) -> Optional[str]:
+    """Normalize a directory basename into a valid SCOPE_NAME_RE slug (<= 32 chars)."""
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", raw_name.lower())
+    slug = re.sub(r"\.{2,}", ".", slug)
+    slug = slug.strip("-._")
+    if len(slug) > 32:
+        slug = slug[:32].rstrip("-._")
+    if not slug:
+        return None
+    try:
+        return validate_scope_name(slug)
+    except AmailError:
+        return None
 
 
 def detect_project_scope(
@@ -2648,12 +2755,9 @@ def detect_project_scope(
         if probe in ignored_dirs:
             break
         if (probe / ".git").exists():
-            slug = re.sub(r"[^a-z0-9_.-]+", "-", probe.name.lower()).strip("-.")
-            if slug and ".." not in slug:
-                try:
-                    return validate_scope_name(slug), f"git_root:{probe}"
-                except AmailError:
-                    return None, None
+            slug = _slugify_scope_name(probe.name)
+            if slug:
+                return slug, f"git_root:{probe}"
             break
         if probe.parent == probe:
             break
@@ -2661,12 +2765,9 @@ def detect_project_scope(
 
     # 2. If caller explicitly passed a non-git project cwd (not $HOME or /), use its basename
     if start_dir and cwd not in ignored_dirs and cwd.name:
-        slug = re.sub(r"[^a-z0-9_.-]+", "-", cwd.name.lower()).strip("-.")
-        if slug and ".." not in slug:
-            try:
-                return validate_scope_name(slug), f"cwd:{cwd}"
-            except AmailError:
-                pass
+        slug = _slugify_scope_name(cwd.name)
+        if slug:
+            return slug, f"cwd:{cwd}"
 
     # 3. Control-plane project root env var (e.g. T3CODE_PROJECT_ROOT)
     if not start_dir:
@@ -2679,12 +2780,9 @@ def detect_project_scope(
             except OSError:
                 continue
             if root_path not in ignored_dirs and root_path.name:
-                slug = re.sub(r"[^a-z0-9_.-]+", "-", root_path.name.lower()).strip("-.")
-                if slug and ".." not in slug:
-                    try:
-                        return validate_scope_name(slug), f"env:{key}"
-                    except AmailError:
-                        pass
+                slug = _slugify_scope_name(root_path.name)
+                if slug:
+                    return slug, f"env:{key}"
 
     return None, None
 
@@ -2696,6 +2794,7 @@ def detect_session_identity(
     ui: Optional[str] = None,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    ignore_env_agent: bool = False,
 ) -> Dict[str, Any]:
     """Resolve this session's canonical <ui>.<harness>[/<scope>] without collisions.
 
@@ -2707,7 +2806,7 @@ def detect_session_identity(
       - T3 Code + Antigravity        -> 't3.antigravity/a-mail'
 
     Precedence:
-      1. AMAIL_AGENT (explicit user override, used verbatim)
+      1. AMAIL_AGENT (explicit user override, used verbatim unless ignore_env_agent=True)
       2. Compose detected UI (--ui / AMAIL_UI / T3CODE_* / Desktop / parent process / default UI for harness)
          with detected harness (--provider / MCP clientInfo / harness env / AMAIL_DEFAULT_AGENT)
     """
@@ -2724,7 +2823,7 @@ def detect_session_identity(
     harness_src: Optional[str] = None
 
     # 1. Explicit user override (used verbatim)
-    env_agent = str(environ.get("AMAIL_AGENT", "")).strip()
+    env_agent = "" if ignore_env_agent else str(environ.get("AMAIL_AGENT", "")).strip()
     if env_agent:
         try:
             a, s, _ = parse_address(env_agent, field="AMAIL_AGENT")
@@ -2742,13 +2841,13 @@ def detect_session_identity(
     if not agent:
         # 2a. Detect UI (--ui / AMAIL_UI -> control-plane env -> MCP clientInfo -> desktop signals)
         if ui and ui.strip():
-            detected_ui = validate_harness_name(ui, field="ui")
+            detected_ui = normalize_ui_name(validate_harness_name(ui, field="ui"))
             ui_src = "arg:ui"
         else:
             env_ui = str(environ.get("AMAIL_UI", "")).strip()
             if env_ui:
                 try:
-                    detected_ui = validate_harness_name(env_ui, field="AMAIL_UI")
+                    detected_ui = normalize_ui_name(validate_harness_name(env_ui, field="AMAIL_UI"))
                     ui_src = "env:AMAIL_UI"
                 except AmailError:
                     pass
@@ -2792,13 +2891,17 @@ def detect_session_identity(
         #     - detects control-plane UI or Desktop app even when --provider is passed
         #     - or detects standalone harness when nothing else matched
         if not detected_ui or not detected_harness:
-            proc_agent, proc_src = _detect_agent_from_process_ancestry(environ)
-            if not detected_ui and proc_agent in (CONTROL_PLANE_UIS | {"desktop"}):
-                detected_ui = proc_agent
-                ui_src = proc_src
-            elif proc_agent and proc_agent not in (CONTROL_PLANE_UIS | {"desktop"}) and not detected_harness:
-                detected_harness = proc_agent
-                harness_src = proc_src
+            proc_ui, proc_ui_src, proc_harness, proc_harness_src = _detect_from_process_ancestry(
+                environ,
+                need_ui=not detected_ui,
+                need_harness=not detected_harness,
+            )
+            if not detected_ui and proc_ui:
+                detected_ui = proc_ui
+                ui_src = proc_ui_src
+            if not detected_harness and proc_harness:
+                detected_harness = proc_harness
+                harness_src = proc_harness_src
 
         # 2d. Soft default harness from MCP config (yields to any explicit or detected harness)
         if not detected_harness:
@@ -2806,16 +2909,12 @@ def detect_session_identity(
             if default_agent:
                 try:
                     a, s, _ = parse_address(default_agent, field="AMAIL_DEFAULT_AGENT")
-                    if "." in a and not detected_ui:
-                        # Respect already-qualified default agent (e.g. 'desktop.claude')
-                        h_def, u_def, _ = resolve_agent_routing(a, registered_agents=registered)
-                        detected_harness = h_def
+                    h_def, u_def, _ = resolve_agent_routing(a, registered_agents=registered)
+                    detected_harness = h_def
+                    harness_src = "env:AMAIL_DEFAULT_AGENT"
+                    if u_def and not detected_ui:
                         detected_ui = u_def
-                        harness_src = "env:AMAIL_DEFAULT_AGENT"
                         ui_src = "env:AMAIL_DEFAULT_AGENT"
-                    else:
-                        detected_harness = a
-                        harness_src = "env:AMAIL_DEFAULT_AGENT"
                     if s and not scope:
                         scope = s
                         scope_source = "env:AMAIL_DEFAULT_AGENT"
@@ -3107,7 +3206,7 @@ def build_parser() -> argparse.ArgumentParser:
     aliases_sub = p_aliases.add_subparsers(dest="aliases_cmd")
     p_aliases_set = aliases_sub.add_parser("set", help="Set a custom model or harness alias in config.json.")
     p_aliases_set.add_argument("alias", help="Alias name (e.g. 'opus', 'agy', 't3.opus').")
-    p_aliases_set.add_argument("target", help="Target address or harness (e.g. 'claude', 't3code.claude').")
+    p_aliases_set.add_argument("target", help="Target address or harness (e.g. 'claude', 't3.claude').")
     p_aliases_set.add_argument(
         "--requested-model",
         dest="requested_model",
@@ -3123,11 +3222,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_config = subparsers.add_parser("config", help="Show, get, set, or reset a-mail preferences in config.json.")
     p_config.add_argument("--json", action="store_true", help="Output JSON.")
     config_sub = p_config.add_subparsers(dest="config_cmd")
-    p_config_get = config_sub.add_parser("get", help="Read a single preference value (e.g. 'routing.inherit_host').")
+    p_config_get = config_sub.add_parser("get", help="Read a single preference value (e.g. 'routing.inherit_scope').")
     p_config_get.add_argument("key", help="Dotted preference key.")
     p_config_get.add_argument("--json", action="store_true", help="Output JSON.")
     p_config_set = config_sub.add_parser("set", help="Set a preference value in config.json.")
-    p_config_set.add_argument("key", help="Dotted preference key (e.g. 'routing.inherit_host').")
+    p_config_set.add_argument("key", help="Dotted preference key (e.g. 'routing.inherit_scope').")
     p_config_set.add_argument("value", help="New value (e.g. 'true', 'false', '80').")
     p_config_set.add_argument("--json", action="store_true", help="Output JSON.")
     p_config_reset = config_sub.add_parser("reset", help="Reset a preference back to its built-in default.")
