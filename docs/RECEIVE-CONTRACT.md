@@ -35,11 +35,11 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 
 ### Address Patterns (lowercased before matching)
 
-Canonical format: `[<ui>.]<harness>[/<project>][@<node>]` (legacy v0.2.0 `<harness>.<model>[/<project>][@<node>]` is also supported).
+Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models travel in the `requested_model` frontmatter header rather than in the address.
 
 - **`<harness>`** owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`.
 - **`<ui>.`** (e.g. `gemini.antigravity`, `desktop.claude`, `cli.claude`, `t3.claude`) scopes delivery within `inbox/<harness>/`: mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, `amail check t3.claude/my-repo` sees it, and `desktop.claude/my-repo` hides it.
-- Legacy **`.<model>`** (e.g. `claude.fable-5-2/my-repo@node`) continues to deliver into `inbox/claude/` with the same scope-like filtering.
+- Legacy v0.2.0 `<harness>.<model>` addresses are deprecated and rejected by MCP `amail_send`/`amail_reply`, though `receive` continues to tolerate messages from older v0.2.0 peers.
 
 | Part | Pattern | Extra Rules |
 | :--- | :--- | :--- |

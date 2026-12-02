@@ -646,6 +646,7 @@ def _dispatch_tool(
             coda_note=_str_or_none(arguments.get("coda_note")),
             coda=False,
             no_coda=bool(arguments.get("no_coda", False)),
+            strict_recipient=True,
         )
         return core._send_core(home, send_ns)
 
@@ -698,6 +699,7 @@ def _dispatch_tool(
             coda_note=_str_or_none(arguments.get("coda_note")),
             coda=False,
             no_coda=bool(arguments.get("no_coda", False)),
+            strict_recipient=True,
         )
         reply_res = core._send_core(home, send_ns)
         archived_res = None

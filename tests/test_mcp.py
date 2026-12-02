@@ -578,33 +578,49 @@ class TestAmailMCP(unittest.TestCase):
         u_chk2 = self.call_tool("amail_check", {"agent": "antigravity"})
         self.assertEqual(u_chk2["undeliverable"], [])
 
-        # Model-qualified <harness>.<model> routes into inbox/<harness>/ and filters like a scope
-        self.call_tool(
+        # The requested model travels in the header: amail_send throws for unresolvable recipients
+        # (a <harness>.<model> address, an unexpanded harness alias, a bare UI, an unknown harness)
+        # instead of delivering into an inbox no session reads.
+        for bad_to, needle in (
+            ("claude.fable-5-2/a-mail", "requested_model"),
+            ("claude.opus", "requested_model='opus'"),
+            ("agy.opus", "known harness"),
+            ("t3", "known harness"),
+            ("nosuchharness", "known harness"),
+        ):
+            resp = self.rpc(
+                "tools/call",
+                {
+                    "name": "amail_send",
+                    "arguments": {
+                        "from": "antigravity",
+                        "to": bad_to,
+                        "thread_name": "mcp-bad-to",
+                        "subject": "Unresolvable",
+                        "body": "Should not deliver.",
+                    },
+                },
+            )
+            self.assertTrue(resp["result"].get("isError"), f"{bad_to!r} should throw: {resp}")
+            self.assertIn(needle, resp["result"]["content"][0]["text"])
+        inbox_dirs = {d.name for d in (self.home / "inbox").iterdir() if d.is_dir()}
+        self.assertFalse(inbox_dirs & {"agy", "t3", "nosuchharness"}, inbox_dirs)
+
+        # The header form is accepted: harness address plus requested_model
+        ok = self.call_tool(
             "amail_send",
             {
                 "from": "antigravity",
-                "to": "claude.fable-5-2/a-mail",
+                "to": "claude/a-mail",
+                "requested_model": "fable-5-2",
                 "thread_name": "mcp-fable",
                 "subject": "For Fable",
-                "body": "Model scoped.",
+                "body": "Model in header.",
             },
         )
-        self.call_tool(
-            "amail_send",
-            {
-                "from": "antigravity",
-                "to": "claude.other-1/a-mail",
-                "thread_name": "mcp-other",
-                "subject": "For Other",
-                "body": "Other model.",
-            },
-        )
-        chk_fable = self.call_tool("amail_check", {"agent": "claude.fable-5-2/a-mail"})
-        fable_threads = {item["frontmatter"]["thread_name"] for item in chk_fable["shown"]}
-        self.assertIn("mcp-via", fable_threads)
-        self.assertIn("mcp-fable", fable_threads)
-        self.assertNotIn("mcp-other", fable_threads)
-
+        self.assertEqual(ok["to"], "claude/a-mail")
+        read_fable = self.call_tool("amail_read", {"id": "mcp-fable"})
+        self.assertEqual(read_fable["frontmatter"]["requested_model"], "fable-5-2")
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 VERSION = "0.3.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
-# (Also accepts legacy v0.2.0 <harness>.<model>[/<project>][@<node>].)
+# Requested models travel in the 'requested_model' header, not the address.
 # <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
 # <ui> (e.g. gemini, desktop, cli, t3, cursor) scopes mail within inbox/<harness>/.
 HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -369,6 +370,33 @@ def resolve_agent_routing(
     if right in known_harnesses and (norm_left in UI_NAMES or left not in known_harnesses):
         return right, norm_left, None
     return left, None, right
+
+
+def require_resolvable_recipient(
+    to_agent: str,
+    registered_agents: Optional[Collection[str]] = None,
+) -> None:
+    """Raise AmailError unless a local recipient resolves to '[<ui>.]<harness>' with a known harness.
+
+    The requested model travels in the message header, so a '<harness>.<model>' address is
+    rejected rather than routed, and a harness nobody reads (an unexpanded alias, a bare UI,
+    a typo) is rejected rather than delivered into an inbox no session checks.
+    """
+    harness, _, model = resolve_agent_routing(to_agent, registered_agents=registered_agents)
+    known = set(DEFAULT_AGENTS)
+    if registered_agents:
+        known.update(str(a).strip().lower() for a in registered_agents)
+    if harness not in known:
+        raise AmailError(
+            f"Recipient {to_agent!r} does not resolve to a known harness "
+            f"({', '.join(sorted(known))}). Use amail_agents to list registered agents."
+        )
+    if model:
+        raise AmailError(
+            f"Recipient {to_agent!r} is not a '<ui>.<harness>' address. "
+            f"Address the harness and put the model in requested_model "
+            f"(e.g. to={harness!r}, requested_model={model!r})."
+        )
 
 
 def agent_harness(address: Any, registered_agents: Optional[Collection[str]] = None) -> str:
@@ -1514,6 +1542,10 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         else alias_requested_model
     )
     is_remote = bool(to_node and to_node != local_node)
+    # MCP callers set strict_recipient: an unresolvable local recipient throws instead of
+    # landing in an inbox no session reads. A remote node's harnesses are not known here.
+    if getattr(args, "strict_recipient", False) and not is_remote:
+        require_resolvable_recipient(to_agent, registered_agents=registered)
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
     if is_remote and not sender_node:
@@ -2716,14 +2748,21 @@ def _detect_from_process_ancestry(
 
 
 def _slugify_scope_name(raw_name: str) -> Optional[str]:
-    """Normalize a directory basename into a valid SCOPE_NAME_RE slug (<= 32 chars)."""
+    """Normalize a directory basename into a valid SCOPE_NAME_RE slug (<= 32 chars).
+
+    Slugs longer than 27 chars are truncated to 19 chars and suffixed with an
+    8-char SHA-256 hash of the full lowercased name (e.g. '<prefix>-<8hex>')
+    so repos sharing a long common prefix never collide.
+    """
     slug = re.sub(r"[^a-z0-9_.-]+", "-", raw_name.lower())
     slug = re.sub(r"\.{2,}", ".", slug)
     slug = slug.strip("-._")
-    if len(slug) > 32:
-        slug = slug[:32].rstrip("-._")
     if not slug:
         return None
+    if len(slug) > 27:
+        digest = hashlib.sha256(raw_name.lower().encode("utf-8")).hexdigest()[:8]
+        prefix = slug[:19].rstrip("-._")
+        slug = f"{prefix}-{digest}" if prefix else digest
     try:
         return validate_scope_name(slug)
     except AmailError:

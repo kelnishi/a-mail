@@ -2442,20 +2442,56 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("t3code-normalized", ctx_cl)
         self.assertNotIn("only-for-agy", ctx_cl)
 
-        # 5. detect_project_scope normalizes long (>32 char), trailing '_', and '..' git repo names
-        long_repo = Path(self._tmpdir.name) / "my-really-long-enterprise-repository-name-over-32-chars"
-        (long_repo / ".git").mkdir(parents=True)
-        who_long = json.loads(
+        # 5. detect_project_scope normalizes long (>27 char -> 19-char prefix + 8-char hash),
+        #    trailing '_', and '..' git repo names
+        import hashlib
+
+        exact27_name = "a" * 27
+        exact27_repo = Path(self._tmpdir.name) / exact27_name
+        (exact27_repo / ".git").mkdir(parents=True)
+        who_27 = json.loads(
             subprocess.run(
                 [sys.executable, str(AMAIL_BIN), "whoami", "--provider", "claude", "--json"],
                 capture_output=True,
                 text=True,
-                cwd=str(long_repo),
+                cwd=str(exact27_repo),
                 env=base_env,
                 check=True,
             ).stdout
         )
-        self.assertEqual(who_long["scope"], "my-really-long-enterprise-reposi")
+        self.assertEqual(who_27["scope"], exact27_name)
+
+        long_name_a = "my-really-long-enterprise-repository-alpha"
+        long_name_b = "my-really-long-enterprise-repository-beta"
+        long_repo_a = Path(self._tmpdir.name) / long_name_a
+        long_repo_b = Path(self._tmpdir.name) / long_name_b
+        (long_repo_a / ".git").mkdir(parents=True)
+        (long_repo_b / ".git").mkdir(parents=True)
+        who_long_a = json.loads(
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "whoami", "--provider", "claude", "--json"],
+                capture_output=True,
+                text=True,
+                cwd=str(long_repo_a),
+                env=base_env,
+                check=True,
+            ).stdout
+        )
+        who_long_b = json.loads(
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "whoami", "--provider", "claude", "--json"],
+                capture_output=True,
+                text=True,
+                cwd=str(long_repo_b),
+                env=base_env,
+                check=True,
+            ).stdout
+        )
+        expected_hash_a = hashlib.sha256(long_name_a.encode("utf-8")).hexdigest()[:8]
+        expected_hash_b = hashlib.sha256(long_name_b.encode("utf-8")).hexdigest()[:8]
+        self.assertEqual(who_long_a["scope"], f"my-really-long-ente-{expected_hash_a}")
+        self.assertEqual(who_long_b["scope"], f"my-really-long-ente-{expected_hash_b}")
+        self.assertNotEqual(who_long_a["scope"], who_long_b["scope"])
 
         under_repo = Path(self._tmpdir.name) / "_demo_repo_"
         (under_repo / ".git").mkdir(parents=True)
