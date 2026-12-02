@@ -2001,6 +2001,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIs(by_key["routing.inherit_ui"]["value"], False)
         self.assertIs(by_key["routing.receive_unqualified_ui"]["value"], True)
         self.assertIs(by_key["routing.hint_unqualified_inbox"]["value"], True)
+        self.assertIs(by_key["routing.confirm_local_send"]["value"], False)
         self.assertEqual(self.run_amail("config", "get", "routing.inherit_ui").stdout.strip(), "false")
 
         # 2. Default inherit_ui=false keeps bare 'claude' UI-unqualified from a t3 sender

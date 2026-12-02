@@ -144,19 +144,23 @@ another agent.
 
 2. **Check for secrets**: Verify the draft contains no tokens, credentials, or
    `.env` values.
-3. **Confirm with the user**: Show the recipient (`--to`), a short memorable
-   **thread name** (`--thread-name`, 2–3 words in kebab-case, e.g.
-   `a-mail-test`, `z1-pcb-review`), subject, priority, and drafted body, then
-   ask for confirmation using your harness's **interactive multiple-choice
-   dialog** (e.g., `ask_question`, `AskUserQuestion`, or equivalent) with
-   options such as **Send**, **Edit draft**, and **Cancel** (fall back to a
-   plain-text confirmation prompt only if no interactive dialog tool is
-   available).
-   - **Cross-node / guest warning**: If the recipient is on another machine
-     (`@<remote-node>` where `<remote-node>` differs from local `amail node`)
-     or is an external guest (`guest:...` or a guest peer node), **explicitly
-     tell the user in plain words** where the message is going (another machine
-     in their fleet, or leaving their fleet to an external guest) before sending.
+3. **Send confirmation policy (default: immediate for local mail)**:
+   - **Local mail (default `routing.confirm_local_send: false`)**: The user's
+     request is the imperative — **send immediately** without asking for a
+     second confirmation (unless the recipient or intent is genuinely
+     ambiguous, or the user enabled `routing.confirm_local_send: true` via
+     `amail config`).
+   - **Cross-node / external guest mail (ALWAYS confirm)**: If the recipient is
+     on another machine (`@<remote-node>` where `<remote-node>` differs from
+     local `amail node`) or is an external guest (`guest:...` or a guest peer
+     node), **always** tell the user in plain words where the message is going
+     and confirm first.
+   - **When confirming** (cross-node/guest, ambiguous recipient, or
+     `routing.confirm_local_send: true`): show the recipient (`--to`), thread
+     name (`--thread-name`), subject, priority, and drafted body, then use your
+     harness's **interactive multiple-choice dialog** (e.g., `ask_question`,
+     `AskUserQuestion`, or equivalent) with options **Send**, **Edit draft**,
+     and **Cancel** (plain-text fallback only if unavailable).
 4. **Send atomically with Coda metadata** using `amail send` (via stdin or a
    temporary body file). Always pass `--thread-name` for new threads (replies
    inherit it automatically from `--in-reply-to`), and pass whatever real
@@ -353,6 +357,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `routing.inherit_ui` | `false` | `false` = explicit UI prefix (`claude` / `Opus` → UI-unqualified `claude/<scope>`, `t3.claude` / `t3.opus` → `t3.claude/<scope>`, `desktop.claude` → `desktop.claude/<scope>`, `gemini.agy` → `gemini.antigravity/<scope>`). Set `true` if you work primarily inside one UI and want bare recipients to inherit `<ui>.` automatically (`--any-ui` / `any_ui: true` opts out per send). |
    | `routing.receive_unqualified_ui` | `true` | When checking `<ui>.<harness>/<scope>`, include UI-unqualified mail addressed to bare `<harness>/<scope>` (like `/a-mail Opus ...`) while always hiding other UIs. Set `false` for strict UI-only inbox isolation. |
    | `routing.hint_unqualified_inbox` | `true` | When `receive_unqualified_ui` is `false`, surface an `also_unread` hint if unread mail is sitting in bare `<harness>/<scope>` so mail is never silently stranded. |
+   | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
    | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
 

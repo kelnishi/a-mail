@@ -126,6 +126,7 @@ DEFAULT_ROUTING: Dict[str, bool] = {
     "inherit_ui": False,
     "receive_unqualified_ui": True,
     "hint_unqualified_inbox": True,
+    "confirm_local_send": False,
 }
 
 # Tunable dotted config keys for `amail config [get|set|reset]`:
@@ -158,6 +159,13 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "bool",
         True,
         "When receive_unqualified_ui=false, print a hint if unread mail is waiting in bare <harness>.",
+    ),
+    "routing.confirm_local_send": (
+        "routing",
+        "confirm_local_send",
+        "bool",
+        False,
+        "Ask for confirmation before sending local a-mail (false = send immediately on user request; cross-node/guest always confirms).",
     ),
     "coda.enabled": (
         "coda",
