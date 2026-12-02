@@ -164,6 +164,7 @@ agy_mcp_p = Path(sys.argv[3])
 agy_mcp = json.load(agy_mcp_p.open())
 assert "existing-srv" in agy_mcp["mcpServers"], "existing Antigravity MCP server clobbered!"
 assert agy_mcp["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from Antigravity!"
+assert agy_mcp["mcpServers"]["a-mail"]["env"] == {"AMAIL_DEFAULT_AGENT": "antigravity"}, "Antigravity MCP should use soft AMAIL_DEFAULT_AGENT"
 assert stat.S_IMODE(agy_mcp_p.stat().st_mode) == 0o600, f"mcp_config.json mode changed to {oct(stat.S_IMODE(agy_mcp_p.stat().st_mode))}"
 
 claude_p = Path(sys.argv[4])
@@ -171,6 +172,7 @@ claude_json = json.load(claude_p.open())
 assert claude_json.get("numStartups") == 42, "existing ~/.claude.json key clobbered!"
 assert "other" in claude_json["mcpServers"], "existing Claude MCP server clobbered!"
 assert claude_json["mcpServers"]["a-mail"]["args"] == ["mcp"], "a-mail MCP missing from ~/.claude.json!"
+assert claude_json["mcpServers"]["a-mail"]["env"] == {"AMAIL_DEFAULT_AGENT": "claude"}, "Claude MCP should use soft AMAIL_DEFAULT_AGENT"
 assert stat.S_IMODE(claude_p.stat().st_mode) == 0o600, f"~/.claude.json mode changed to {oct(stat.S_IMODE(claude_p.stat().st_mode))}"
 
 backup_p = Path(f"{claude_p}.a-mail.bak")

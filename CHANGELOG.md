@@ -2,6 +2,15 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [Unreleased]
+
+### Added / Changed
+- **Automatic harness/wrapper disambiguation (`amail whoami` & MCP `amail_whoami`)**:
+  - Added CLI `amail whoami [--provider <harness>] [--cwd <dir>] [--json]` sharing the same identity resolver as MCP `amail_whoami`.
+  - Composes `<host>.<provider>/<repo>` automatically inside multi-agent control planes such as **T3 Code** (e.g., `t3code.antigravity/a-mail` vs `t3code.claude/a-mail`), isolating wrapped sessions both from standalone harnesses (`inbox/t3code/` vs `inbox/antigravity/`) and from sibling providers inside T3 Code—while ignoring ambiguous server-wide env vars like `CLAUDE_AGENT_SDK_VERSION` under a wrapper.
+  - Changed `install.sh` / `bin/amail_json_cfg.py` MCP config entries from `AMAIL_AGENT` to soft fallback `AMAIL_DEFAULT_AGENT` so importing another harness's MCP config never masks the active client; explicit `AMAIL_AGENT` still takes top priority.
+  - Updated `SKILL.md` to use `amail whoami --provider <harness>` / `amail_whoami` first instead of guessing from a static harness table.
+
 ## [0.2.0] - 2026-12-01
 
 ### Breaking Changes

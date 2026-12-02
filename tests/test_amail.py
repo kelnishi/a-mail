@@ -1232,6 +1232,7 @@ class TestAmailCLI(unittest.TestCase):
             ("check", "--help"),
             ("list", "--help"),
             ("move", "--help"),
+            ("whoami", "--help"),
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
@@ -1532,6 +1533,134 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("fable-proj", hook_txt)
         self.assertNotIn("sonnet-proj", hook_txt)
         self.assertNotIn("other-proj", hook_txt)
+
+    def test_whoami_auto_disambiguates_t3code_and_wrapper_precedence(self) -> None:
+        self.run_amail("init")
+        repo_dir = (Path(self._tmpdir.name) / "demo-repo").resolve()
+        (repo_dir / ".git").mkdir(parents=True)
+
+        def clean_env(**extra: str) -> Dict[str, str]:
+            e = {
+                k: v
+                for k, v in self.env.items()
+                if not any(
+                    k.startswith(pfx)
+                    for pfx in (
+                        "AMAIL_AGENT",
+                        "AMAIL_DEFAULT_AGENT",
+                        "AMAIL_SCOPE",
+                        "T3CODE_",
+                        "T3_CODE_",
+                        "CONDUCTOR_",
+                        "CURSOR_",
+                        "WINDSURF_",
+                        "CODEIUM_",
+                        "OPENCODE",
+                        "ANTIGRAVITY_",
+                        "AGY_",
+                        "CLAUDE",
+                        "CODEX_",
+                        "GEMINI_CLI",
+                    )
+                )
+            }
+            e["AMAIL_NO_PROC_DETECT"] = "1"
+            e.update(extra)
+            return e
+
+        def run_whoami(env_map: Dict[str, str], *args: str) -> subprocess.CompletedProcess:
+            raw = subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "whoami", "--cwd", str(repo_dir), *args],
+                capture_output=True,
+                env=env_map,
+                check=False,
+            )
+            return subprocess.CompletedProcess(
+                args=raw.args,
+                returncode=raw.returncode,
+                stdout=raw.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+                stderr=raw.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n"),
+            )
+
+        # 1. T3 Code host wrapper + --provider composes t3code.<provider>/<repo>,
+        #    and ignores ambiguous CLAUDE_AGENT_SDK_VERSION exported by T3 Code server
+        t3_env = clean_env(
+            T3CODE_PROJECT_ROOT=str(repo_dir),
+            T3CODE_THREAD_ID="b8b7391a-6c4b-44f4-8ad1-8cd61571d72f",
+            CLAUDE_AGENT_SDK_VERSION="0.3.321",
+            AMAIL_DEFAULT_AGENT="antigravity",
+        )
+        # Without --provider, T3 Code resolves cleanly to t3code/demo-repo (NOT t3code.claude!)
+        res_t3 = run_whoami(t3_env, "--json")
+        self.assertEqual(res_t3.returncode, 0, res_t3.stderr)
+        info_t3 = json.loads(res_t3.stdout)
+        self.assertEqual(info_t3["address"], "t3code/demo-repo")
+        self.assertEqual(info_t3["host"], "t3code")
+        self.assertIsNone(info_t3["provider"])
+        self.assertTrue(str(info_t3["sources"]["agent"]).startswith("env:T3CODE_"))
+
+        # With --provider antigravity / claude, T3 Code disambiguates sibling providers!
+        info_t3_agy = json.loads(run_whoami(t3_env, "--provider", "antigravity", "--json").stdout)
+        self.assertEqual(info_t3_agy["address"], "t3code.antigravity/demo-repo")
+        self.assertEqual(info_t3_agy["host"], "t3code")
+        self.assertEqual(info_t3_agy["provider"], "antigravity")
+
+        res_plain = run_whoami(t3_env, "--provider", "antigravity")
+        self.assertEqual(res_plain.returncode, 0)
+        self.assertEqual(res_plain.stdout.strip(), "t3code.antigravity/demo-repo")
+
+        info_t3_claude = json.loads(run_whoami(t3_env, "--provider", "claude", "--json").stdout)
+        self.assertEqual(info_t3_claude["address"], "t3code.claude/demo-repo")
+
+        # Standalone --provider antigravity (no T3 Code wrapper) resolves to antigravity/demo-repo
+        info_standalone = json.loads(run_whoami(clean_env(), "--provider", "antigravity", "--json").stdout)
+        self.assertEqual(info_standalone["address"], "antigravity/demo-repo")
+        self.assertIsNone(info_standalone["host"])
+
+        # End-to-end mailbox isolation: t3code.antigravity, t3code.claude, and standalone antigravity do not collide
+        self.run_amail("send", "--from", "codex", "--to", "t3code.antigravity/demo-repo", "--thread-name", "for-t3-agy", "--subject", "T3 Agy", "--body", "hi")
+        self.run_amail("send", "--from", "codex", "--to", "t3code.claude/demo-repo", "--thread-name", "for-t3-claude", "--subject", "T3 Claude", "--body", "hi")
+        self.run_amail("send", "--from", "codex", "--to", "antigravity/demo-repo", "--thread-name", "for-standalone-agy", "--subject", "Standalone Agy", "--body", "hi")
+
+        chk_t3_agy = json.loads(self.run_amail("check", "t3code.antigravity/demo-repo", "--json").stdout)
+        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_t3_agy["shown"]], ["for-t3-agy"])
+        chk_t3_cl = json.loads(self.run_amail("check", "t3code.claude/demo-repo", "--json").stdout)
+        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_t3_cl["shown"]], ["for-t3-claude"])
+        chk_st_agy = json.loads(self.run_amail("check", "antigravity/demo-repo", "--json").stdout)
+        self.assertEqual([m["frontmatter"]["thread_name"] for m in chk_st_agy["shown"]], ["for-standalone-agy"])
+
+        # 2. Explicit AMAIL_AGENT override beats T3CODE_* wrapper detection
+        override_env = clean_env(
+            AMAIL_AGENT="custom-bot",
+            T3CODE_PROJECT_ROOT=str(repo_dir),
+        )
+        info_ov = json.loads(run_whoami(override_env, "--json").stdout)
+        self.assertEqual(info_ov["address"], "custom-bot/demo-repo")
+        self.assertEqual(info_ov["sources"]["agent"], "env:AMAIL_AGENT")
+
+        # 3. Standalone Claude SDK env (no T3 Code wrapper) resolves to claude,
+        #    even if user shell dotfiles export AGY_* feature flags like AGY_ENABLE_HUB
+        claude_env = clean_env(
+            AGY_ENABLE_HUB="1",
+            CLAUDE_AGENT_SDK_VERSION="0.3.321",
+            AMAIL_DEFAULT_AGENT="antigravity",
+        )
+        info_cl = json.loads(run_whoami(claude_env, "--json").stdout)
+        self.assertEqual(info_cl["address"], "claude/demo-repo")
+        self.assertEqual(info_cl["sources"]["agent"], "env:CLAUDE_AGENT_SDK_VERSION")
+
+        # 4. Soft AMAIL_DEFAULT_AGENT is used when no wrapper or provider signal is present
+        fallback_env = clean_env(AMAIL_DEFAULT_AGENT="antigravity")
+        info_fb = json.loads(run_whoami(fallback_env, "--json").stdout)
+        self.assertEqual(info_fb["address"], "antigravity/demo-repo")
+        self.assertEqual(info_fb["sources"]["agent"], "env:AMAIL_DEFAULT_AGENT")
+
+        # 5. Completely undetectable environment (even with AGY_ENABLE_HUB) exits 1 in text mode
+        unknown_env = clean_env(AGY_ENABLE_HUB="1")
+        res_unk_txt = run_whoami(unknown_env)
+        self.assertEqual(res_unk_txt.returncode, 1)
+        info_unk = json.loads(run_whoami(unknown_env, "--json").stdout)
+        self.assertIsNone(info_unk["address"])
 
 
 if __name__ == "__main__":

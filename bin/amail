@@ -15,9 +15,10 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 VERSION = "0.2.0"
 
@@ -33,6 +34,66 @@ VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_ARCHIVE_STATUSES = ("completed", "rejected", "forwarded", "undeliverable")
 DEFAULT_AGENTS = ("antigravity", "claude", "codex")
 MAX_MESSAGE_BYTES = 64 * 1024  # 64 KiB limit enforced on both send and receive
+
+# Host-wrapper env vars take priority over underlying provider SDK vars and MCP clientInfo
+# so wrappers like T3 Code don't collide with standalone Antigravity / Claude / Codex.
+# Patterns ending in '_' match by prefix; others match exact variable names.
+HOST_WRAPPER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("T3CODE_", "t3code"),
+    ("T3_CODE_", "t3code"),
+    ("CONDUCTOR_WORKSPACE_PATH", "conductor"),
+    ("CONDUCTOR_ROOT_PATH", "conductor"),
+    ("CURSOR_TRACE_ID", "cursor"),
+    ("CURSOR_AGENT", "cursor"),
+    ("CURSOR_CLI", "cursor"),
+    ("WINDSURF_SESSION", "windsurf"),
+    ("CODEIUM_EDITOR", "windsurf"),
+    ("OPENCODE_SESSION", "opencode"),
+)
+
+CLIENT_NAME_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("t3code", "t3code"),
+    ("t3-code", "t3code"),
+    ("t3 code", "t3code"),
+    ("conductor", "conductor"),
+    ("cursor", "cursor"),
+    ("windsurf", "windsurf"),
+    ("codeium", "windsurf"),
+    ("opencode", "opencode"),
+    ("antigravity", "antigravity"),
+    ("gemini-coder", "antigravity"),
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("copilot", "copilot"),
+    ("gemini", "gemini"),
+)
+
+PROVIDER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("ANTIGRAVITY_", "antigravity"),
+    ("CLAUDECODE", "claude"),
+    ("CLAUDE_CODE_", "claude"),
+    ("CLAUDE_AGENT_SDK_", "claude"),
+    ("CODEX_", "codex"),
+    ("GEMINI_CLI", "gemini"),
+)
+
+# Env patterns that a control plane (like T3 Code) may export globally to all child threads
+# regardless of which underlying provider is active, so they should not infer provider under a wrapper.
+WRAPPER_AMBIGUOUS_PROVIDER_ENVS = ("CLAUDE_AGENT_SDK_",)
+
+HOST_WRAPPER_NAMES = frozenset({"t3code", "conductor", "cursor", "windsurf", "opencode"})
+
+PROCESS_ANCESTRY_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("t3 code", "t3code"),
+    ("t3code", "t3code"),
+    ("conductor", "conductor"),
+    ("cursor", "cursor"),
+    ("windsurf", "windsurf"),
+    ("opencode", "opencode"),
+    ("antigravity", "antigravity"),
+    ("claude", "claude"),
+    ("codex", "codex"),
+)
 
 FRONTMATTER_KEY_ORDER = (
     "id",
@@ -1843,6 +1904,292 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def map_client_name_to_agent(client_name: str) -> Optional[str]:
+    lower = client_name.strip().lower()
+    if not lower:
+        return None
+    for needle, agent_id in CLIENT_NAME_PATTERNS:
+        if needle in lower:
+            return agent_id
+    return None
+
+
+def _match_env_patterns(
+    env: Mapping[str, str],
+    patterns: Tuple[Tuple[str, str], ...],
+) -> Tuple[Optional[str], Optional[str]]:
+    for pattern, agent_id in patterns:
+        if pattern.endswith("_"):
+            for key, val in env.items():
+                if key.startswith(pattern) and str(val).strip():
+                    return agent_id, f"env:{key}"
+        else:
+            if str(env.get(pattern, "")).strip():
+                return agent_id, f"env:{pattern}"
+    return None, None
+
+
+def _detect_agent_from_process_ancestry(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
+    if os.name == "nt" or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
+        return None, None
+    pid = os.getppid()
+    seen = set()
+    for _ in range(6):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            break
+        line = proc.stdout.strip()
+        if not line:
+            break
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            break
+        try:
+            next_pid = int(parts[0])
+        except ValueError:
+            break
+        comm = parts[1].strip()
+        lower_comm = comm.lower()
+        for needle, agent_id in PROCESS_ANCESTRY_PATTERNS:
+            if needle in lower_comm:
+                return agent_id, f"proc:{Path(comm).name}"
+        pid = next_pid
+    return None, None
+
+
+def detect_project_scope(
+    start_dir: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Derive a clean project scope from git repo root (or host project root / explicit CWD)."""
+    environ = env if env is not None else os.environ
+    try:
+        cwd = Path(start_dir).expanduser().resolve() if start_dir else Path.cwd().resolve()
+    except OSError:
+        return None, None
+
+    home_dir = Path.home().resolve()
+    ignored_dirs = {
+        Path("/").resolve(),
+        home_dir,
+        Path("/tmp").resolve() if Path("/tmp").exists() else Path("/tmp"),
+        Path("/private/tmp").resolve() if Path("/private/tmp").exists() else Path("/private/tmp"),
+    }
+
+    # 1. Prefer nearest enclosing .git directory/file root (never treat $HOME/.git as a project scope)
+    probe = cwd
+    while True:
+        if probe in ignored_dirs:
+            break
+        if (probe / ".git").exists():
+            slug = re.sub(r"[^a-z0-9_.-]+", "-", probe.name.lower()).strip("-.")
+            if slug and ".." not in slug:
+                try:
+                    return validate_scope_name(slug), f"git_root:{probe}"
+                except AmailError:
+                    return None, None
+            break
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+
+    # 2. If caller explicitly passed a non-git project cwd (not $HOME or /), use its basename
+    if start_dir and cwd not in ignored_dirs and cwd.name:
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", cwd.name.lower()).strip("-.")
+        if slug and ".." not in slug:
+            try:
+                return validate_scope_name(slug), f"cwd:{cwd}"
+            except AmailError:
+                pass
+
+    # 3. Host wrapper project root env var (e.g. T3CODE_PROJECT_ROOT)
+    if not start_dir:
+        for key in ("T3CODE_PROJECT_ROOT", "CONDUCTOR_WORKSPACE_PATH"):
+            raw_root = str(environ.get(key, "")).strip()
+            if not raw_root:
+                continue
+            try:
+                root_path = Path(raw_root).expanduser().resolve()
+            except OSError:
+                continue
+            if root_path not in ignored_dirs and root_path.name:
+                slug = re.sub(r"[^a-z0-9_.-]+", "-", root_path.name.lower()).strip("-.")
+                if slug and ".." not in slug:
+                    try:
+                        return validate_scope_name(slug), f"env:{key}"
+                    except AmailError:
+                        pass
+
+    return None, None
+
+
+def detect_session_identity(
+    home: Path,
+    client_name: str = "",
+    provider: Optional[str] = None,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Resolve this session's canonical <harness>[.<provider>][/<scope>] without collisions.
+
+    Precedence:
+      1. AMAIL_AGENT (explicit user override)
+      2. Compose detected host wrapper (e.g. t3code from T3CODE_* / parent process)
+         with detected or explicit provider (e.g. antigravity, claude, codex)
+         -> 't3code.antigravity/a-mail', 't3code.claude/a-mail', etc.
+      3. Standalone provider (from --provider, MCP clientInfo, provider env vars, or process)
+         -> 'antigravity/a-mail', 'claude/a-mail', 'codex/a-mail'
+      4. AMAIL_DEFAULT_AGENT (soft fallback from harness MCP configs)
+    """
+    environ = env if env is not None else os.environ
+    agent: Optional[str] = None
+    scope: Optional[str] = None
+    agent_source: Optional[str] = None
+    scope_source: Optional[str] = None
+    host_wrapper: Optional[str] = None
+    wrapper_src: Optional[str] = None
+    detected_provider: Optional[str] = None
+    provider_src: Optional[str] = None
+
+    # 1. Explicit user override
+    env_agent = str(environ.get("AMAIL_AGENT", "")).strip()
+    if env_agent:
+        try:
+            a, s, _ = parse_address(env_agent, field="AMAIL_AGENT")
+            agent = a
+            agent_source = "env:AMAIL_AGENT"
+            if s:
+                scope = s
+                scope_source = "env:AMAIL_AGENT"
+        except AmailError:
+            pass
+
+    if not agent:
+        # 2a. Detect host wrapper (control plane like T3 Code, Cursor, Windsurf, Conductor)
+        host_wrapper, wrapper_src = _match_env_patterns(environ, HOST_WRAPPER_ENV_PATTERNS)
+
+        mapped_client = map_client_name_to_agent(client_name) if client_name else None
+        if not host_wrapper and mapped_client in HOST_WRAPPER_NAMES:
+            host_wrapper = mapped_client
+            wrapper_src = f"clientInfo:{client_name}"
+
+        # 2b. Detect underlying provider (--provider -> MCP clientInfo -> provider env)
+        if provider and provider.strip():
+            detected_provider = validate_harness_name(provider, field="provider")
+            provider_src = "arg:provider"
+        elif mapped_client and mapped_client not in HOST_WRAPPER_NAMES:
+            detected_provider = mapped_client
+            provider_src = f"clientInfo:{client_name}"
+        else:
+            env_patterns = (
+                tuple(
+                    p for p in PROVIDER_ENV_PATTERNS
+                    if p[0] not in WRAPPER_AMBIGUOUS_PROVIDER_ENVS
+                )
+                if host_wrapper
+                else PROVIDER_ENV_PATTERNS
+            )
+            prov_agent, prov_src = _match_env_patterns(environ, env_patterns)
+            if prov_agent:
+                detected_provider = prov_agent
+                provider_src = prov_src
+
+        # 2c. Parent process ancestry fallback (POSIX):
+        #     - detects wrapper even when --provider is passed (e.g. T3 Code without env)
+        #     - or detects standalone harness when nothing else matched
+        if not host_wrapper:
+            proc_agent, proc_src = _detect_agent_from_process_ancestry(environ)
+            if proc_agent in HOST_WRAPPER_NAMES:
+                host_wrapper = proc_agent
+                wrapper_src = proc_src
+            elif proc_agent and not detected_provider:
+                detected_provider = proc_agent
+                provider_src = proc_src
+
+        # 2d. Compose <wrapper>.<provider> when wrapped, else standalone <wrapper> or <provider>
+        if host_wrapper and detected_provider and detected_provider != host_wrapper:
+            agent = f"{host_wrapper}.{detected_provider}"
+            agent_source = f"{wrapper_src}+{provider_src}"
+        elif host_wrapper:
+            agent = host_wrapper
+            agent_source = wrapper_src
+        elif detected_provider:
+            agent = detected_provider
+            agent_source = provider_src
+
+    # 3. Soft default from harness MCP config (yields to any explicit or detected client/wrapper)
+    if not agent:
+        default_agent = str(environ.get("AMAIL_DEFAULT_AGENT", "")).strip()
+        if default_agent:
+            try:
+                a, s, _ = parse_address(default_agent, field="AMAIL_DEFAULT_AGENT")
+                agent = a
+                agent_source = "env:AMAIL_DEFAULT_AGENT"
+                if s and not scope:
+                    scope = s
+                    scope_source = "env:AMAIL_DEFAULT_AGENT"
+            except AmailError:
+                pass
+
+    env_scope = str(environ.get("AMAIL_SCOPE", "")).strip()
+    if not scope and env_scope:
+        try:
+            scope = validate_scope_name(env_scope, field="AMAIL_SCOPE")
+            scope_source = "env:AMAIL_SCOPE"
+        except AmailError:
+            pass
+
+    if not scope:
+        detected_scope, detected_src = detect_project_scope(start_dir=cwd, env=environ)
+        if detected_scope:
+            scope = detected_scope
+            scope_source = detected_src
+
+    cfg = load_config(home)
+    node = get_local_node(cfg)
+    address = format_address(agent, scope) if agent else None
+    return {
+        "address": address,
+        "agent": agent,
+        "host": host_wrapper,
+        "provider": detected_provider,
+        "scope": scope,
+        "node": node,
+        "sources": {
+            "agent": agent_source,
+            "scope": scope_source,
+            "client_info": client_name or None,
+        },
+    }
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    """Print this session's auto-detected <agent>[/<scope>] identity."""
+    home = get_amail_home(args.home)
+    info = detect_session_identity(home, provider=args.provider, cwd=args.cwd)
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    if not info.get("address"):
+        raise AmailError(
+            "Could not auto-identify harness; pass --provider <harness> (e.g. 'antigravity', 'claude', 'codex'), "
+            "set AMAIL_AGENT, or run 'amail agents' to see registered agents."
+        )
+    print(info["address"])
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Run the zero-dependency MCP stdio server exposing a-mail tools."""
     home = get_amail_home(args.home)
@@ -2082,6 +2429,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_node_set.add_argument("name", help="Node name (lowercase hostname label, e.g. 'mac-studio').")
     p_node_set.add_argument("--json", action="store_true", help="Output JSON.")
     p_node.set_defaults(func=cmd_node)
+
+    # whoami
+    p_whoami = subparsers.add_parser(
+        "whoami",
+        help="Auto-detect this session's <harness>[.<provider>][/<scope>] identity (for CLI parity with MCP amail_whoami).",
+    )
+    p_whoami.add_argument(
+        "--provider",
+        default=None,
+        help="Optional underlying harness name (e.g. antigravity, claude, codex); composed as <host>.<provider> inside wrappers like T3 Code.",
+    )
+    p_whoami.add_argument(
+        "--cwd",
+        default=None,
+        help="Optional workspace path to derive project /<scope>.",
+    )
+    p_whoami.add_argument("--json", action="store_true", help="Output JSON with detection sources.")
+    p_whoami.set_defaults(func=cmd_whoami)
 
     # mcp
     p_mcp = subparsers.add_parser(

@@ -49,15 +49,20 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 
 Determine your own agent ID before reading or sending mail:
 
-| Harness | Agent ID (`<self>`) |
-| :--- | :--- |
-| Antigravity | `antigravity` |
-| Claude Code | `claude` |
-| Codex | `codex` |
+1. **Always auto-detect first** so multi-agent control planes (such as **T3 Code**, **Cursor**, **Windsurf**, **Conductor**, etc.) never collide with standalone harnesses or sibling providers on the same repo:
+   - **MCP:** call `amail_whoami` (or omit `agent` / `from` and let the server compose `<host>.<provider>/<scope>` automatically, e.g., `t3code.antigravity/my-repo` or `t3code.claude/my-repo`).
+   - **CLI:** run `~/.a-mail/bin/amail whoami --provider <your-harness>` (for example `amail whoami --provider antigravity`, `claude`, or `codex`).
+     - Standalone Antigravity → `antigravity/<repo>`
+     - Antigravity inside T3 Code → `t3code.antigravity/<repo>`
+     - Claude inside T3 Code → `t3code.claude/<repo>`
+2. `whoami` resolves identity in priority order: `$AMAIL_AGENT` (explicit override) → host wrapper (`T3CODE_*` / parent process) composed with `--provider` or MCP `clientInfo` → standalone provider → `$AMAIL_DEFAULT_AGENT` (soft fallback) + enclosing git repo root.
+3. Only if `whoami` cannot detect your harness, fall back to the table below, check `~/.a-mail/bin/amail agents`, or ask the user which agent ID to use:
 
-If `$AMAIL_AGENT` is set in the environment (including a scoped address like
-`claude/my-repo`), use that value. If you are running in another harness, check
-`~/.a-mail/bin/amail agents` or ask the user which agent ID to use.
+| Harness / Host | Standalone ID | Inside T3 Code |
+| :--- | :--- | :--- |
+| Antigravity | `antigravity` | `t3code.antigravity` |
+| Claude Code / Desktop | `claude` | `t3code.claude` |
+| Codex | `codex` | `t3code.codex` |
 
 ### Scoped & Federated Addressing (`<harness>[.<model>][/<scope>][@<node>]`)
 
@@ -284,6 +289,7 @@ reject).
 
 | Command | Purpose |
 | :--- | :--- |
+| `~/.a-mail/bin/amail whoami [--provider <harness>] [--cwd <dir>] [--json]` | Auto-detect this session's `<harness>[.<provider>][/<scope>]` identity (e.g., `t3code.antigravity/my-repo`) |
 | `~/.a-mail/bin/amail check <agent>` | List + read unread inbox messages in one command (`--limit 5`, `--headers-only`, `--json`) |
 | `~/.a-mail/bin/amail reply <id\|thread_name> --from <self> --body "..."` | Reply (inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |

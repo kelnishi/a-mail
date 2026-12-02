@@ -197,9 +197,33 @@ class TestAmailMCP(unittest.TestCase):
         sub_dir = repo_dir / "src" / "gateway"
         sub_dir.mkdir(parents=True)
 
-        env = self.env.copy()
-        env.pop("AMAIL_AGENT", None)
-        env.pop("AMAIL_SCOPE", None)
+        env = {
+            k: v
+            for k, v in self.env.items()
+            if not any(
+                k.startswith(pfx)
+                for pfx in (
+                    "AMAIL_AGENT",
+                    "AMAIL_DEFAULT_AGENT",
+                    "AMAIL_SCOPE",
+                    "T3CODE_",
+                    "T3_CODE_",
+                    "CONDUCTOR_",
+                    "CURSOR_",
+                    "WINDSURF_",
+                    "CODEIUM_",
+                    "OPENCODE",
+                    "ANTIGRAVITY_",
+                    "AGY_",
+                    "CLAUDE",
+                    "CODEX_",
+                    "GEMINI_CLI",
+                )
+            )
+        }
+        # Soft AMAIL_DEFAULT_AGENT from an imported config must NOT override MCP clientInfo!
+        env["AMAIL_DEFAULT_AGENT"] = "antigravity"
+        env["AMAIL_NO_PROC_DETECT"] = "1"
         proc = subprocess.Popen(
             [sys.executable, str(AMAIL_BIN), "mcp"],
             stdin=subprocess.PIPE,
@@ -282,6 +306,54 @@ class TestAmailMCP(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr and not proc.stderr.closed:
                 proc.stderr.close()
+
+        # Now spawn inside simulated T3 Code env + MCP clientInfo 'claude-code' -> 't3code.claude/sample-app'
+        t3_env = dict(env)
+        t3_env["T3CODE_PROJECT_ROOT"] = str(repo_dir)
+        t3_env["T3CODE_THREAD_ID"] = "b8b7391a-6c4b-44f4-8ad1-8cd61571d72f"
+        t3_proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            cwd=str(sub_dir),
+            env=t3_env,
+            bufsize=1,
+        )
+        try:
+            def rpc_t3(req_id: int, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+                req: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                if params is not None:
+                    req["params"] = params
+                assert t3_proc.stdin is not None and t3_proc.stdout is not None
+                t3_proc.stdin.write(json.dumps(req) + "\n")
+                t3_proc.stdin.flush()
+                return json.loads(t3_proc.stdout.readline())
+
+            rpc_t3(
+                1,
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "claude-code", "version": "2.0"},
+                },
+            )
+            r_who = rpc_t3(2, "tools/call", {"name": "amail_whoami", "arguments": {}})
+            t3_who = json.loads(r_who["result"]["content"][0]["text"])
+            self.assertEqual(t3_who["address"], "t3code.claude/sample-app")
+            self.assertEqual(t3_who["host"], "t3code")
+            self.assertEqual(t3_who["provider"], "claude")
+        finally:
+            if t3_proc.stdin and not t3_proc.stdin.closed:
+                t3_proc.stdin.close()
+            t3_proc.wait(timeout=5)
+            if t3_proc.stdout and not t3_proc.stdout.closed:
+                t3_proc.stdout.close()
+            if t3_proc.stderr and not t3_proc.stderr.closed:
+                t3_proc.stderr.close()
 
     def test_mcp_group_c_via_outbox_and_undeliverable(self) -> None:
         self.rpc(

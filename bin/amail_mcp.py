@@ -19,74 +19,6 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
 SERVER_VERSION = "0.2.0"
 
-CLIENT_NAME_PATTERNS: Tuple[Tuple[str, str], ...] = (
-    ("antigravity", "antigravity"),
-    ("gemini-coder", "antigravity"),
-    ("claude", "claude"),
-    ("codex", "codex"),
-    ("cursor", "cursor"),
-    ("windsurf", "windsurf"),
-    ("codeium", "windsurf"),
-    ("opencode", "opencode"),
-    ("copilot", "copilot"),
-    ("gemini", "gemini"),
-)
-
-
-def _map_client_name_to_agent(client_name: str) -> Optional[str]:
-    lower = client_name.strip().lower()
-    if not lower:
-        return None
-    for needle, agent_id in CLIENT_NAME_PATTERNS:
-        if needle in lower:
-            return agent_id
-    return None
-
-
-def _detect_project_scope(core: Any, start_dir: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    """Derive a clean project scope from git repo root (or non-home project CWD)."""
-    try:
-        cwd = Path(start_dir).expanduser().resolve() if start_dir else Path.cwd().resolve()
-    except OSError:
-        return None, None
-
-    home_dir = Path.home().resolve()
-    ignored_dirs = {
-        Path("/").resolve(),
-        home_dir,
-        Path("/tmp").resolve() if Path("/tmp").exists() else Path("/tmp"),
-        Path("/private/tmp").resolve() if Path("/private/tmp").exists() else Path("/private/tmp"),
-    }
-
-    # 1. Prefer nearest enclosing .git directory/file root (never treat $HOME/.git as a project scope)
-    probe = cwd
-    while True:
-        if probe in ignored_dirs:
-            break
-        if (probe / ".git").exists():
-            slug = re.sub(r"[^a-z0-9_.-]+", "-", probe.name.lower()).strip("-.")
-            if slug and ".." not in slug:
-                try:
-                    return core.validate_scope_name(slug), f"git_root:{probe}"
-                except core.AmailError:
-                    return None, None
-            break
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-
-    # 2. If caller explicitly passed a non-git project cwd (not $HOME or /), use its basename
-    if start_dir and cwd not in ignored_dirs and cwd.name:
-        slug = re.sub(r"[^a-z0-9_.-]+", "-", cwd.name.lower()).strip("-.")
-        if slug and ".." not in slug:
-            try:
-                return core.validate_scope_name(slug), f"cwd:{cwd}"
-            except core.AmailError:
-                pass
-
-    return None, None
-
-
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
 
@@ -99,58 +31,19 @@ class SessionIdentity:
             self.client_name = str(client_info.get("name") or "")
             self.client_version = str(client_info.get("version") or "")
 
-    def resolve(self, core: Any, home: Path, cwd: Optional[str] = None) -> Dict[str, Any]:
-        agent: Optional[str] = None
-        scope: Optional[str] = None
-        agent_source: Optional[str] = None
-        scope_source: Optional[str] = None
-
-        env_agent = os.environ.get("AMAIL_AGENT", "").strip()
-        if env_agent:
-            try:
-                a, s, _ = core.parse_address(env_agent, field="AMAIL_AGENT")
-                agent = a
-                agent_source = "env:AMAIL_AGENT"
-                if s:
-                    scope = s
-                    scope_source = "env:AMAIL_AGENT"
-            except core.AmailError:
-                pass
-
-        if not agent and self.client_name:
-            mapped = _map_client_name_to_agent(self.client_name)
-            if mapped:
-                agent = mapped
-                agent_source = f"clientInfo:{self.client_name}"
-
-        env_scope = os.environ.get("AMAIL_SCOPE", "").strip()
-        if not scope and env_scope:
-            try:
-                scope = core.validate_scope_name(env_scope, field="AMAIL_SCOPE")
-                scope_source = "env:AMAIL_SCOPE"
-            except core.AmailError:
-                pass
-
-        if not scope:
-            detected_scope, detected_src = _detect_project_scope(core, start_dir=cwd)
-            if detected_scope:
-                scope = detected_scope
-                scope_source = detected_src
-
-        cfg = core.load_config(home)
-        node = core.get_local_node(cfg)
-        address = core.format_address(agent, scope) if agent else None
-        return {
-            "address": address,
-            "agent": agent,
-            "scope": scope,
-            "node": node,
-            "sources": {
-                "agent": agent_source,
-                "scope": scope_source,
-                "client_info": self.client_name or None,
-            },
-        }
+    def resolve(
+        self,
+        core: Any,
+        home: Path,
+        cwd: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return core.detect_session_identity(
+            home,
+            client_name=self.client_name,
+            provider=provider,
+            cwd=cwd,
+        )
 
 CODA_SCHEMA_PROPS: Dict[str, Any] = {
     "model": {
@@ -205,11 +98,16 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "amail_whoami",
         "description": (
             "Return this session's auto-detected a-mail identity (<agent>[/<scope>]) and local "
-            "node name (derived from AMAIL_AGENT, MCP clientInfo, and enclosing git repo root)."
+            "node name (derived from AMAIL_AGENT, host-wrapper env/process detection such as "
+            "T3 Code, MCP clientInfo, AMAIL_DEFAULT_AGENT, and enclosing git repo root)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "provider": {
+                    "type": "string",
+                    "description": "Optional underlying harness name (e.g. 'antigravity', 'claude', 'codex') to compose '<host>.<provider>/<scope>' inside multi-agent control planes like T3 Code.",
+                },
                 "cwd": {
                     "type": "string",
                     "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
@@ -471,7 +369,12 @@ def _dispatch_tool(
     cwd_arg = _str_or_none(arguments.get("cwd"))
 
     if name == "amail_whoami":
-        return sess_id.resolve(core, home, cwd=cwd_arg)
+        return sess_id.resolve(
+            core,
+            home,
+            cwd=cwd_arg,
+            provider=_str_or_none(arguments.get("provider")),
+        )
 
     if name == "amail_agents":
         cfg = core.load_config(home)
