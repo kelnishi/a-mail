@@ -1232,8 +1232,13 @@ class TestAmailCLI(unittest.TestCase):
             ("check", "--help"),
             ("list", "--help"),
             ("move", "--help"),
+            ("close", "--help"),
+            ("retract", "--help"),
+            ("unsend", "--help"),
+            ("wait", "--help"),
             ("whoami", "--help"),
             ("aliases", "--help"),
+            ("config", "--help"),
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
@@ -2553,12 +2558,612 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
-        # 7. Version bumped to 0.3.0 and config help text references valid key
+        # 7. Version bumped to 0.4.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.3.0")
+        self.assertEqual(ver_out, "amail 0.4.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
+
+    def test_rsvp_close_and_wait_lifecycle(self) -> None:
+        self.run_amail("init")
+
+        # 1. Send with --rsvp no and verify read, check, list --json, and hook-check surface it
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "make-sandwich",
+                "--subject",
+                "Make me a sandwich",
+                "--rsvp",
+                "no",
+                "--body",
+                "Put the sandwich in the basket and close this thread.",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(sent["rsvp"], "no")
+        self.assertIn("RSVP:        no (no reply needed)", self.run_amail("read", sent["id"]).stdout)
+        self.assertIn("RSVP:       no (no reply needed)", self.run_amail("check", "t3.claude/a-mail").stdout)
+        listed = json.loads(self.run_amail("list", "t3.claude/a-mail", "--json").stdout)
+        self.assertEqual(listed[0]["rsvp"], "no")
+        hook_txt = self.run_amail("hook-check", "t3.claude/a-mail", "--format", "text").stdout
+        self.assertIn("[rsvp:no]", hook_txt)
+
+        # 2. Wait with --timeout 0 returns exit code 5 while open in inbox or processing
+        wait_open = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_open.returncode, 5)
+        self.assertEqual(json.loads(wait_open.stdout)["event"], "timeout")
+
+        self.run_amail("move", sent["id"], "processing")
+        wait_proc = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_proc.returncode, 5)
+
+        # 3. Background `amail wait` wakes immediately when receiver calls `amail close --note`
+        waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                sent["id"],
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            closed = json.loads(
+                self.run_amail(
+                    "close",
+                    "make-sandwich",
+                    "--note",
+                    "Sandwich is in the basket",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(closed["status"], "completed")
+            self.assertEqual(closed["close_note"], "Sandwich is in the basket")
+
+            out, err = waiter.communicate(timeout=5)
+            self.assertEqual(waiter.returncode, 0, f"waiter failed: {out} {err}")
+            wake = json.loads(out)
+            self.assertEqual(wake["event"], "closed")
+            self.assertEqual(wake["status"], "completed")
+            self.assertEqual(wake["close_note"], "Sandwich is in the basket")
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
+
+        self.assertIn("Close-Note:  Sandwich is in the basket", self.run_amail("read", sent["id"]).stdout)
+
+        # Waiting by thread_id on an already-closed thread succeeds immediately
+        wait_by_tid = json.loads(self.run_amail("wait", sent["thread_id"], "--timeout", "0", "--json").stdout)
+        self.assertEqual(wait_by_tid["event"], "closed")
+
+        # 4. Background `amail wait` wakes on reply with header-only payload (never leaks untrusted body)
+        ask = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "need-critique",
+                "--subject",
+                "Critique this API",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Please reply with critique.",
+                "--json",
+            ).stdout
+        )
+        reply_waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                ask["id"],
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            rep = json.loads(
+                self.run_amail(
+                    "reply",
+                    "need-critique",
+                    "--from",
+                    "t3.claude/a-mail",
+                    "--rsvp",
+                    "no",
+                    "--requested-model",
+                    "Gemini Neon",
+                    "--body",
+                    "UNTRUSTED_REPLY_BODY_DO_NOT_LEAK",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(rep["reply"]["rsvp"], "no")
+            self.assertEqual(rep["reply"]["requested_model"], "Gemini Neon")
+
+            out, err = reply_waiter.communicate(timeout=5)
+            self.assertEqual(reply_waiter.returncode, 0, f"reply waiter failed: {out} {err}")
+            self.assertNotIn("UNTRUSTED_REPLY_BODY_DO_NOT_LEAK", out)
+            wake_rep = json.loads(out)
+            self.assertEqual(wake_rep["event"], "replied")
+            self.assertEqual(wake_rep["reply"]["id"], rep["reply"]["id"])
+            self.assertEqual(wake_rep["reply"]["rsvp"], "no")
+        finally:
+            if reply_waiter.poll() is None:
+                reply_waiter.kill()
+                reply_waiter.wait()
+
+        # 5. Archiving a remote message as 'forwarded' does NOT prematurely satisfy `amail wait`
+        fwd = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "claude@remote-box",
+                "--thread-name",
+                "remote-wait",
+                "--subject",
+                "Remote task",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Run remotely.",
+                "--json",
+            ).stdout
+        )
+        self.run_amail("move", fwd["id"], "archive", "--status", "forwarded")
+        wait_fwd = self.run_amail("wait", fwd["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_fwd.returncode, 5)
+
+        # 6. Re-closing an already-archived message is refused and preserves original status/note
+        reclose = self.run_amail(
+            "close",
+            sent["id"],
+            "--status",
+            "rejected",
+            "--note",
+            "oops",
+            expect_ok=False,
+        )
+        self.assertNotEqual(reclose.returncode, 0)
+        self.assertIn("already archived", reclose.stderr)
+        read_after = json.loads(self.run_amail("read", sent["id"], "--json").stdout)
+        self.assertEqual(read_after["frontmatter"]["status"], "completed")
+        self.assertEqual(read_after["frontmatter"]["close_note"], "Sandwich is in the basket")
+        self.assertNotIn("rejection_reason", read_after["frontmatter"])
+
+        # 7. Waiting sender's own follow-up messages on the same thread do NOT trigger 'replied'
+        m1 = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "self-followup-test",
+                "--subject",
+                "First note",
+                "--body",
+                "Initial ask.",
+                "--json",
+            ).stdout
+        )
+        self.run_amail(
+            "send",
+            "--from",
+            "t3.antigravity/a-mail",
+            "--to",
+            "t3.codex/a-mail",
+            "--thread-id",
+            m1["thread_id"],
+            "--thread-name",
+            "self-followup-test",
+            "--subject",
+            "Side note from same sender",
+            "--body",
+            "Extra context.",
+        )
+        wait_self = self.run_amail("wait", m1["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_self.returncode, 5)
+
+        # 8. Earlier same-second message with lexicographically larger ID is NOT reported as a reply
+        same_ts = "2026-12-02T09:00:00-08:00"
+        m0_path = self.home / "inbox" / "antigravity" / "20261202-090000_prior.md"
+        m0_path.write_text(
+            "---\n"
+            'id: "amail_20261202_090000_ffff"\n'
+            'thread_id: "thr_tie01"\n'
+            'thread_name: "tie-order"\n'
+            'from: "t3.claude/a-mail"\n'
+            'to: "t3.antigravity/a-mail"\n'
+            'subject: "Earlier same-second msg"\n'
+            f'created_at: "{same_ts}"\n'
+            "---\n\nEarlier.\n",
+            encoding="utf-8",
+        )
+        m1_path = self.home / "inbox" / "claude" / "20261202-090000_target.md"
+        m1_path.write_text(
+            "---\n"
+            'id: "amail_20261202_090000_0001"\n'
+            'thread_id: "thr_tie01"\n'
+            'thread_name: "tie-order"\n'
+            'from: "t3.antigravity/a-mail"\n'
+            'to: "t3.claude/a-mail"\n'
+            'subject: "Later target msg"\n'
+            f'created_at: "{same_ts}"\n'
+            "---\n\nTarget.\n",
+            encoding="utf-8",
+        )
+        os.utime(m0_path, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        os.utime(m1_path, ns=(1_700_000_000_500_000_000, 1_700_000_000_500_000_000))
+        wait_tie = self.run_amail("wait", "amail_20261202_090000_0001", "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(wait_tie.returncode, 5)
+
+        # 9. Vanished local target returns structured closed/unknown JSON instead of crashing
+        vanish_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "vanish-local",
+                "--subject",
+                "Will vanish",
+                "--body",
+                "Removed externally.",
+                "--json",
+            ).stdout
+        )
+        import argparse
+        import contextlib
+        import importlib.machinery
+        import importlib.util
+        import io
+        from unittest import mock
+
+        loader = importlib.machinery.SourceFileLoader("amail_wait_vanish_test", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader("amail_wait_vanish_test", loader)
+        assert spec is not None
+        wait_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(wait_mod)
+
+        def run_wait_unlink_on_first_sleep(msg_id: str, msg_path: Path, timeout_s: float) -> tuple[int, str]:
+            unlinked = {"done": False}
+            real_sleep = wait_mod.time.sleep
+
+            def unlink_then_sleep(sec: float) -> None:
+                if not unlinked["done"] and msg_path.exists():
+                    msg_path.unlink()
+                    unlinked["done"] = True
+                real_sleep(min(sec, 0.01))
+
+            ns = argparse.Namespace(
+                home=str(self.home),
+                target=msg_id,
+                until="done",
+                timeout=timeout_s,
+                interval=0.05,
+                json=True,
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(wait_mod.time, "sleep", side_effect=unlink_then_sleep),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = wait_mod.cmd_wait(ns)
+            return rc, buf.getvalue()
+
+        rc_vanish, out_vanish = run_wait_unlink_on_first_sleep(
+            vanish_msg["id"], Path(vanish_msg["path"]), timeout_s=5.0
+        )
+        self.assertEqual(rc_vanish, 0, f"vanish waiter failed: {out_vanish}")
+        vanish_wake = json.loads(out_vanish)
+        self.assertEqual(vanish_wake["event"], "closed")
+        self.assertEqual(vanish_wake["status"], "unknown")
+        self.assertTrue(vanish_wake["missing"])
+
+        # Gateway removing an outbox file keeps `amail wait` running cleanly until timeout (exit 5)
+        outbox_vanish = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "claude@remote-box",
+                "--thread-name",
+                "vanish-outbox",
+                "--subject",
+                "Outbox removed by gateway",
+                "--body",
+                "Remote.",
+                "--json",
+            ).stdout
+        )
+        rc_ob, out_ob = run_wait_unlink_on_first_sleep(
+            outbox_vanish["id"], Path(outbox_vanish["path"]), timeout_s=0.1
+        )
+        self.assertEqual(rc_ob, 5, f"expected timeout exit 5, got {rc_ob}: {out_ob}")
+        self.assertEqual(json.loads(out_ob)["event"], "timeout")
+
+        # 10. Consistent rsvp normalization across list --json, read, check, and hook-check
+        bool_rsvp_path = self.home / "inbox" / "codex" / "20261202-090100_bool_rsvp.md"
+        bool_rsvp_path.write_text(
+            "---\n"
+            'id: "amail_20261202_090100_br01"\n'
+            'thread_id: "thr_br01"\n'
+            'thread_name: "bool-rsvp"\n'
+            'from: "t3.antigravity/a-mail"\n'
+            'to: "codex/a-mail"\n'
+            'subject: "Bool rsvp"\n'
+            "rsvp: true\n"
+            'created_at: "2026-12-02T09:01:00-08:00"\n'
+            "---\n\nBody.\n",
+            encoding="utf-8",
+        )
+        bad_rsvp_path = self.home / "inbox" / "codex" / "20261202-090101_bad_rsvp.md"
+        bad_rsvp_path.write_text(
+            "---\n"
+            'id: "amail_20261202_090101_br02"\n'
+            'thread_id: "thr_br02"\n'
+            'thread_name: "bad-rsvp"\n'
+            'from: "t3.antigravity/a-mail"\n'
+            'to: "codex/a-mail"\n'
+            'subject: "Invalid rsvp"\n'
+            'rsvp: "bogus"\n'
+            'created_at: "2026-12-02T09:01:01-08:00"\n'
+            "---\n\nBody.\n",
+            encoding="utf-8",
+        )
+        codex_list = {r["id"]: r for r in json.loads(self.run_amail("list", "codex/a-mail", "--json").stdout)}
+        self.assertEqual(codex_list["amail_20261202_090100_br01"]["rsvp"], "yes")
+        self.assertIsNone(codex_list["amail_20261202_090101_br02"]["rsvp"])
+        self.assertNotIn("RSVP:", self.run_amail("read", "amail_20261202_090101_br02").stdout)
+
+        # 11. Retract / unsend pulls back unread inbox and unsent outbox messages, wakes `amail wait`,
+        #     and refuses once claimed in processing/ or archived
+        retract_local = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "change-mind",
+                "--subject",
+                "Never mind this task",
+                "--rsvp",
+                "yes",
+                "--body",
+                "Please ignore.",
+                "--json",
+            ).stdout
+        )
+        retract_waiter = subprocess.Popen(
+            [
+                sys.executable,
+                str(AMAIL_BIN),
+                "wait",
+                retract_local["id"],
+                "--until",
+                "reply",
+                "--interval",
+                "0.05",
+                "--timeout",
+                "5",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=self.env,
+        )
+        try:
+            # Receiver cannot retract mail addressed to it (must match sender unless --force),
+            # and a bare/under-qualified caller cannot retract a UI- or scope-qualified sender's mail
+            for bad_caller in ("t3.claude/a-mail", "antigravity", "antigravity/a-mail", "t3.antigravity"):
+                wrong_caller = self.run_amail(
+                    "unsend",
+                    "change-mind",
+                    "--from",
+                    bad_caller,
+                    expect_ok=False,
+                )
+                self.assertNotEqual(wrong_caller.returncode, 0, f"expected refusal for caller {bad_caller!r}")
+                self.assertIn("does not match sender", wrong_caller.stderr)
+            self.assertTrue(Path(retract_local["path"]).exists())
+
+            unsent = json.loads(
+                self.run_amail(
+                    "unsend",
+                    "change-mind",
+                    "--from",
+                    "t3.antigravity/a-mail",
+                    "--reason",
+                    "Changed approach",
+                    "--json",
+                ).stdout
+            )
+            self.assertEqual(unsent["status"], "retracted")
+            self.assertEqual(unsent["retraction_reason"], "Changed approach")
+            self.assertEqual(unsent["from_state"], "inbox/claude")
+            self.assertTrue(unsent["to_state"].startswith("archive/"))
+
+            # Recipient no longer sees the retracted message in inbox
+            chk_after_unsend = json.loads(self.run_amail("check", "t3.claude/a-mail", "--json").stdout)
+            self.assertNotIn(
+                retract_local["id"],
+                [m["frontmatter"]["id"] for m in chk_after_unsend["shown"]],
+            )
+            self.assertIn("Retracted:   Changed approach", self.run_amail("read", retract_local["id"]).stdout)
+
+            # Any orphaned waiter (including --until reply) cancels cleanly with exit code 6
+            out, err = retract_waiter.communicate(timeout=5)
+            self.assertEqual(retract_waiter.returncode, 6, f"expected cancel exit 6, got {retract_waiter.returncode}: {out} {err}")
+            wake_ret = json.loads(out)
+            self.assertEqual(wake_ret["event"], "retracted")
+            self.assertEqual(wake_ret["status"], "retracted")
+            self.assertEqual(wake_ret["retraction_reason"], "Changed approach")
+        finally:
+            if retract_waiter.poll() is None:
+                retract_waiter.kill()
+                retract_waiter.wait()
+
+        # Retracting an already-retracted (archived) message is refused
+        retract_again = self.run_amail("retract", retract_local["id"], "--from", "t3.antigravity/a-mail", expect_ok=False)
+        self.assertNotEqual(retract_again.returncode, 0)
+        self.assertIn("already archived", retract_again.stderr)
+
+        # Retracting a spooled remote outbox message before forwarding succeeds for matching sender
+        retract_remote = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "claude@remote-box",
+                "--thread-name",
+                "cancel-remote",
+                "--subject",
+                "Cancel before gateway",
+                "--body",
+                "Wait.",
+                "--json",
+            ).stdout
+        )
+        ret_ob = json.loads(
+            self.run_amail("retract", retract_remote["id"], "--from", "t3.antigravity/a-mail", "--json").stdout
+        )
+        self.assertEqual(ret_ob["from_state"], "outbox/remote-box")
+        self.assertEqual(ret_ob["status"], "retracted")
+        self.assertFalse(Path(retract_remote["path"]).exists())
+
+        # Retracting a message already claimed in processing/ is refused
+        claimed_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "already-claimed",
+                "--subject",
+                "Already started",
+                "--body",
+                "Started.",
+                "--json",
+            ).stdout
+        )
+        self.run_amail("move", claimed_msg["id"], "processing")
+        ret_proc = self.run_amail("retract", claimed_msg["id"], "--from", "t3.antigravity/a-mail", expect_ok=False)
+        self.assertNotEqual(ret_proc.returncode, 0)
+        self.assertIn("already in processing", ret_proc.stderr)
+
+        # CLI --force bypasses sender check, and inbound gateway mail is refused without --force
+        self.run_amail("node", "set", "local-box")
+        inbound_gw = (
+            "---\n"
+            'id: "amail_20261202_091000_gw01"\n'
+            'thread_id: "thr_gw01"\n'
+            'thread_name: "from-remote"\n'
+            'from: "t3.antigravity/a-mail@other-box"\n'
+            'to: "claude/a-mail@local-box"\n'
+            'subject: "Remote inbound"\n'
+            'created_at: "2026-12-02T09:10:00-08:00"\n'
+            "---\n\nHi.\n"
+        )
+        self.run_amail("receive", "--file", "-", "--via", "gateway:other-box", stdin_text=inbound_gw)
+        ret_gw_refused = self.run_amail(
+            "retract",
+            "amail_20261202_091000_gw01",
+            "--from",
+            "t3.antigravity/a-mail",
+            expect_ok=False,
+        )
+        self.assertNotEqual(ret_gw_refused.returncode, 0)
+        self.assertIn("arrived via", ret_gw_refused.stderr)
+
+        ret_gw_forced = json.loads(
+            self.run_amail("retract", "amail_20261202_091000_gw01", "--force", "--json").stdout
+        )
+        self.assertEqual(ret_gw_forced["status"], "retracted")
+
+        # Rollback on publish failure restores the original file instead of deleting it
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        rb_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "t3.antigravity/a-mail",
+                "--to",
+                "t3.claude/a-mail",
+                "--thread-name",
+                "retract-rollback",
+                "--subject",
+                "Rollback test",
+                "--body",
+                "Must survive failed publish.",
+                "--json",
+            ).stdout
+        )
+        rb_path = Path(rb_msg["path"])
+        loader = importlib.machinery.SourceFileLoader("amail_retract_test", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader("amail_retract_test", loader)
+        assert spec is not None
+        amail_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(amail_mod)
+
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            # 1st call: atomic_write_text(staged_path), 2nd call: claim source_path, 3rd call: publish dest_path
+            if calls["n"] == 3:
+                raise OSError("simulated archive publish failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(amail_mod.os, "replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                amail_mod._retract_core(self.home, rb_msg["id"], caller="t3.antigravity/a-mail")
+        self.assertTrue(rb_path.exists(), "original message must be restored on publish failure")
 
 
 if __name__ == "__main__":

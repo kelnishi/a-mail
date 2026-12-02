@@ -114,6 +114,8 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_read",
                 "amail_send",
                 "amail_reply",
+                "amail_close",
+                "amail_retract",
                 "amail_move",
                 "amail_reject",
                 "amail_agents",
@@ -670,6 +672,105 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertTrue(bad_rep["result"].get("isError"), f"expected error on bad reply to: {bad_rep}")
         self.assertIn("requested_model", bad_rep["result"]["content"][0]["text"])
+
+        # rsvp header + amail_close without replying
+        fyi_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-close-test",
+                "subject": "Put sandwich in basket",
+                "rsvp": "no",
+                "body": "Close thread once done.",
+            },
+        )
+        self.assertEqual(fyi_msg["rsvp"], "no")
+        closed = self.call_tool(
+            "amail_close",
+            {
+                "target": "mcp-close-test",
+                "note": "In the basket",
+            },
+        )
+        self.assertEqual(closed["status"], "completed")
+        self.assertEqual(closed["close_note"], "In the basket")
+        closed_read = self.call_tool("amail_read", {"id": fyi_msg["id"]})
+        self.assertEqual(closed_read["frontmatter"]["rsvp"], "no")
+        self.assertEqual(closed_read["frontmatter"]["close_note"], "In the basket")
+
+        # Re-closing an already-archived message throws via MCP
+        reclose_resp = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_close",
+                "arguments": {"target": fyi_msg["id"], "status": "rejected", "note": "oops"},
+            },
+        )
+        self.assertTrue(reclose_resp["result"].get("isError"))
+        self.assertIn("already archived", reclose_resp["result"]["content"][0]["text"])
+
+        # JSON boolean rsvp is accepted on amail_send/amail_reply, whitespace note is stripped on amail_close,
+        # and amail_list returns normalized rsvp
+        bool_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-bool-rsvp",
+                "subject": "Boolean RSVP test",
+                "rsvp": True,
+                "body": "Body.",
+            },
+        )
+        self.assertEqual(bool_msg["rsvp"], "yes")
+        listed_mcp = self.call_tool("amail_list", {"agent": "claude/a-mail"})
+        listed_by_id = {m["id"]: m for m in listed_mcp["messages"]}
+        self.assertEqual(listed_by_id[bool_msg["id"]]["rsvp"], "yes")
+
+        ws_close = self.call_tool(
+            "amail_close",
+            {"target": bool_msg["id"], "note": "   "},
+        )
+        self.assertNotIn("close_note", ws_close)
+
+        # MCP amail_retract refuses when called by receiver, succeeds for sender, and refuses once archived
+        ret_msg = self.call_tool(
+            "amail_send",
+            {
+                "from": "antigravity/a-mail",
+                "to": "claude/a-mail",
+                "thread_name": "mcp-retract-test",
+                "subject": "Oops, retract me",
+                "body": "Cancel this.",
+            },
+        )
+        ret_wrong = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_retract",
+                "arguments": {"target": "mcp-retract-test", "from": "claude/a-mail"},
+            },
+        )
+        self.assertTrue(ret_wrong["result"].get("isError"))
+        self.assertIn("does not match sender", ret_wrong["result"]["content"][0]["text"])
+
+        retracted = self.call_tool(
+            "amail_retract",
+            {"target": "mcp-retract-test", "from": "antigravity/a-mail", "reason": "  Changed mind  "},
+        )
+        self.assertEqual(retracted["status"], "retracted")
+        self.assertEqual(retracted["retraction_reason"], "Changed mind")
+        ret_again = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_retract",
+                "arguments": {"target": ret_msg["id"], "from": "antigravity/a-mail"},
+            },
+        )
+        self.assertTrue(ret_again["result"].get("isError"))
+        self.assertIn("already archived", ret_again["result"]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

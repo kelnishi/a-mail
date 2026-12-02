@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.3.0`).
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.4.0`).
 
 ## Invocation
 
@@ -31,7 +31,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `from` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Always validated regardless of `--file` source |
 | `subject` | No | No | Used for the sanitized filename slug |
 | `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
-| `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
+| `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
 ### Address Patterns (lowercased before matching)
 

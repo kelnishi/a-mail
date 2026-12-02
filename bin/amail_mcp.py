@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -204,8 +204,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "model/harness/UI alias (e.g. 'Opus', 'Neon', 'Sonnet', 'GPT', 't3.agy', 'desktop.opus'). "
             "Use for explicit /a-mail sends AND natural delegation phrases naming another model, harness, "
             "or UI (e.g. 'Have Neon review this document' -> to='Neon'; 'Ask Opus to do it' -> to='Opus'; "
-            "'Pass this to t3.claude' -> to='t3.claude'). Local recipients deliver to inbox/<harness>/; "
-            "remote @<node> recipients spool to outbox/<node>/ for an external gateway forwarder. Never embed secrets."
+            "'Pass this to t3.claude' -> to='t3.claude'). Remember the user hand-delivers every a-mail: "
+            "skip sending 1-line acknowledgements or pointers to artifacts already on a PR/commit, and "
+            "set rsvp='no' when FYI/closing a thread or rsvp='yes' when expecting a reply. Local recipients "
+            "deliver to inbox/<harness>/; remote @<node> recipients spool to outbox/<node>/. Never embed secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -265,6 +267,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["low", "normal", "high", "urgent"],
                     "default": "normal",
                 },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "description": "Reply expectation: 'yes' (reply expected), 'optional' (reply only if blocked/new info), 'no' (FYI / closes thread — do not reply).",
+                },
                 **CODA_SCHEMA_PROPS,
             },
             "required": ["subject", "body"],
@@ -275,7 +282,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Reply to an existing a-mail by ID or thread_name (auto-inheriting to, thread_id, "
             "thread_name, and 'Re:' subject; 'from' defaults to auto-identified self) and archive "
-            "the original as completed in one atomic call."
+            "the original as completed in one atomic call. Because each a-mail is hand-delivered by "
+            "the user, skip replying (close with amail_close instead) when the parent has rsvp='no', "
+            "when a reply would only be a 1-line acknowledgement, or when the deliverable already lives "
+            "on a PR/commit. Set rsvp='no' when your reply closes the thread."
         ),
         "inputSchema": {
             "type": "object",
@@ -313,6 +323,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["low", "normal", "high", "urgent"],
                     "default": "normal",
                 },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "description": "Reply expectation: 'yes' (expect another round), 'optional' (only if needed), 'no' (closes thread — default when finishing a task).",
+                },
                 "keep_open": {
                     "type": "boolean",
                     "default": False,
@@ -340,7 +355,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "status": {
                     "type": "string",
-                    "enum": ["completed", "rejected", "forwarded", "undeliverable"],
+                    "enum": ["completed", "rejected", "forwarded", "undeliverable", "retracted"],
                     "description": "Archive status (only valid when destination is 'archive').",
                 },
                 "reason": {
@@ -349,6 +364,70 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
             },
             "required": ["id", "destination"],
+        },
+    },
+    {
+        "name": "amail_close",
+        "description": (
+            "Close an active a-mail thread/message (archive as completed or rejected without sending "
+            "a reply) and wake any local sender on this bus running a background `amail wait` (note: "
+            "cross-node closes do not emit a gateway receipt to remote senders). Refuses to re-close "
+            "an already-archived message. Use this instead of amail_reply when the parent has rsvp='no' "
+            "or when the deliverable already lives elsewhere (e.g. a PR, commit, or file on disk)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID or thread_name.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["completed", "rejected"],
+                    "default": "completed",
+                    "description": "Closure status (default: completed).",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional brief completion note (or rejection reason) surfaced to any waiting sender.",
+                },
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "amail_retract",
+        "description": (
+            "Retract / unsend an a-mail sent by this session while it is still unread in inbox/ or "
+            "unsent in outbox/ (archives it with status='retracted' so local recipients never see it; "
+            "note: an outbox retract cannot undo a remote gateway forward that has already started). "
+            "Use when the user changes their mind and asks to unsend or cancel a sent a-mail; also "
+            "cancel any background `amail wait` task you started for it. Refuses if the caller is not "
+            "the message's sender, if the message arrived via a remote gateway, or if it is already in "
+            "processing/ or archive/."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID or thread_name.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional caller address to verify against the message's sender (defaults to auto-identified self).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to auto-derive caller project /<scope>.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional brief reason for retracting the message.",
+                },
+            },
+            "required": ["target"],
         },
     },
     {
@@ -510,6 +589,7 @@ def _dispatch_tool(
                     "target_node": target_node,
                     "via": core.get_message_via(home, msg_id, origins=origins),
                     "priority": meta.get("priority") or "normal",
+                    "rsvp": core.safe_normalize_rsvp(meta.get("rsvp")),
                     "subject": meta.get("subject") or "(no subject)",
                     "created_at": meta.get("created_at") or core.format_iso_timestamp(created_dt),
                     "age": core.format_age(created_dt, ref=current),
@@ -638,6 +718,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")),
             thread_name=_str_or_none(arguments.get("thread_name")),
             priority=str(arguments.get("priority") or "normal"),
+            rsvp=arguments.get("rsvp"),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -691,6 +772,7 @@ def _dispatch_tool(
             thread_id=_str_or_none(arguments.get("thread_id")) or parent_meta.get("thread_id"),
             thread_name=_str_or_none(arguments.get("thread_name")) or parent_meta.get("thread_name"),
             priority=str(arguments.get("priority") or "normal"),
+            rsvp=arguments.get("rsvp"),
             model=_str_or_none(arguments.get("model")),
             tokens_in=_str_or_none(arguments.get("tokens_in")),
             tokens_out=_str_or_none(arguments.get("tokens_out")),
@@ -721,6 +803,35 @@ def _dispatch_tool(
             str(arguments["destination"]),
             status=_str_or_none(arguments.get("status")),
             reason=_str_or_none(arguments.get("reason")),
+        )
+
+    if name == "amail_close":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        status = _str_or_none(arguments.get("status")) or "completed"
+        return core._close_core(
+            home,
+            str(arguments["target"]),
+            status=status,
+            note=arguments.get("note"),
+        )
+
+    if name == "amail_retract":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        caller_raw = arguments.get("from")
+        if not caller_raw:
+            caller_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
+        if not caller_raw:
+            raise core.AmailError(
+                "Could not auto-identify caller to verify sender; pass 'from' or set AMAIL_AGENT."
+            )
+        return core._retract_core(
+            home,
+            str(arguments["target"]),
+            reason=arguments.get("reason"),
+            caller=str(caller_raw),
+            force=False,
         )
 
     if name == "amail_reject":
