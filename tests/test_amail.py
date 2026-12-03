@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -4021,7 +4022,12 @@ emit({"status": "SUCCESS", "response": "Background findings." if "Inspect someth
         self.assertEqual(woke["event"], "replied")
         self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
 
+        # The reply lands before the worker records its final status, so poll briefly.
+        deadline = time.monotonic() + 10
         status = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        while status["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
         self.assertEqual(status["status"], "succeeded")
         self.assertEqual(status["reply_id"], woke["reply"]["id"])
         self.assertEqual(status["result"]["response"], "Background findings.")

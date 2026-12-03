@@ -973,7 +973,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
         woke = self.call_tool("amail_wait", {"target": passive_agy["id"], "timeout_ms": 45000})
         self.assertEqual(woke["event"], "replied")
         self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
+        # The reply lands before the worker records its final status, so poll briefly.
+        deadline = time.monotonic() + 10
         run = self.call_tool("amail_invocation", {"target": passive_agy["id"]})
+        while run["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.1)
+            run = self.call_tool("amail_invocation", {"target": passive_agy["id"]})
         self.assertEqual(run["status"], "succeeded")
         self.assertEqual(run["reply_id"], woke["reply"]["id"])
         self.assertEqual(run["result"]["response"], "MCP headless agy reply.")
