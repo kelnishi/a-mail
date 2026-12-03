@@ -3760,6 +3760,55 @@ sys.exit(1)
         time.sleep(6)
         self.assertFalse(marker.exists(), "grandchild of the runner survived the timeout kill")
 
+    @unittest.skipIf(os.name == "nt", "POSIX signal delivery")
+    def test_sigterm_to_amail_stops_runner_process_tree(self) -> None:
+        """SIGTERM/SIGHUP to a-mail (e.g. an MCP host stopping `amail mcp`) must not orphan the runner."""
+        import signal
+        import time
+
+        marker = Path(self._tmpdir.name) / "sigterm_grandchild_survived.txt"
+        ready = Path(self._tmpdir.name) / "sigterm_ready.txt"
+        grandchild = Path(self._tmpdir.name) / "sig_grandchild.py"
+        grandchild.write_text(
+            "import time\n"
+            "from pathlib import Path\n"
+            "time.sleep(4)\n"
+            f"Path({str(marker)!r}).write_text('alive', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        launcher = Path(self._tmpdir.name) / "sig_launcher.py"
+        launcher.write_text(
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            f"Path({str(ready)!r}).write_text('1', encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        driver = Path(self._tmpdir.name) / "sig_driver.py"
+        driver.write_text(
+            "import importlib.machinery, importlib.util, sys\n"
+            f"loader = importlib.machinery.SourceFileLoader('amail_sig', {str(AMAIL_BIN)!r})\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "try:\n"
+            f"    mod._run_subagent_process([sys.executable, {str(launcher)!r}], cwd=None, env=None, input_bytes=b'x', timeout=60)\n"
+            "except mod._SubagentTerminated as exc:\n"
+            "    sys.exit(128 + exc.signum)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen([sys.executable, str(driver)])
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "runner never started")
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 128 + signal.SIGTERM)
+        time.sleep(6)
+        self.assertFalse(marker.exists(), "runner's child survived SIGTERM to a-mail")
+
     def test_subagent_model_id_cannot_start_with_dash(self) -> None:
         self.run_amail("init")
         bad = self.run_amail(

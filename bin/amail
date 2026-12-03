@@ -2458,16 +2458,29 @@ def _truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
     return truncated, True
 
 
-def _kill_process_tree(proc: "subprocess.Popen[bytes]") -> None:
-    """Kill a subagent runner and every process it started.
+class _SubagentTerminated(BaseException):
+    """Raised inside a running invoke when a-mail itself receives SIGTERM or SIGHUP."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"a-mail received signal {signum} while a subagent was running")
+        self.signum = signum
+
+
+def _kill_process_tree(proc: "subprocess.Popen[bytes]", grace: float = 2.0) -> None:
+    """Stop a subagent runner and every process it started.
 
     npm-installed CLIs (`codex`, `claude`) and Windows `.cmd` shims are launchers that start
     the real agent as a child process. Killing only the launcher leaves that child running
     (still spending quota and, with --no-read-only, still able to edit files), and on Windows
     leaves the output pipes open so reaping blocks. The runner is started in its own process
-    group / session, so the whole group can be killed here.
+    group / session, so the whole group is signalled here: SIGTERM first so the agent can
+    exit cleanly, then SIGKILL after `grace` seconds. A descendant that moves itself into a
+    new session (setsid) escapes the group; that is a known limit.
     """
     if os.name == "nt":
+        if proc.returncode is not None:
+            # Already reaped: its PID may have been reused, so do not taskkill by PID.
+            return
         try:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -2485,13 +2498,23 @@ def _kill_process_tree(proc: "subprocess.Popen[bytes]") -> None:
         return
     import signal
 
+    # On POSIX the group ID stays reserved while any member is alive, so signalling the
+    # group is safe even if the launcher itself already exited and was reaped.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        return  # Group is gone: nothing left to stop.
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return  # Every member exited after SIGTERM.
+        time.sleep(0.05)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+    except OSError:
+        pass
 
 
 def _run_subagent_process(
@@ -2502,44 +2525,78 @@ def _run_subagent_process(
     input_bytes: bytes,
     timeout: int,
 ) -> Tuple[int, bytes, bytes]:
-    """Run a subagent CLI with stdin input and a timeout that kills the whole process tree.
+    """Run a subagent CLI with stdin input and a timeout that stops the whole process tree.
 
-    Raises subprocess.TimeoutExpired after the tree has been killed.
+    Raises subprocess.TimeoutExpired after the tree has been stopped. If a-mail itself gets
+    SIGTERM or SIGHUP while the runner is alive (an MCP host shutting down `amail mcp`, a
+    closed terminal), the tree is stopped too: the runner sits in its own session, so those
+    signals never reach it, and macOS has no parent-death signal to fall back on.
     """
+    import signal
+    import threading
+
     popen_kwargs: Dict[str, Any] = {}
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **popen_kwargs,
-    )
+
+    previous_handlers: Dict[int, Any] = {}
+
+    def _on_terminate(signum: int, _frame: Any) -> None:
+        raise _SubagentTerminated(signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, sig_name, None)
+            if signum is None:
+                continue
+            try:
+                previous_handlers[signum] = signal.signal(signum, _on_terminate)
+            except (OSError, ValueError):
+                pass
+
     try:
-        stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc)
-        _reap_after_kill(proc)
-        raise
-    except BaseException:
-        # KeyboardInterrupt etc.: the runner is in its own session, so Ctrl-C does not reach it.
-        _kill_process_tree(proc)
-        _reap_after_kill(proc)
-        raise
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **popen_kwargs,
+        )
+        try:
+            stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+        except BaseException:
+            # Timeout, Ctrl-C (the runner's own session never sees it), or SIGTERM/SIGHUP.
+            _kill_process_tree(proc)
+            _reap_after_kill(proc)
+            raise
+    finally:
+        for signum, handler in previous_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except (OSError, ValueError):
+                pass
     return proc.returncode, stdout or b"", stderr or b""
 
 
 def _reap_after_kill(proc: "subprocess.Popen[bytes]") -> None:
-    """Collect a killed runner without blocking forever on pipes a stray process still holds."""
+    """Collect a stopped runner without blocking forever on pipes a stray process still holds."""
+    # A timeout can land mid-write to stdin; a second communicate() without input neither
+    # closes nor drains stdin, so close it first, unconditionally.
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
     try:
         proc.communicate(timeout=10)
     except (subprocess.TimeoutExpired, ValueError, OSError):
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
+        pass
+    finally:
+        for stream in (proc.stdout, proc.stderr):
             try:
                 if stream is not None:
                     stream.close()
@@ -5478,6 +5535,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except OSError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 3
+    except _SubagentTerminated as exc:
+        # The subagent tree was stopped and any claimed message restored to inbox/.
+        print(f"amail error: {exc}; the subagent was stopped.", file=sys.stderr)
+        return 128 + exc.signum
 
 
 if __name__ == "__main__":
