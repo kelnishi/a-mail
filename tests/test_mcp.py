@@ -899,6 +899,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
         self.assertEqual(sent_agy["invocation"]["harness"], "antigravity")
         self.assertEqual(sent_agy["invocation"]["status"], "succeeded")
         self.assertEqual(sent_agy["invocation"]["mode"], "background")
+        # `mode` is how the process runs; `call_mode` is what this call asked for.
+        self.assertEqual(sent_agy["invocation"]["call_mode"], "wait")
         self.assertEqual(sent_agy["invocation"]["result"]["status"], "SUCCESS")
         self.assertNotIn("next", sent_agy["invocation"])
 
@@ -965,6 +967,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
         )
         self.assertTrue(invoked["background"])
         self.assertIn(invoked["status"], ("running", "succeeded"))
+        self.assertEqual(invoked["call_mode"], "async")
         if invoked["status"] == "running":
             self.assertIn("amail_wait", invoked["next"])
         woke = self.call_tool("amail_wait", {"target": passive_agy["id"], "timeout_ms": 45000})

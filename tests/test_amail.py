@@ -3895,7 +3895,29 @@ sys.exit(1)
         self.assertEqual(parsed["cost"], "$0.4116")
         self.assertEqual(parsed["usage"]["reasoning_tokens"], 73)
         self.assertEqual(parsed["usage"]["cached_tokens"], 0)
+        self.assertEqual(parsed["usage"]["cache_write_tokens"], 51242)
         self.assertEqual(parsed["usage"]["total_tokens"], 2 + 51242 + 0 + 83)
+        # The Coda's parts add up to its total: cache writes get their own item.
+        usage = parsed["usage"]
+        coda, total = amail_mod.render_coda(
+            sender="cli.claude/x",
+            timestamp="2026-12-03T00:00:00Z",
+            model="m",
+            tokens_in=usage["input_tokens"],
+            tokens_out=usage["output_tokens"],
+            tokens_cached=usage["cached_tokens"],
+            tokens_reasoning=usage["reasoning_tokens"],
+            tokens_total=usage["total_tokens"],
+            tokens_cache_write=usage["cache_write_tokens"],
+        )
+        self.assertEqual(total, 51327)
+        self.assertIn(
+            "input `2` · output `83` · cached `0` · cache writes `51,242` · reasoning `73` · total `51,327`",
+            coda,
+        )
+        # A plain send's Coda is unchanged when no cache writes are given.
+        plain, _ = amail_mod.render_coda(sender="cli.claude/x", timestamp="t", tokens_in="1", tokens_out="2")
+        self.assertNotIn("cache writes", plain)
 
     def test_invoke_approved_has_no_force_alias(self) -> None:
         self.run_amail("init")

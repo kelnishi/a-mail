@@ -1295,6 +1295,7 @@ def render_coda(
     context_usage: Optional[str] = None,
     quotas: Optional[List[str]] = None,
     coda_note: Optional[str] = None,
+    tokens_cache_write: Optional[Any] = None,
 ) -> Tuple[str, Optional[Any]]:
     """Build a standardized Markdown Coda section and resolved total token count."""
     resolved_total: Optional[Any] = tokens_total
@@ -1315,6 +1316,10 @@ def render_coda(
         token_parts.append(f"output `{format_token_value(tokens_out)}`")
     if tokens_cached is not None:
         token_parts.append(f"cached `{format_token_value(tokens_cached)}`")
+    if tokens_cache_write is not None:
+        # Claude Code bills cache writes apart from input; without this line the parts did not
+        # add up to the total (input 2, cached 0, total 51,515 on a one-word reply).
+        token_parts.append(f"cache writes `{format_token_value(tokens_cache_write)}`")
     if tokens_reasoning is not None:
         token_parts.append(f"reasoning `{format_token_value(tokens_reasoning)}`")
     if resolved_total is not None:
@@ -2004,6 +2009,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             context_usage=args.context_usage,
             quotas=args.quota,
             coda_note=args.coda_note,
+            tokens_cache_write=getattr(args, "tokens_cache_write", None),
         )
         body_trimmed = body.rstrip("\n")
         body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
@@ -2506,6 +2512,7 @@ def _parse_claude_json_output(stdout_text: str) -> Dict[str, Any]:
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "cached_tokens": cached_tok,
+            "cache_write_tokens": usage.get("cache_creation_input_tokens"),
             "reasoning_tokens": reasoning_tok,
             "total_tokens": total_tok,
         },
@@ -3401,6 +3408,7 @@ def _execute_invocation(home: Path, job: Dict[str, Any], *, emit_warnings: bool 
             tokens_out=usage.get("output_tokens"),
             tokens_cached=usage.get("cached_tokens"),
             tokens_reasoning=usage.get("reasoning_tokens"),
+            tokens_cache_write=usage.get("cache_write_tokens"),
             tokens_total=usage.get("total_tokens"),
             cost=parsed.get("cost"),
             context_usage=None,

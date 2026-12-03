@@ -739,13 +739,19 @@ def _invoke_mode(core: Any, val: Any) -> str:
 def _start_mcp_invocation(
     core: Any, home: Path, target: str, mode: str, wait_s: float, **invoke_kwargs: Any
 ) -> Dict[str, Any]:
-    """Start a background run; in 'wait' mode wait up to wait_s for it to end."""
+    """Start a background run; in 'wait' mode wait up to wait_s for it to end.
+
+    The returned view's `mode` is how the run's process runs (always "background" over MCP), and
+    `call_mode` is the mode this call asked for ("async" or "wait").
+    """
     view = core._invoke_background(home, target, **invoke_kwargs)
     if mode != "wait":
+        view["call_mode"] = mode
         return view
     job = core._wait_for_invocation_job(home, view["target_id"], wait_s)
     latest = core._invocation_status_view(home, job)
     latest["background"] = True
+    latest["call_mode"] = mode
     if latest.get("status") == "running":
         latest["next"] = core.SUBAGENT_NEXT_HINT
     return latest
