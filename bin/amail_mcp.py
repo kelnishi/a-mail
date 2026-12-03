@@ -272,9 +272,79 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["yes", "optional", "no"],
                     "description": "Reply expectation: 'yes' (reply expected), 'optional' (reply only if blocked/new info), 'no' (FYI / closes thread — do not reply).",
                 },
+                "invoke": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
+                        "(requires subagent.enabled=true; permitted only for unmodified Antigravity 'agy -p'; "
+                        "warns and rejects 'claude' due to Anthropic Consumer ToS)."
+                    ),
+                },
+                "subagent_model": {
+                    "type": "string",
+                    "description": "Optional exact CLI model ID passed to 'agy --model' when invoke=true.",
+                },
+                "subagent_timeout": {
+                    "type": "integer",
+                    "description": "Optional timeout in seconds for headless subagent execution when invoke=true (>= 10).",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include read-only prompt constraints when invoke=true (default: true; never passes --dangerously-skip-permissions).",
+                },
                 **CODA_SCHEMA_PROPS,
             },
             "required": ["subject", "body"],
+        },
+    },
+    {
+        "name": "amail_invoke",
+        "description": (
+            "Opt-in: invoke an unmodified local headless subagent ('agy -p' for antigravity) on an "
+            "existing local a-mail message (in inbox/ or processing/) and post its response back as "
+            "an amail reply. Requires subagent.enabled=true, refuses remote/gateway-delivered mail "
+            "and recursive invocations, inspects denied_actions, and warns & rejects 'claude' due "
+            "to Anthropic Consumer Terms of Service."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Local message ID or thread_name in inbox/ or processing/.",
+                },
+                "subagent_model": {
+                    "type": "string",
+                    "description": "Optional exact CLI model ID passed to 'agy --model'.",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Optional timeout in seconds passed to 'agy --print-timeout' (>= 10; defaults to subagent.timeout).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory for the headless subagent process.",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include explicit read-only constraints in the subagent prompt (default: true).",
+                },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "default": "no",
+                    "description": "RSVP header on the auto-posted reply (default: 'no').",
+                },
+                "no_reply": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return the subagent result without auto-posting a reply or archiving the original.",
+                },
+            },
+            "required": ["target"],
         },
     },
     {
@@ -463,6 +533,17 @@ def _str_or_none(val: Any) -> Optional[str]:
     if val is None:
         return None
     return str(val)
+
+
+def _int_or_none(core: Any, val: Any, field: str) -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise core.AmailError(f"Invalid integer for {field!r}: {val!r}.")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise core.AmailError(f"Invalid integer for {field!r}: {val!r}.") from exc
 
 
 def _dispatch_tool(
@@ -704,6 +785,10 @@ def _dispatch_tool(
             raise core.AmailError(
                 "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
+        invoke_flag = bool(arguments.get("invoke", False))
+        subagent_timeout = _int_or_none(core, arguments.get("subagent_timeout"), "subagent_timeout")
+        subagent_model = _str_or_none(arguments.get("subagent_model"))
+        read_only = bool(arguments.get("read_only", True))
         send_ns = argparse.Namespace(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")),
@@ -732,8 +817,43 @@ def _dispatch_tool(
             coda=False,
             no_coda=bool(arguments.get("no_coda", False)),
             strict_recipient=True,
+            invoke=invoke_flag,
+            subagent_model=subagent_model,
+            subagent_timeout=subagent_timeout,
+            subagent_cwd=cwd_arg,
+            no_read_only=not read_only,
         )
-        return core._send_core(home, send_ns)
+        if invoke_flag:
+            core._preflight_send_invoke(home, send_ns)
+        sent = core._send_core(home, send_ns)
+        if invoke_flag:
+            sent["invocation"] = core._invoke_core(
+                home,
+                sent["id"],
+                subagent_model=subagent_model,
+                timeout=subagent_timeout,
+                cwd=cwd_arg,
+                read_only=read_only,
+                rsvp="no",
+                no_reply=False,
+                emit_warnings=False,
+            )
+        return sent
+
+    if name == "amail_invoke":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        return core._invoke_core(
+            home,
+            str(arguments["target"]),
+            subagent_model=_str_or_none(arguments.get("subagent_model")),
+            timeout=_int_or_none(core, arguments.get("timeout"), "timeout"),
+            cwd=cwd_arg,
+            read_only=bool(arguments.get("read_only", True)),
+            rsvp=_str_or_none(arguments.get("rsvp")) or "no",
+            no_reply=bool(arguments.get("no_reply", False)),
+            emit_warnings=False,
+        )
 
     if name == "amail_reply":
         for req in ("target", "body"):

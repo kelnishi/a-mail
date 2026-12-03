@@ -54,8 +54,8 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 ### Core Components
 
 - **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces an untrusted-body boundary, a **mandatory human approval gate**, honest Coda reporting, and a strict **no-secrets** policy.
-- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, Tier 2 `hook-check`, and `receive` for external gateways.
-- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<ui>.<harness>[/<project>]` session self-identification.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, opt-in `invoke` / `send --invoke` for unmodified `agy -p`, Tier 2 `hook-check`, and `receive` for external gateways.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_invoke`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<ui>.<harness>[/<project>]` session self-identification.
 - **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier`), and deduplicates notifications.
 
 ---
@@ -261,6 +261,30 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 
 ---
 
+## Opt-In Subagent Invocation (`agy -p`)
+
+By default, `a-mail` is **100% passive** (`subagent.enabled: false`). Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) **never** spawn AI harnesses.
+
+If you explicitly opt in, `a-mail` can invoke the **unmodified official Google Antigravity CLI (`agy -p --output-format json`)** on demand for local, human-authorized tasks and post the result back into the bus via `amail reply` (waking any `amail wait` listener automatically):
+
+```bash
+# Opt in once (disabled by default)
+~/.a-mail/bin/amail config set subagent.enabled true
+
+# Send and immediately invoke unmodified `agy -p` (read-only by default)
+~/.a-mail/bin/amail send --to neon --subject "Review auth diff" --body "Inspect /abs/path/auth.py" --invoke --json
+
+# Or invoke an existing local unread Antigravity message
+~/.a-mail/bin/amail invoke auth-review --json
+```
+
+**Why this is safe & ToS-compliant (and why `claude` is rejected):**
+- **Antigravity (`antigravity` / `agy` / `neon`):** Explicitly permitted by [Google Antigravity Additional Terms of Service (Section 6, effective Dec 1, 2026)](https://antigravity.google/terms), the Antigravity FAQ, and [Antigravity CLI Headless Mode docs](https://antigravity.google/docs/cli/headless/) when invoking the unmodified `agy -p` binary with a scoped task prompt (no OAuth extraction, no raw-model proxying). `a-mail` enforces read-only prompts by default, never passes `--dangerously-skip-permissions`, inspects `denied_actions` in JSON output, blocks recursive spawning (`AMAIL_NO_INVOKE=1`), and refuses remote `@<node>` or gateway-delivered (`via`) mail.
+- **Claude (`claude` / `opus` / `sonnet` / `haiku` / `fable` / `cc`):** **Warned and rejected immediately** (nothing is written on `send --invoke`), because [Anthropic's Consumer Terms of Service](https://www.anthropic.com/legal/consumer-terms) and Usage Policy prohibit third-party tools from routing consumer Claude subscriptions (Pro/Max/Ultra OAuth) outside official Anthropic apps without pay-as-you-go API billing. Omit `--invoke` to send a standard passive `a-mail` to Claude.
+- See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for the complete policy rationale, primary citations, sandbox guidance, and operational guardrails.
+
+---
+
 ## Multi-Machine Forwarding (`@<node>`)
 
 > **Status:** No public gateway forwarder exists yet, though one is planned. Today, `a-mail` provides the local outbox spooling and `amail receive` contract so you can plug in or build your own transport.
@@ -295,6 +319,7 @@ bash tests/test_notify.sh
 ## Contributing & Security
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for design invariants, dev workflow, and PR guidelines.
+- See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for the opt-in `agy -p` subagent policy, safety guardrails, and ToS citations.
 - See [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
 - Licensed under the [MIT License](LICENSE).
 

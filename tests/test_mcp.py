@@ -113,6 +113,7 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_list",
                 "amail_read",
                 "amail_send",
+                "amail_invoke",
                 "amail_reply",
                 "amail_close",
                 "amail_retract",
@@ -770,6 +771,161 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertTrue(ret_again["result"].get("isError"))
         self.assertIn("already archived", ret_again["result"]["content"][0]["text"])
+
+    def _write_mock_agy(self, name: str, py_body: str) -> Path:
+        bin_dir = Path(self._tmpdir.name) / "mock_bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        py_path = bin_dir / f"{name}.py"
+        py_path.write_text(py_body, encoding="utf-8")
+        if os.name == "nt":
+            cmd_path = bin_dir / f"{name}.cmd"
+            cmd_path.write_text(
+                f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n',
+                encoding="utf-8",
+            )
+            return cmd_path
+        sh_path = bin_dir / name
+        sh_path.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{py_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(sh_path, 0o755)
+        return sh_path
+
+    def test_mcp_subagent_invoke_policy_and_round_trip(self) -> None:
+        self.rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "claude-code", "version": "2.0"},
+            },
+        )
+        self.notify("notifications/initialized")
+
+        # 1. MCP amail_send(to="Opus", invoke=True) warns & rejects without writing
+        claude_err = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_send",
+                "arguments": {
+                    "from": "gemini.antigravity/my-repo",
+                    "to": "Opus",
+                    "subject": "Forbidden Claude invoke",
+                    "body": "Must be rejected.",
+                    "invoke": True,
+                },
+            },
+        )
+        self.assertTrue(claude_err["result"].get("isError"))
+        claude_err_text = claude_err["result"]["content"][0]["text"]
+        self.assertIn("WARNING", claude_err_text)
+        self.assertIn("Anthropic", claude_err_text)
+        self.assertEqual(list((self.home / "inbox" / "claude").glob("*.md")), [])
+
+        # 2. MCP amail_send(to="Neon", invoke=True) refuses while subagent.enabled=false
+        disabled_err = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_send",
+                "arguments": {
+                    "from": "cli.claude/my-repo",
+                    "to": "Neon",
+                    "subject": "Opt-in required",
+                    "body": "Must fail until enabled.",
+                    "invoke": True,
+                },
+            },
+        )
+        self.assertTrue(disabled_err["result"].get("isError"))
+        self.assertIn("subagent.enabled", disabled_err["result"]["content"][0]["text"])
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+
+        # 3. Enable opt-in with mock agy CLI and run MCP amail_send(..., invoke=True) + amail_invoke
+        mock_agy = self._write_mock_agy(
+            "agy_mcp",
+            """import json
+print(json.dumps({
+    "conversation_id": "conv-mcp-789",
+    "status": "SUCCESS",
+    "response": "MCP headless subagent reply.",
+    "duration_seconds": 1.2,
+    "num_turns": 1,
+    "denied_actions": [],
+    "usage": {"input_tokens": 300, "output_tokens": 45, "total_tokens": 345},
+}))
+""",
+        )
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "config", "set", "subagent.enabled", "true"],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "config", "set", "subagent.agy_bin", str(mock_agy)],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+
+        sent = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "Neon",
+                "thread_name": "mcp-subagent-send",
+                "subject": "Review via MCP subagent",
+                "body": "Inspect module.",
+                "invoke": True,
+            },
+        )
+        inv = sent["invocation"]
+        self.assertEqual(inv["harness"], "antigravity")
+        self.assertEqual(inv["status"], "SUCCESS")
+        self.assertFalse(inv["has_denied_actions"])
+        self.assertEqual(inv["conversation_id"], "conv-mcp-789")
+        self.assertIsNotNone(inv["reply"])
+
+        checked = self.call_tool("amail_check", {"agent": "cli.claude/my-repo"})
+        self.assertEqual(checked["total_unread"], 1)
+        self.assertIn("MCP headless subagent reply.", checked["shown"][0]["untrusted_body"])
+
+        # 4. Standalone amail_invoke works on antigravity mail and rejects claude mail
+        passive_agy = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "antigravity/my-repo",
+                "thread_name": "mcp-standalone-invoke",
+                "subject": "Standalone invoke",
+                "body": "Run headless review.",
+            },
+        )
+        invoked = self.call_tool("amail_invoke", {"target": passive_agy["id"]})
+        self.assertEqual(invoked["status"], "SUCCESS")
+        self.assertIsNotNone(invoked["reply"])
+
+        passive_claude = self.call_tool(
+            "amail_send",
+            {
+                "from": "gemini.antigravity/my-repo",
+                "to": "claude/my-repo",
+                "thread_name": "mcp-claude-passive",
+                "subject": "Passive Claude",
+                "body": "Do not invoke.",
+            },
+        )
+        inv_claude_err = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_invoke",
+                "arguments": {"target": passive_claude["id"]},
+            },
+        )
+        self.assertTrue(inv_claude_err["result"].get("isError"))
+        self.assertIn("WARNING", inv_claude_err["result"]["content"][0]["text"])
+        self.assertIn("Anthropic", inv_claude_err["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

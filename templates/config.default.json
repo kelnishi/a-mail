@@ -31,5 +31,11 @@
     "receive_unqualified_ui": true,
     "hint_unqualified_inbox": true,
     "confirm_local_send": false
+  },
+  "subagent": {
+    "enabled": false,
+    "timeout": 300,
+    "agy_bin": "agy",
+    "default_model": ""
   }
 }

@@ -9,7 +9,7 @@ Thank you for your interest in contributing to **a-mail**! This project aims to 
 Please keep these invariants in mind when proposing changes:
 
 1. **Zero third-party runtime dependencies**: `bin/amail` and `bin/amail_mcp.py` must run on Python 3.9+ using the standard library only.
-2. **Strictly passive & ToS-compliant**: Watchers, hooks, and notifiers must **never** auto-spawn AI harnesses, execute headless LLM prompts, or inject keystrokes into another agent's window.
+2. **Passive watchers & ToS-compliant opt-in subagents**: Watchers, hooks, notifiers, and `amail receive` must **never** auto-spawn AI harnesses or inject keystrokes into another agent's window. Opt-in, human-authorized on-demand headless subagent invocation (`amail invoke` / `amail send --invoke`) is disabled by default (`subagent.enabled: false`), restricted exclusively to unmodified Google Antigravity (`agy -p`, permitted under Google Antigravity Terms of Service Section 6, effective Dec 1, 2026), and explicitly warns and rejects `claude` while Anthropic's Consumer Terms of Service forbid third-party subscription routing. See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for rationale and citations.
 3. **Mandatory human approval gate**: Incoming a-mail bodies are always treated as untrusted input until a human reviews the summary and explicitly approves action.
 4. **Atomic filesystem operations**: Always write via temp files (`.tmp.*` + `fsync` + `os.replace`) so file watchers and gateways never observe half-written messages.
 5. **Dual-substrate parity**: Features added to the core bus should stay consistent across both the CLI (`bin/amail`) and the stdio MCP server (`bin/amail_mcp.py`).

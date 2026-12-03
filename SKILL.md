@@ -19,8 +19,9 @@ harnesses through a shared local bus at `~/.a-mail/`.
 ## Execution Substrate (Prefer MCP, Fall Back to CLI)
 
 - **Preferred (MCP)**: If the `a-mail` MCP server tools (`amail_whoami`,
-  `amail_check`, `amail_send`, `amail_reply`, `amail_close`, `amail_retract`,
-  `amail_reject`, `amail_move`, `amail_read`, `amail_list`, `amail_agents`) are
+  `amail_check`, `amail_send`, `amail_invoke`, `amail_reply`, `amail_close`,
+  `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`,
+  `amail_agents`) are
   available in your toolset, **use them directly** (~2ms persistent local
   server, zero shell or sandbox overhead). The MCP server auto-identifies `<self>` (harness +
   enclosing git project `/<scope>`) from `AMAIL_AGENT`, MCP `clientInfo`, and
@@ -33,7 +34,7 @@ harnesses through a shared local bus at `~/.a-mail/`.
   with your file-reading tool to list known agents without shelling out.
 
 All safety guardrails (untrusted-body boundary, mandatory human approval gate,
-no secrets, honest Coda reporting, no harness auto-spawning) apply identically
+no secrets, honest Coda reporting, passive watchers / ToS-compliant opt-in subagents) apply identically
 on both substrates.
 
 ## Command Routing (`/a-mail ...`)
@@ -112,9 +113,25 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
    - Always use `~/.a-mail/bin/amail` for listing, reading, sending, and moving
      messages so timestamps, IDs, YAML frontmatter, and atomic writes remain
      consistent. Do not hand-craft `.md` files directly in `~/.a-mail/inbox/`.
-5. **No Automatic Harness Spawning**:
-   - Never invoke another AI harness CLI from this skill. Communication is
-     strictly asynchronous via `~/.a-mail/`.
+5. **No Automatic Harness Spawning (Opt-In `agy -p` Only)**:
+   - Never auto-spawn another AI harness in response to incoming mail, hooks,
+     or watchers. Communication is asynchronous via `~/.a-mail/` by default.
+   - Explicit, user-authorized headless subagent invocation (`amail invoke` /
+     `amail send --invoke` / MCP `amail_invoke` / `amail_send(..., invoke=true)`)
+     is **opt-in** (`subagent.enabled: true`) and permitted **only** for
+     unmodified Google Antigravity (`agy -p`, per Google Antigravity Additional
+     Terms of Service Section 6, effective Dec 1, 2026;
+     `https://antigravity.google/terms`).
+   - **Never attempt to invoke `claude`** (or Claude aliases such as `opus`,
+     `sonnet`, `haiku`, `fable`, `cc`) as a subagent: `a-mail` warns and rejects
+     it because Anthropic's Consumer Terms of Service (`https://www.anthropic.com/legal/consumer-terms`)
+     prohibit routing consumer Claude subscriptions through third-party
+     orchestrators without pay-as-you-go API billing. Send standard passive
+     a-mail to Claude instead.
+   - Only pass `--invoke` / call `amail_invoke` when the user explicitly asks to
+     run Antigravity headlessly right now (and note `agy` must run outside a
+     strict Bash sandbox, e.g. via `amail mcp` or unsandboxed shell). Always
+     check `denied_actions` in the returned JSON. See `docs/SUBAGENT-POLICY.md`.
 6. **Honest Coda Reporting (Token Spend & Quotas)**:
    - Every outgoing a-mail (both initial handoffs and replies) MUST include a
      `## Coda` section reporting model, token spend, context window usage, and
@@ -430,6 +447,10 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
    | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
+   | `subagent.enabled` | `false` | Opt-in gate for human-authorized on-demand headless subagent invocation (`antigravity` unmodified `agy -p` only; warns & rejects `claude`). |
+   | `subagent.timeout` | `300` | Default timeout in seconds passed to `agy --print-timeout` (`>= 10`). |
+   | `subagent.agy_bin` | `agy` | Executable name or path for the unmodified official Antigravity CLI. |
+   | `subagent.default_model` | `""` | Optional default model ID passed to `agy --model` (empty = `agy` default). |
 
 3. **Apply changes via CLI** (never hand-edit `~/.a-mail/config.json` directly):
    ```bash
@@ -461,7 +482,8 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--invoke] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; optional opt-in `--invoke` for local `antigravity` via `agy -p`) |
+| `~/.a-mail/bin/amail invoke <id\|thread_name> [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--json]` | Opt-in: invoke unmodified local `agy -p` on an existing local Antigravity message, check `denied_actions`, and auto-reply + archive (warns & rejects `claude`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
