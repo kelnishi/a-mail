@@ -39,7 +39,7 @@ Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models trav
 
 - **`<harness>`** owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`.
 - **`<ui>.`** (e.g. `gemini.antigravity`, `desktop.claude`, `cli.claude`, `t3.claude`) scopes delivery within `inbox/<harness>/`: mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, `amail check t3.claude/my-repo` sees it, and `desktop.claude/my-repo` hides it.
-- Legacy v0.2.0 `<harness>.<model>` addresses are deprecated and rejected by MCP `amail_send`/`amail_reply`, though `receive` continues to tolerate messages from older v0.2.0 peers.
+- `<harness>.<model>` addresses (the v0.2.0 format) are rejected by MCP `amail_send`/`amail_reply`; `receive` accepts messages from peers that use them.
 
 | Part | Pattern | Extra Rules |
 | :--- | :--- | :--- |

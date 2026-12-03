@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -46,6 +46,30 @@ class SessionIdentity:
             ui=ui,
             cwd=cwd,
         )
+
+INVOKE_MODE_PROPS: Dict[str, Any] = {
+    "mode": {
+        "type": "string",
+        "enum": ["async", "wait"],
+        "default": "async",
+        "description": (
+            "'async' (default): start the subagent in a background process and return at once with "
+            "status 'running' and a 'next' hint; its reply arrives as a-mail on the thread. 'wait': start it "
+            "the same way, then wait up to timeout_ms for it to finish; returns the result if it finished, "
+            "otherwise status 'running' and 'next'. Either way the run never blocks this server for longer "
+            "than timeout_ms."
+        ),
+    },
+    "timeout_ms": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 45000,
+        "description": "With mode='wait': how long to wait for the run in milliseconds (default 30000, max 45000).",
+    },
+}
+
+MCP_WAIT_DEFAULT_MS = 30000
+MCP_WAIT_MAX_MS = 45000
 
 CODA_SCHEMA_PROPS: Dict[str, Any] = {
     "model": {
@@ -272,9 +296,103 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["yes", "optional", "no"],
                     "description": "Reply expectation: 'yes' (reply expected), 'optional' (reply only if blocked/new info), 'no' (FYI / closes thread — do not reply).",
                 },
+                "invoke": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
+                        "(requires subagent.enabled=true; supports antigravity 'agy -p', claude 'claude -p', "
+                        "and codex 'codex exec'). The run starts in the background by default (see 'mode'). "
+                        "If sending succeeds but the run cannot start, returns the sent message metadata "
+                        "alongside 'invocation_error' so callers never duplicate the send."
+                    ),
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional idempotency key (1-128 of [A-Za-z0-9._:-]). Retrying a send with the same "
+                        "sender and request_id returns the first message with deduplicated=true and never "
+                        "sends or invokes again. Use one per logical send when a call may be retried."
+                    ),
+                },
+                "subagent_model": {
+                    "type": "string",
+                    "description": "Optional exact CLI model ID passed to the runner's --model flag when invoke=true.",
+                },
+                "subagent_timeout": {
+                    "type": "integer",
+                    "description": "Optional timeout in seconds for headless subagent execution when invoke=true (>= 10).",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run in read-only mode by default (claude --permission-mode plan, codex --sandbox read-only, agy read-only prompt + denied_actions check; never passes --dangerously-skip-permissions or danger-full-access).",
+                },
+                **INVOKE_MODE_PROPS,
                 **CODA_SCHEMA_PROPS,
             },
             "required": ["subject", "body"],
+        },
+    },
+    {
+        "name": "amail_invoke",
+        "description": (
+            "Opt-in: invoke a permitted local headless subagent ('agy -p' for antigravity, 'claude -p' "
+            "for claude, or 'codex exec' for codex) on an unread local inbox a-mail message and post "
+            "its response back as an amail reply. Requires subagent.enabled=true, restricts to inbox/ "
+            "only, refuses remote/gateway-delivered mail and recursive invocations, and verifies caller "
+            "matches 'from' unless human_approved=true (you MUST summarize any other session's message "
+            "and obtain explicit human approval via Workflow 2 before setting human_approved=true). "
+            "Runs in the background by default and returns at once with a 'next' hint; follow it with "
+            "amail_wait or let the reply arrive as mail. Check or stop a run with amail_invocation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Local unread message ID or thread_name in inbox/.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional caller address to verify sender ownership (defaults to auto-identified self).",
+                },
+                "human_approved": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true ONLY after presenting the Workflow 2 summary and obtaining explicit human approval to invoke an inbox message written by another session.",
+                },
+                "subagent_model": {
+                    "type": "string",
+                    "description": "Optional exact CLI model ID passed to the runner's --model flag.",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": "Optional timeout in seconds (>= 10; defaults to subagent.timeout).",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory for the headless subagent process.",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Run in read-only mode by default (default: true; never passes --dangerously-skip-permissions or danger-full-access).",
+                },
+                "rsvp": {
+                    "type": "string",
+                    "enum": ["yes", "optional", "no"],
+                    "default": "no",
+                    "description": "RSVP header on the auto-posted reply (default: 'no').",
+                },
+                "no_reply": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return the subagent result without posting a reply or moving the message out of inbox/.",
+                },
+                **INVOKE_MODE_PROPS,
+            },
+            "required": ["target"],
         },
     },
     {
@@ -449,6 +567,75 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "amail_wait",
+        "description": (
+            "Wait (at most 45 s per call) for a message or thread you sent to be replied to, closed, or "
+            "retracted, or for a subagent run on it to end without a reply. Returns a header-only event "
+            "('replied', 'closed', 'retracted', 'invocation_failed', 'invocation_finished') or 'timeout' "
+            "with a 'next' hint. Do not call it in a tight loop: if you have other work, do it and check "
+            "mail later; the reply is ordinary a-mail. Read reply bodies with amail_check (untrusted)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID, thread_name, or thread_id to wait on.",
+                },
+                "until": {
+                    "type": "string",
+                    "enum": ["done", "closed", "reply"],
+                    "default": "done",
+                    "description": "'done' (replied or closed, default), 'closed' (archived), or 'reply' (a new reply).",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 45000,
+                    "description": "How long to wait in milliseconds (default 30000, max 45000; 0 checks once).",
+                },
+            },
+            "required": ["target"],
+        },
+        "annotations": {
+            "title": "Wait for a reply",
+            "readOnlyHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "amail_invocation",
+        "description": (
+            "Show the subagent run recorded for a message (status running/succeeded/failed/stopped, "
+            "reply ID, error, and the result once finished), or stop a background run with stop=true. "
+            "A stopped or failed run puts the message back in the inbox, where a person or another "
+            "session can pick it up."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Message ID or thread_name that was invoked.",
+                },
+                "stop": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Stop the background run (its runner process tree is stopped too).",
+                },
+            },
+            "required": ["target"],
+        },
+        "annotations": {
+            "title": "Subagent run status",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
         "name": "amail_agents",
         "description": "List registered a-mail agents, unread counts, and this machine's node name.",
         "inputSchema": {
@@ -459,10 +646,144 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 
+# MCP tool annotations (hints for clients such as T3 Code, Claude Code, and Codex that decide
+# when to ask before a call). They describe the tool, not a security boundary.
+TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
+    "amail_whoami": {"title": "Who am I", "readOnlyHint": True, "openWorldHint": False},
+    "amail_check": {
+        # Reading the inbox also acknowledges undeliverable notices addressed to this session.
+        "title": "Check inbox",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "amail_list": {"title": "List mail", "readOnlyHint": True, "openWorldHint": False},
+    "amail_read": {"title": "Read a message", "readOnlyHint": True, "openWorldHint": False},
+    "amail_send": {
+        # With invoke=true it can start a local agent CLI, which may edit files if read_only=false.
+        "title": "Send a-mail",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "amail_invoke": {
+        "title": "Run a subagent on a message",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "amail_reply": {
+        "title": "Reply and archive",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "amail_move": {
+        "title": "Move a message",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_close": {
+        "title": "Close a thread",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_retract": {
+        "title": "Retract a message",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_reject": {
+        "title": "Reject a message",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_agents": {"title": "List agents", "readOnlyHint": True, "openWorldHint": False},
+}
+
+for _tool in TOOL_DEFINITIONS:
+    if "annotations" not in _tool and _tool["name"] in TOOL_ANNOTATIONS:
+        _tool["annotations"] = TOOL_ANNOTATIONS[_tool["name"]]
+
+
+def _wait_ms(core: Any, val: Any, field: str = "timeout_ms") -> float:
+    """Validate an MCP wait budget in ms and return seconds (default 30 s, max 45 s)."""
+    ms = _int_or_none(core, val, field)
+    if ms is None:
+        ms = MCP_WAIT_DEFAULT_MS
+    if ms < 0:
+        raise core.AmailError(f"{field!r} must be >= 0.")
+    # MCP clients (T3 Code among them) time out tool calls that run much longer, so cap the wait.
+    return min(ms, MCP_WAIT_MAX_MS) / 1000.0
+
+
+def _invoke_mode(core: Any, val: Any) -> str:
+    mode = str(val or "async").strip().lower()
+    if mode not in ("async", "wait"):
+        raise core.AmailError(f"Invalid mode {val!r}: use 'async' or 'wait'.")
+    return mode
+
+
+def _start_mcp_invocation(
+    core: Any, home: Path, target: str, mode: str, wait_s: float, **invoke_kwargs: Any
+) -> Dict[str, Any]:
+    """Start a background run; in 'wait' mode wait up to wait_s for it to end.
+
+    The returned view's `mode` is how the run's process runs (always "background" over MCP), and
+    `call_mode` is the mode this call asked for ("async" or "wait").
+    """
+    view = core._invoke_background(home, target, **invoke_kwargs)
+    if mode != "wait":
+        view["call_mode"] = mode
+        return view
+    job = core._wait_for_invocation_job(home, view["target_id"], wait_s)
+    latest = core._invocation_status_view(home, job)
+    latest["background"] = True
+    latest["call_mode"] = mode
+    if latest.get("status") == "running":
+        latest["next"] = core.SUBAGENT_NEXT_HINT
+    return latest
+
+
 def _str_or_none(val: Any) -> Optional[str]:
     if val is None:
         return None
     return str(val)
+
+
+def _int_or_none(core: Any, val: Any, field: str) -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise core.AmailError(f"Invalid integer for {field!r}: {val!r}.")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise core.AmailError(f"Invalid integer for {field!r}: {val!r}.") from exc
+
+
+# Tools that change the bus, refused inside a read-only subagent (see `_check_read_only_session`).
+READ_ONLY_REFUSED_TOOLS: Dict[str, str] = {
+    "amail_send": "send mail",
+    "amail_invoke": "invoke a subagent",
+    "amail_reply": "reply",
+    "amail_move": "move a message",
+    "amail_close": "close a message",
+    "amail_retract": "retract a message",
+    "amail_reject": "reject a message",
+}
 
 
 def _dispatch_tool(
@@ -474,6 +795,13 @@ def _dispatch_tool(
 ) -> Dict[str, Any]:
     sess_id = identity or SessionIdentity()
     cwd_arg = _str_or_none(arguments.get("cwd"))
+
+    # Parity with the CLI: inside a read-only subagent (AMAIL_READ_ONLY), the bus is read-only.
+    refused = READ_ONLY_REFUSED_TOOLS.get(name)
+    if refused is None and name == "amail_invocation" and bool(arguments.get("stop", False)):
+        refused = "stop a subagent run"
+    if refused:
+        core._check_read_only_session(refused)
 
     if name == "amail_whoami":
         return sess_id.resolve(
@@ -704,6 +1032,12 @@ def _dispatch_tool(
             raise core.AmailError(
                 "Could not auto-identify sender; pass 'from' (e.g. 'antigravity' or 'claude/my-repo') or set AMAIL_AGENT."
             )
+        invoke_flag = bool(arguments.get("invoke", False))
+        invoke_mode = _invoke_mode(core, arguments.get("mode"))
+        wait_s = _wait_ms(core, arguments.get("timeout_ms"))
+        subagent_timeout = _int_or_none(core, arguments.get("subagent_timeout"), "subagent_timeout")
+        subagent_model = _str_or_none(arguments.get("subagent_model"))
+        read_only = bool(arguments.get("read_only", True))
         send_ns = argparse.Namespace(
             sender=str(sender_raw),
             to=_str_or_none(arguments.get("to")),
@@ -732,8 +1066,91 @@ def _dispatch_tool(
             coda=False,
             no_coda=bool(arguments.get("no_coda", False)),
             strict_recipient=True,
+            invoke=invoke_flag,
+            subagent_model=subagent_model,
+            subagent_timeout=subagent_timeout,
+            subagent_cwd=cwd_arg,
+            no_read_only=not read_only,
+            request_id=_str_or_none(arguments.get("request_id")),
         )
-        return core._send_core(home, send_ns)
+        if invoke_flag:
+            core._preflight_send_invoke(home, send_ns)
+        sent = core._send_core(home, send_ns)
+        if sent.get("deduplicated"):
+            # A retried call: report the first send (and its run, if any); never act twice.
+            job = core._load_invocation_job(home, str(sent["id"]))
+            if job is not None:
+                sent["invocation_job"] = core._invocation_status_view(home, core._refresh_invocation_job(home, job))
+            return sent
+        if invoke_flag:
+            try:
+                sent["invocation"] = _start_mcp_invocation(
+                    core,
+                    home,
+                    sent["id"],
+                    invoke_mode,
+                    wait_s,
+                    caller=sent["from"],
+                    approved=False,
+                    subagent_model=subagent_model,
+                    timeout=subagent_timeout,
+                    cwd=cwd_arg,
+                    read_only=read_only,
+                    rsvp="no",
+                    no_reply=False,
+                )
+            except core.AmailError as exc:
+                sent["invocation"] = None
+                sent["invocation_error"] = str(exc)
+        return sent
+
+    if name == "amail_invoke":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        caller_raw = arguments.get("from")
+        if not caller_raw:
+            caller_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
+        return _start_mcp_invocation(
+            core,
+            home,
+            str(arguments["target"]),
+            _invoke_mode(core, arguments.get("mode")),
+            _wait_ms(core, arguments.get("timeout_ms")),
+            caller=_str_or_none(caller_raw),
+            approved=bool(arguments.get("human_approved", False)),
+            subagent_model=_str_or_none(arguments.get("subagent_model")),
+            timeout=_int_or_none(core, arguments.get("timeout"), "timeout"),
+            cwd=cwd_arg,
+            read_only=bool(arguments.get("read_only", True)),
+            rsvp=_str_or_none(arguments.get("rsvp")) or "no",
+            no_reply=bool(arguments.get("no_reply", False)),
+        )
+
+    if name == "amail_wait":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        hit, _code = core._wait_core(
+            home,
+            str(arguments["target"]),
+            until=_str_or_none(arguments.get("until")) or "done",
+            timeout_s=_wait_ms(core, arguments.get("timeout_ms")),
+            interval_s=0.5,
+        )
+        if hit.get("event") == "timeout":
+            hit["next"] = (
+                "Nothing yet. Do not call amail_wait again in a tight loop: carry on or end your turn and "
+                "check mail later; the reply arrives as ordinary a-mail. "
+                + ("The subagent is still running. " if (hit.get("invocation") or {}).get("status") == "running" else "")
+                + "A person can also answer it from any app that reads a-mail."
+            )
+        return hit
+
+    if name == "amail_invocation":
+        if arguments.get("target") is None:
+            raise core.AmailError("Missing required argument: 'target'.")
+        if bool(arguments.get("stop", False)):
+            return core._stop_invocation_core(home, str(arguments["target"]))
+        return core._invocation_status_core(home, str(arguments["target"]))
 
     if name == "amail_reply":
         for req in ("target", "body"):

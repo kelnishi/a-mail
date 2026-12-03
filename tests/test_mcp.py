@@ -8,12 +8,16 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
 
 
 class TestAmailMCP(unittest.TestCase):
@@ -113,6 +117,7 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_list",
                 "amail_read",
                 "amail_send",
+                "amail_invoke",
                 "amail_reply",
                 "amail_close",
                 "amail_retract",
@@ -770,6 +775,361 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertTrue(ret_again["result"].get("isError"))
         self.assertIn("already archived", ret_again["result"]["content"][0]["text"])
+
+    def _write_mock_cli(self, name: str, py_body: str) -> Path:
+        bin_dir = Path(self._tmpdir.name) / "mock_bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        py_path = bin_dir / f"{name}.py"
+        py_path.write_text(py_body, encoding="utf-8")
+        if os.name == "nt":
+            cmd_path = bin_dir / f"{name}.cmd"
+            cmd_path.write_text(
+                f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n',
+                encoding="utf-8",
+            )
+            return cmd_path
+        sh_path = bin_dir / name
+        sh_path.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{py_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(sh_path, 0o755)
+        return sh_path
+
+    def test_mcp_subagent_invoke_policy_and_round_trip(self) -> None:
+        self.rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "claude-code", "version": "2.0"},
+            },
+        )
+        self.notify("notifications/initialized")
+
+        # 1. MCP amail_send(to="Neon", invoke=True) refuses while subagent.enabled=false
+        disabled_err = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_send",
+                "arguments": {
+                    "from": "cli.claude/my-repo",
+                    "to": "Neon",
+                    "subject": "Opt-in required",
+                    "body": "Must fail until enabled.",
+                    "invoke": True,
+                },
+            },
+        )
+        self.assertTrue(disabled_err["result"].get("isError"))
+        self.assertIn("subagent.enabled", disabled_err["result"]["content"][0]["text"])
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+
+        # 2. Enable opt-in with mock CLIs for agy, claude, codex
+        mock_agy = self._write_mock_cli(
+            "agy_mcp",
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+if not brief.strip():
+    emit({"status": "SUCCESS", "response": "No delegated task content was received."})
+emit({
+    "conversation_id": "conv-mcp-789",
+    "status": "SUCCESS",
+    "response": "MCP headless agy reply.",
+    "duration_seconds": 1.2,
+    "num_turns": 1,
+    "usage": {"input_tokens": 300, "output_tokens": 45, "total_tokens": 345},
+})
+""",
+        )
+        mock_claude = self._write_mock_cli(
+            "claude_mcp",
+            """import json, sys
+_ = sys.stdin.read()
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "duration_ms": 900,
+    "num_turns": 1,
+    "result": "MCP headless claude reply.",
+    "session_id": "sess-mcp-101",
+    "total_cost_usd": 0.0085,
+    "usage": {"input_tokens": 200, "output_tokens": 40},
+}))
+""",
+        )
+        mock_codex = self._write_mock_cli(
+            "codex_mcp",
+            """import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"type": "thread.started", "thread_id": "thr-mcp-202"}))
+print(json.dumps({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "MCP headless codex reply."}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "output_tokens": 30}}))
+""",
+        )
+        for key, val in (
+            ("subagent.enabled", "true"),
+            ("subagent.agy_bin", str(mock_agy)),
+            ("subagent.claude_bin", str(mock_claude)),
+            ("subagent.codex_bin", str(mock_codex)),
+        ):
+            subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "config", "set", key, val],
+                env=self.env,
+                check=True,
+                capture_output=True,
+            )
+
+        # 3. Round-trip via MCP amail_send(invoke=True) for all 3 harnesses
+        sent_agy = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "Neon",
+                "thread_name": "mcp-subagent-agy",
+                "subject": "Review via MCP agy",
+                "body": "Inspect module.\nLine 2 & %OS%",
+                "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
+            },
+        )
+        self.assertEqual(sent_agy["invocation"]["harness"], "antigravity")
+        self.assertEqual(sent_agy["invocation"]["status"], "succeeded")
+        self.assertEqual(sent_agy["invocation"]["mode"], "background")
+        # `mode` is how the process runs; `call_mode` is what this call asked for.
+        self.assertEqual(sent_agy["invocation"]["call_mode"], "wait")
+        self.assertEqual(sent_agy["invocation"]["result"]["status"], "SUCCESS")
+        self.assertNotIn("next", sent_agy["invocation"])
+
+        sent_claude = self.call_tool(
+            "amail_send",
+            {
+                "from": "gemini.antigravity/my-repo",
+                "to": "Opus",
+                "thread_name": "mcp-subagent-claude",
+                "subject": "Review via MCP claude",
+                "body": "Inspect schema.",
+                "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
+            },
+        )
+        self.assertEqual(sent_claude["invocation"]["harness"], "claude")
+        self.assertEqual(sent_claude["invocation"]["result"]["cost"], "$0.0085")
+
+        sent_codex = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "codex",
+                "thread_name": "mcp-subagent-codex",
+                "subject": "Review via MCP codex",
+                "body": "Inspect parser.",
+                "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
+            },
+        )
+        self.assertEqual(sent_codex["invocation"]["harness"], "codex")
+        self.assertEqual(sent_codex["invocation"]["result"]["conversation_id"], "thr-mcp-202")
+
+        checked = self.call_tool("amail_check", {"agent": "cli.claude/my-repo"})
+        self.assertEqual(checked["total_unread"], 2)
+
+        # 4. Standalone amail_invoke enforces sender ownership / human_approved gate
+        passive_agy = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "antigravity/my-repo",
+                "thread_name": "mcp-standalone-invoke",
+                "subject": "Standalone invoke",
+                "body": "Run headless review.",
+            },
+        )
+        unapproved_err = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_invoke",
+                "arguments": {"target": passive_agy["id"], "from": "cli.codex/my-repo"},
+            },
+        )
+        self.assertTrue(unapproved_err["result"].get("isError"))
+        self.assertIn("does not match message sender", unapproved_err["result"]["content"][0]["text"])
+
+        # Default mode is async: the call returns at once (the fast mock may already be done).
+        invoked = self.call_tool(
+            "amail_invoke",
+            {"target": passive_agy["id"], "from": "cli.codex/my-repo", "human_approved": True},
+        )
+        self.assertTrue(invoked["background"])
+        self.assertIn(invoked["status"], ("running", "succeeded"))
+        self.assertEqual(invoked["call_mode"], "async")
+        if invoked["status"] == "running":
+            self.assertIn("amail_wait", invoked["next"])
+        woke = self.call_tool("amail_wait", {"target": passive_agy["id"], "timeout_ms": 45000})
+        self.assertEqual(woke["event"], "replied")
+        self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
+        # The reply lands before the worker records its final status, so poll briefly.
+        deadline = time.monotonic() + 10
+        run = self.call_tool("amail_invocation", {"target": passive_agy["id"]})
+        while run["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.1)
+            run = self.call_tool("amail_invocation", {"target": passive_agy["id"]})
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(run["reply_id"], woke["reply"]["id"])
+        self.assertEqual(run["result"]["response"], "MCP headless agy reply.")
+
+        # 5. Failed MCP amail_send(invoke=True) returns sent metadata + invocation_error (not hidden!)
+        mock_fail = self._write_mock_cli(
+            "agy_fail",
+            """import sys
+_ = sys.stdin.read()
+print("boom", file=sys.stderr)
+sys.exit(1)
+""",
+        )
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "config", "set", "subagent.agy_bin", str(mock_fail)],
+            env=self.env,
+            check=True,
+            capture_output=True,
+        )
+        partial_mcp = self.call_tool(
+            "amail_send",
+            {
+                "from": "cli.claude/my-repo",
+                "to": "Neon",
+                "thread_name": "mcp-partial-fail",
+                "subject": "Partial failure test",
+                "body": "Must surface sent ID.",
+                "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
+            },
+        )
+        self.assertTrue(partial_mcp["id"].startswith("amail_"))
+        self.assertEqual(partial_mcp["invocation"]["status"], "failed")
+        self.assertIn("boom", partial_mcp["invocation"]["error"])
+        self.assertTrue(Path(partial_mcp["path"]).exists())  # Back in inbox/.
+        failed_wait = self.call_tool("amail_wait", {"target": partial_mcp["id"], "timeout_ms": 0})
+        self.assertEqual(failed_wait["event"], "invocation_failed")
+        self.assertIn("boom", failed_wait["error"])
+
+        # 6. An invalid mode is refused before anything runs.
+        bad_mode = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_invoke",
+                "arguments": {"target": partial_mcp["id"], "from": "cli.claude/my-repo", "mode": "later"},
+            },
+        )
+        self.assertTrue(bad_mode["result"].get("isError"))
+        self.assertIn("Invalid mode", bad_mode["result"]["content"][0]["text"])
+
+    def test_mcp_request_id_deduplicates_retried_sends(self) -> None:
+        self.rpc(
+            "initialize",
+            {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code", "version": "1"}},
+        )
+        args = {
+            "from": "t3.claude/my-repo",
+            "to": "codex/my-repo",
+            "subject": "Retry-safe",
+            "body": "Only once.",
+            "request_id": "turn-42:send-1",
+        }
+        first = self.call_tool("amail_send", args)
+        second = self.call_tool("amail_send", dict(args, body="A retry with a different body."))
+        self.assertNotIn("deduplicated", first)
+        self.assertEqual(first["request_id"], "turn-42:send-1")
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 1)
+        # Another sender may use the same key.
+        other = self.call_tool("amail_send", dict(args, **{"from": "t3.codex/my-repo"}))
+        self.assertNotEqual(other["id"], first["id"])
+        bad = self.rpc("tools/call", {"name": "amail_send", "arguments": dict(args, request_id="has space")})
+        self.assertTrue(bad["result"].get("isError"))
+        self.assertIn("Invalid request_id", bad["result"]["content"][0]["text"])
+
+    def test_mcp_wait_is_bounded_and_tools_are_annotated(self) -> None:
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})
+        listed = self.rpc("tools/list", {})["result"]["tools"]
+        names = {tool["name"] for tool in listed}
+        self.assertTrue({"amail_wait", "amail_invocation"} <= names)
+        for tool in listed:
+            self.assertIn("annotations", tool, tool["name"])
+            self.assertIn("readOnlyHint", tool["annotations"], tool["name"])
+        by_name = {tool["name"]: tool for tool in listed}
+        self.assertTrue(by_name["amail_wait"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["amail_invoke"]["annotations"]["destructiveHint"])
+        self.assertEqual(by_name["amail_wait"]["inputSchema"]["properties"]["timeout_ms"]["maximum"], 45000)
+
+        sent = self.call_tool(
+            "amail_send",
+            {"from": "t3.claude/my-repo", "to": "codex/my-repo", "subject": "Waiting", "body": "Ping."},
+        )
+        started = time.monotonic()
+        timed_out = self.call_tool("amail_wait", {"target": sent["id"], "timeout_ms": 300})
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(timed_out["event"], "timeout")
+        self.assertIn("next", timed_out)
+        too_long = self.rpc("tools/call", {"name": "amail_wait", "arguments": {"target": sent["id"], "timeout_ms": -1}})
+        self.assertTrue(too_long["result"].get("isError"))
+
+    def test_read_only_subagent_session_refuses_bus_changes(self) -> None:
+        # Parity with the CLI: an `amail mcp` started inside a read-only subagent serves reads only.
+        sent = self.call_tool(
+            "amail_send",
+            {"from": "cli.codex/ro", "to": "claude/ro", "subject": "Keep me", "body": "Still here."},
+        )
+        env = dict(self.env, AMAIL_READ_ONLY="1")
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def call(req_id: int, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                req = {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())["result"]
+
+            listed = call(1, "amail_list", {"agent": "claude"})
+            self.assertFalse(listed.get("isError"), listed)
+            for req_id, (name, arguments) in enumerate(
+                [
+                    ("amail_send", {"from": "cli.codex/ro", "to": "claude/ro", "subject": "X", "body": "Y"}),
+                    ("amail_reply", {"target": sent["id"], "from": "cli.claude/ro", "body": "Y"}),
+                    ("amail_move", {"target": sent["id"], "to_state": "archive"}),
+                    ("amail_close", {"target": sent["id"]}),
+                    ("amail_invoke", {"target": sent["id"], "from": "cli.codex/ro"}),
+                    ("amail_invocation", {"target": sent["id"], "stop": True}),
+                ],
+                start=2,
+            ):
+                result = call(req_id, name, arguments)
+                self.assertTrue(result.get("isError"), f"{name}: {result}")
+                self.assertIn("read-only a-mail subagent", result["content"][0]["text"], name)
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
+        self.assertTrue(Path(sent["path"]).exists())
 
 
 if __name__ == "__main__":

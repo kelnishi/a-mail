@@ -5,7 +5,7 @@
 <h1 align="center">a-mail</h1>
 
 <p align="center">
-  Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and ToS-safe.
+  Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and passive by default.
 </p>
 
 Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard or Model Context Protocol (MCP).
@@ -54,8 +54,8 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 ### Core Components
 
 - **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces an untrusted-body boundary, a **mandatory human approval gate**, honest Coda reporting, and a strict **no-secrets** policy.
-- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, Tier 2 `hook-check`, and `receive` for external gateways.
-- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<ui>.<harness>[/<project>]` session self-identification.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, opt-in `invoke` / `send --invoke` for local headless CLIs (`agy -p`, `claude -p`, `codex exec`) in the foreground or `--background`, `invocation` status/stop, `--request-id` for retry-safe sends, Tier 2 `hook-check`, and `receive` for external gateways.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_invoke`, `amail_wait`, `amail_invocation`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` (with MCP tool annotations) with automatic `<ui>.<harness>[/<project>]` session self-identification.
 - **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier`), and deduplicates notifications.
 
 ---
@@ -97,6 +97,7 @@ The notifier is macOS-only and is skipped. If Git converted line endings on chec
 | `~/.claude/settings.json` | Merges passive `SessionStart` hook (skip with `--no-hooks`) |
 | `~/.gemini/config/mcp_config.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
 | `~/.claude.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
+| `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/`) | Only if that folder exists: merges an `a-mail` MCP server entry with `AMAIL_UI=t3` for T3 Code agent sessions (skip with `--no-mcp`) |
 | `~/Library/LaunchAgents/io.github.kelnishi.amail.notifier.plist` | Installs & loads passive macOS notifier (macOS only; skip with `--no-notifier`) |
 
 Every JSON config edit preserves existing file permissions (such as `0600` on `~/.claude.json`), creates new files as `0600`, and saves a one-time `0600` `<file>.a-mail.bak` backup before the first edit.
@@ -119,7 +120,7 @@ Every JSON config edit preserves existing file permissions (such as `0600` on `~
 ./uninstall.sh
 ```
 
-`uninstall.sh` unloads and removes the macOS LaunchAgent, removes `SKILL.md` symlinks, and cleanly strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, and `~/.claude.json` while preserving file permissions and keeping your `~/.a-mail/` mail history. Pass `--purge` to also delete `~/.a-mail/`.
+`uninstall.sh` unloads and removes the macOS LaunchAgent, removes `SKILL.md` symlinks, and cleanly strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, `~/.claude.json`, and T3 Code's `settings.json` while preserving file permissions and keeping your `~/.a-mail/` mail history. Pass `--purge` to also delete `~/.a-mail/`.
 
 ---
 
@@ -261,6 +262,79 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 
 ---
 
+## Opt-In Subagent Invocation (`agy -p`, `claude -p`, `codex exec`)
+
+By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) **never** spawn AI harnesses, even with subagents enabled.
+
+If you explicitly opt in, `a-mail` can invoke the **official local headless CLI** for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, or **Codex (`codex exec`)** on demand for local, human-authorized tasks and post the result back into the bus via `amail reply` (waking any `amail wait` listener automatically):
+
+```bash
+# Opt in once (disabled by default)
+~/.a-mail/bin/amail config set subagent.enabled true
+
+# Send and immediately invoke (read-only by default; works for neon/agy, opus/claude, codex/gpt)
+~/.a-mail/bin/amail send --to neon  --subject "Review auth diff" --body "Inspect /abs/path/auth.py" --invoke --json
+~/.a-mail/bin/amail send --to opus  --subject "Schema check"     --body "Inspect /abs/path/schema.sql" --invoke --json
+~/.a-mail/bin/amail send --to codex --subject "Parser edge cases" --body "Inspect /abs/path/parser.py" --invoke --json
+
+# Or invoke an existing unread local inbox message you sent (pass --approved after Workflow 2 review for other sessions' mail)
+~/.a-mail/bin/amail invoke auth-review --json
+
+# Run it in the background instead, then wait for the reply (or let it arrive while you work)
+~/.a-mail/bin/amail send --to neon --subject "Long review" --body "..." --invoke --background --json
+~/.a-mail/bin/amail wait long-review --json        # exit 0 replied, 7 if the run failed or was stopped
+~/.a-mail/bin/amail invocation long-review --stop  # stop it; the message goes back to the inbox
+
+# Independently disable any harness at any time if vendor policy changes
+~/.a-mail/bin/amail config set subagent.allow_claude false
+```
+
+### Vendor Terms & Rationale (With Citations)
+
+> **Not legal advice.** This is the project's reading of each vendor's published terms at the time of writing. Terms change; read them yourself before enabling a runner, and turn it off (`subagent.allow_<harness> false`) if they change.
+
+The published terms we found draw a line between **running the official CLI locally for your own individual tasks** and **extracting credentials, proxying the model, or pooling/reselling subscription access**. `a-mail` only does the former, and only when you opt in. Its constraints follow three rules the vendors' terms share: work runs through the vendor's own harness, a subscription is not direct model access, and credentials stay inside the vendor's client. [What the terms ask, and why we agree with them](docs/SUBAGENT-POLICY.md#what-the-terms-ask-and-why-we-agree-with-them) gives the reason for each.
+
+| Harness | Permitted Subset Implemented by `a-mail` | Key Guardrails & Caveats | Primary Citations |
+| :--- | :--- | :--- | :--- |
+| **Antigravity** (`agy -p`) | Invokes unmodified `agy` in print mode as `agy --input-format stream-json --output-format stream-json --print-timeout <N>s`, with the scoped brief as one stream-json user turn on `stdin` (`agy` ignores plain piped stdin); `agy` runs its own agent loop, prompt, tools, and cached credentials. | Never proxies raw completions or touches `~/.gemini/` auth; inspects `denied_actions` even on `SUCCESS`; run outside strict Bash sandboxes (or via `amail mcp`). `agy` still starts your own MCP servers, and tools you pre-approved in its settings stay callable. | [Antigravity Terms](https://antigravity.google/terms), [Antigravity FAQ](https://antigravity.google/docs/faq/), [Antigravity Headless CLI Docs](https://antigravity.google/docs/cli/headless/) |
+| **Claude Code** (`claude -p`) | Invokes unmodified `claude -p` with a scoped task brief on `stdin`, `--output-format json`, `--strict-mcp-config` (none of your MCP servers start in the subagent), and `--permission-mode plan` (read-only default); `claude` manages its own local auth. | Never modifies the binary or reads/replays session tokens; inspects `permission_denials`. **Pause caveat:** Anthropic's June 15, 2026 allowance is a *pause* on previously announced Agent SDK billing changes — toggle off anytime via `subagent.allow_claude false`. | [Anthropic Consumer Terms §3 Prohibited Use #7](https://www.anthropic.com/legal/consumer-terms), [Claude Help Center (June 15, 2026 update)](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), [Claude Code Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance) |
+| **Codex** (`codex exec`) | Invokes `codex exec --sandbox read-only --skip-git-repo-check --json -` with the scoped brief piped on `stdin` (closed cleanly with EOF) using whatever login the Codex CLI already has (ChatGPT plan or API key). | Pins `--sandbox read-only` (`workspace-write` with `--no-read-only`, which keeps Codex's Git-repo check; never `danger-full-access`); counts against your plan's Codex limits. OpenAI documents `exec` for scripting but does not explicitly address third-party tools under a ChatGPT plan; use an API key (`CODEX_API_KEY`) if you want no ambiguity. | [Former `codex exec` docs](https://github.com/openai/codex/blob/2de731490e86c11980c1c90b8a9f3fe332a118fd/docs/exec.md), [Codex README](https://github.com/openai/codex/blob/main/README.md), [Codex non-interactive docs](https://learn.chatgpt.com/docs/non-interactive-mode), [OpenAI Terms of Use](https://openai.com/policies/terms-of-use/) |
+
+**What `a-mail` always refuses:**
+- **Never** spawns from watchers (`amail-notify.sh`), hooks (`amail hook-check`), or remote gateway delivery (`amail receive`).
+- **Never** passes untrusted message text on `argv` (all briefs travel over UTF-8 `stdin`, avoiding Windows `.cmd`/`.bat` truncation and BatBadBut `CVE-2024-24576`), and **never** passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`.
+- **Never** invokes remote `@<node>` targets, gateway-received (`via`) mail, `processing/`/`archive/`/`outbox/` messages, recursive subagents (`AMAIL_NO_INVOKE=1`), or custom unlisted harnesses.
+- **Never** lets a read-only subagent change the bus: it runs with `AMAIL_READ_ONLY=1`, so any `amail` it reaches, by shell or through your own `amail mcp`, refuses to send, reply, move, close or reconfigure. Its answer is posted by the `a-mail` process that started it.
+- **Asks the calling agent to confirm human approval** (`--approved` / `human_approved: true` after Workflow 2 review) before invoking an inbox message it did not send. This is a guardrail for a cooperating agent, not an authentication boundary: the `from` header is self-asserted by whoever wrote the message.
+
+**Background runs.** `--background` (CLI) and the MCP default start the run in a detached worker and return at once. The run is recorded in `~/.a-mail/state/invocations/<id>.json` (status `running`, `succeeded`, `failed`, or `stopped`); `amail invocation <id>` / `amail_invocation` reads it, and `--stop` / `stop: true` stops it. A run that fails, is stopped, or whose worker dies puts the message back in `inbox/`, and a waiting `amail wait` / `amail_wait` wakes with `invocation_failed` (CLI exit `7`). Over MCP, `amail_invoke` and `amail_send(invoke=true)` never hold the call open for longer than `timeout_ms` (at most 45 s, with `mode: "wait"`), because MCP clients time out long tool calls. Their result's `mode` says how the run's process runs (always `background` over MCP), and `call_mode` echoes the `async` or `wait` the call asked for.
+
+See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for the quoted terms, exit codes `7` (sent but not invoked) and `8` (invoked but the reply could not be posted), and the full guardrail list.
+
+---
+
+## a-mail and T3 Code
+
+[T3 Code](https://github.com/pingdotgg/t3code) runs Claude, Codex, Antigravity, and other agents side by side, and has its own tools for agents it manages (`delegate_task`, `t3_thread_send`). a-mail works alongside them:
+
+- **Addressing.** a-mail recognizes T3 Code sessions (from the `T3CODE_*` variables, or `AMAIL_UI=t3` set by `install.sh`) and addresses them as `t3.<harness>[/<scope>]`. Mail to `t3.claude/my-repo` reaches the T3 Code session, not a Claude Code terminal on the same repository.
+- **Setup.** If T3 Code is installed (`~/.t3/userdata/` exists), `install.sh` adds `amail mcp` to T3 Code's `mcpServers`, and T3 Code agent sessions pick it up when they next start.
+- **Which to use.** Use `delegate_task` when T3 Code should start and track a child thread in its own UI. Use a-mail when the other side lives outside T3 Code (Claude Desktop, the Antigravity IDE, the Codex app, a terminal, another machine), or when a person should carry the handoff.
+
+**The UI escape hatch.** An a-mail thread is a set of Markdown files under `~/.a-mail/`, not a record in one app's database. Any app, or a person with a text editor, can read and answer it. A T3 Code session can hand a review to an Antigravity IDE window; a person can take a failed background run out of the inbox and finish it in whatever app they like; and moving between apps loses nothing. This is also why a subagent run that fails or is stopped puts its message back in the inbox instead of dropping it.
+
+**Shared conventions.** a-mail's asynchronous calls follow the same rules as T3 Code's orchestration tools, so an agent that knows one knows the other:
+
+| T3 Code | a-mail |
+| :--- | :--- |
+| `delegate_task` returns while the child works; waits are bounded | `amail_invoke` / `amail_send(invoke=true)` start the run in the background and return at once; `mode: "wait"` waits at most `timeout_ms` (≤ 45 s) |
+| `t3_thread_wait`: 30 s default, 45 s maximum, returns `next` | `amail_wait`: 30 s default, 45 s maximum, returns `next` |
+| `clientRequestId` makes a retried send safe | `request_id` (`--request-id` on the CLI) makes a retried send safe |
+| A message to a thread arrives as ordinary user input | A message body stays fenced as untrusted data, and an agent asks a person before acting on mail it did not send (Workflow 2) |
+
+---
+
 ## Multi-Machine Forwarding (`@<node>`)
 
 > **Status:** No public gateway forwarder exists yet, though one is planned. Today, `a-mail` provides the local outbox spooling and `amail receive` contract so you can plug in or build your own transport.
@@ -295,6 +369,7 @@ bash tests/test_notify.sh
 ## Contributing & Security
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for design invariants, dev workflow, and PR guidelines.
+- See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for the opt-in subagent policy (`agy -p`, `claude -p`, `codex exec`), safety guardrails, and ToS citations.
 - See [SECURITY.md](SECURITY.md) for the security model and private vulnerability reporting.
 - Licensed under the [MIT License](LICENSE).
 

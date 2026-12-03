@@ -15,6 +15,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,7 +23,10 @@ import time
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
-VERSION = "0.4.0"
+# Absolute path of this script, for starting background workers (`_invoke-worker`).
+AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
+
+VERSION = "0.5.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -144,6 +148,90 @@ DEFAULT_ROUTING: Dict[str, bool] = {
     "confirm_local_send": False,
 }
 
+DEFAULT_SUBAGENT: Dict[str, Any] = {
+    "enabled": False,
+    "allow_antigravity": True,
+    "allow_claude": True,
+    "allow_codex": True,
+    "timeout": 300,
+    "agy_bin": "agy",
+    "agy_model": "",
+    "claude_bin": "claude",
+    "claude_model": "",
+    "codex_bin": "codex",
+    "codex_model": "",
+}
+
+SUBAGENT_MAX_REPLY_BYTES = 56 * 1024  # Leave headroom under MAX_MESSAGE_BYTES (64 KiB) for headers + Coda
+# Model IDs may contain '-' but never start with one, so a value can never read as a CLI flag.
+SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}$")
+
+# Fixed, safe single-line ASCII instructions passed on `claude -p` while the full scoped
+# a-mail brief is piped over UTF-8 stdin (agy gets the brief as stream-json instead; see
+# _build_subagent_stdin). Keeping untrusted message content off argv
+# prevents Windows cmd.exe parsing/BatBadBut (CVE-2024-24576), newline truncation,
+# and Windows' 32,767-character command-line limit.
+SUBAGENT_ARGV_PROMPT_READ_ONLY = (
+    "Handle the delegated a-mail task provided on stdin in read-only mode "
+    "without running shell commands or modifying files."
+)
+SUBAGENT_ARGV_PROMPT_DEFAULT = "Handle the delegated a-mail task provided on stdin."
+
+# Explicit per-harness ToS policy for opt-in on-demand headless subagent invocation.
+# See docs/SUBAGENT-POLICY.md for full rationale, verbatim terms quotes, and primary citations.
+SUBAGENT_HARNESS_POLICIES: Dict[str, Dict[str, str]] = {
+    "antigravity": {
+        "status": "allowed",
+        "runner": "agy",
+        "runner_label": "agy --input-format stream-json",
+        "display_name": "Antigravity",
+        "allow_key": "allow_antigravity",
+        "bin_key": "agy_bin",
+        "model_key": "agy_model",
+        "reply_sender": "cli.antigravity",
+        "citation": "https://antigravity.google/terms",
+        "reason": (
+            "Permitted by Google Antigravity Additional Terms of Service (Section 6, "
+            "effective Dec 1, 2026) and FAQ when invoking the unmodified official agy CLI "
+            "in headless mode (agy -p) with a scoped task prompt."
+        ),
+    },
+    "claude": {
+        "status": "allowed",
+        "runner": "claude",
+        "runner_label": "claude -p",
+        "display_name": "Claude Code",
+        "allow_key": "allow_claude",
+        "bin_key": "claude_bin",
+        "model_key": "claude_model",
+        "reply_sender": "cli.claude",
+        "citation": "https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan",
+        "reason": (
+            "Permitted under Anthropic's Consumer Terms of Service (Section 3, Prohibited Use #7) "
+            "explicit carve-out and June 15, 2026 Help Center notice confirming unmodified official "
+            "'claude -p' draws from individual Pro/Max/Ultra subscription limits (subject to "
+            "Anthropic's pause on Agent SDK billing changes; toggleable via subagent.allow_claude)."
+        ),
+    },
+    "codex": {
+        "status": "allowed",
+        "runner": "codex",
+        "runner_label": "codex exec",
+        "display_name": "Codex",
+        "allow_key": "allow_codex",
+        "bin_key": "codex_bin",
+        "model_key": "codex_model",
+        "reply_sender": "cli.codex",
+        "citation": "https://developers.openai.com/codex/noninteractive",
+        "reason": (
+            "OpenAI documents 'codex exec' as Codex's non-interactive mode for automating workflows; "
+            "it reuses the CLI's existing login (ChatGPT plan or API key). OpenAI does not explicitly "
+            "address third-party tools under a ChatGPT plan; use CODEX_API_KEY for no ambiguity "
+            "(toggleable via subagent.allow_codex)."
+        ),
+    },
+}
+
 # Tunable dotted config keys for `amail config [get|set|reset]`:
 # key -> (section, field, type_name, default_value, description)
 CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
@@ -209,6 +297,83 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "int",
         80,
         "Maximum subject length shown in desktop notifications (>= 20).",
+    ),
+    "subagent.enabled": (
+        "subagent",
+        "enabled",
+        "bool",
+        False,
+        "Master opt-in gate for human-authorized on-demand headless subagent invocation (false = strictly passive).",
+    ),
+    "subagent.allow_antigravity": (
+        "subagent",
+        "allow_antigravity",
+        "bool",
+        True,
+        "Allow unmodified Antigravity CLI ('agy -p') when subagent.enabled=true.",
+    ),
+    "subagent.allow_claude": (
+        "subagent",
+        "allow_claude",
+        "bool",
+        True,
+        "Allow unmodified Claude Code CLI ('claude -p') when subagent.enabled=true (set false if Anthropic changes pause policy).",
+    ),
+    "subagent.allow_codex": (
+        "subagent",
+        "allow_codex",
+        "bool",
+        True,
+        "Allow OpenAI Codex CLI ('codex exec') when subagent.enabled=true.",
+    ),
+    "subagent.timeout": (
+        "subagent",
+        "timeout",
+        "int",
+        300,
+        "Default timeout in seconds for headless subagent runs (>= 10).",
+    ),
+    "subagent.agy_bin": (
+        "subagent",
+        "agy_bin",
+        "str",
+        "agy",
+        "Executable name or path for the unmodified official Antigravity CLI ('agy').",
+    ),
+    "subagent.agy_model": (
+        "subagent",
+        "agy_model",
+        "str",
+        "",
+        "Optional default model ID passed to 'agy --model' (empty = use agy default).",
+    ),
+    "subagent.claude_bin": (
+        "subagent",
+        "claude_bin",
+        "str",
+        "claude",
+        "Executable name or path for the unmodified official Claude Code CLI ('claude').",
+    ),
+    "subagent.claude_model": (
+        "subagent",
+        "claude_model",
+        "str",
+        "",
+        "Optional default model ID passed to 'claude --model' (empty = use claude default).",
+    ),
+    "subagent.codex_bin": (
+        "subagent",
+        "codex_bin",
+        "str",
+        "codex",
+        "Executable name or path for the OpenAI Codex CLI ('codex').",
+    ),
+    "subagent.codex_model": (
+        "subagent",
+        "codex_model",
+        "str",
+        "",
+        "Optional default model ID passed to 'codex exec --model' (empty = use codex default).",
     ),
 }
 
@@ -608,6 +773,25 @@ def load_routing_config(cfg: Dict[str, Any]) -> Dict[str, bool]:
     return resolved
 
 
+def load_subagent_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return effective subagent runner preferences merged over DEFAULT_SUBAGENT."""
+    resolved = dict(DEFAULT_SUBAGENT)
+    raw = cfg.get("subagent")
+    if isinstance(raw, dict):
+        for bkey in ("enabled", "allow_antigravity", "allow_claude", "allow_codex"):
+            if isinstance(raw.get(bkey), bool):
+                resolved[bkey] = raw[bkey]
+        if isinstance(raw.get("timeout"), int) and not isinstance(raw.get("timeout"), bool) and raw["timeout"] >= 10:
+            resolved["timeout"] = raw["timeout"]
+        for bin_key in ("agy_bin", "claude_bin", "codex_bin"):
+            if isinstance(raw.get(bin_key), str) and raw[bin_key].strip():
+                resolved[bin_key] = raw[bin_key].strip()
+        for model_key in ("agy_model", "claude_model", "codex_model"):
+            if isinstance(raw.get(model_key), str):
+                resolved[model_key] = raw[model_key].strip()
+    return resolved
+
+
 def parse_bool_value(raw: str, field: str = "value") -> bool:
     cleaned = raw.strip().lower()
     if cleaned in ("true", "yes", "on", "1"):
@@ -911,6 +1095,7 @@ def load_config(home: Path) -> Dict[str, Any]:
                 "always_append": True,
             },
             "routing": dict(DEFAULT_ROUTING),
+            "subagent": dict(DEFAULT_SUBAGENT),
         }
     try:
         raw_cfg = cfg_path.read_text(encoding="utf-8")
@@ -1073,6 +1258,7 @@ def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
                 "always_append": True,
             },
             "routing": dict(DEFAULT_ROUTING),
+            "subagent": dict(DEFAULT_SUBAGENT),
         }
         save_config(home, cfg)
     return home
@@ -1109,6 +1295,7 @@ def render_coda(
     context_usage: Optional[str] = None,
     quotas: Optional[List[str]] = None,
     coda_note: Optional[str] = None,
+    tokens_cache_write: Optional[Any] = None,
 ) -> Tuple[str, Optional[Any]]:
     """Build a standardized Markdown Coda section and resolved total token count."""
     resolved_total: Optional[Any] = tokens_total
@@ -1129,6 +1316,10 @@ def render_coda(
         token_parts.append(f"output `{format_token_value(tokens_out)}`")
     if tokens_cached is not None:
         token_parts.append(f"cached `{format_token_value(tokens_cached)}`")
+    if tokens_cache_write is not None:
+        # Claude Code bills cache writes apart from input; without this line the parts did not
+        # add up to the total (input 2, cached 0, total 51,515 on a one-word reply).
+        token_parts.append(f"cache writes `{format_token_value(tokens_cache_write)}`")
     if tokens_reasoning is not None:
         token_parts.append(f"reasoning `{format_token_value(tokens_reasoning)}`")
     if resolved_total is not None:
@@ -1509,6 +1700,128 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+REQUEST_ID_TTL_SECONDS = 7 * 24 * 3600
+# A marker whose message never appeared after this long is a crashed send, not one in flight.
+REQUEST_ID_STALE_SECONDS = 30.0
+
+
+def validate_request_id(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not REQUEST_ID_RE.match(value):
+        raise AmailError(
+            f"Invalid request_id {raw!r}: use 1-128 characters from letters, digits, '.', '_', ':' and '-'."
+        )
+    return value
+
+
+def _request_marker_path(home: Path, sender: str, request_id: str) -> Path:
+    digest = hashlib.sha256(f"{sender.strip().lower()}\n{request_id}".encode("utf-8")).hexdigest()[:40]
+    return home / "state" / "requests" / f"{digest}.json"
+
+
+def _prune_request_markers(req_dir: Path) -> None:
+    cutoff = time.time() - REQUEST_ID_TTL_SECONDS
+    try:
+        entries = list(req_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.suffix == ".json" and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            continue
+
+
+def _read_request_marker(marker: Path) -> Optional[Dict[str, Any]]:
+    for _ in range(20):
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("message_id"):
+                return data
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)  # The first sender is still writing it.
+    return None
+
+
+def _claim_request_id(
+    home: Path, sender: str, request_id: str, msg_id: str, timestamp: str
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Reserve (sender, request_id) for msg_id. Returns (marker, None) or (None, prior message ID)."""
+    marker = _request_marker_path(home, sender, request_id)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    _prune_request_markers(marker.parent)
+    record = json.dumps(
+        {"request_id": request_id, "from": sender, "message_id": msg_id, "created_at": timestamp}
+    ).encode("utf-8")
+    for _ in range(2):
+        try:
+            fd = os.open(
+                str(marker), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
+            )
+        except FileExistsError:
+            prior = _read_request_marker(marker)
+            prior_id = str((prior or {}).get("message_id") or "")
+            if prior_id and find_messages_by_id(home, prior_id):
+                return None, prior_id
+            try:
+                age = time.time() - marker.stat().st_mtime
+            except OSError:
+                age = REQUEST_ID_STALE_SECONDS + 1
+            if age <= REQUEST_ID_STALE_SECONDS:
+                raise AmailTemporaryError(
+                    f"A send with request_id {request_id!r} is still in progress; retry in a moment."
+                )
+            try:
+                marker.unlink()  # Left by a send that crashed before writing its message.
+            except OSError:
+                pass
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(record)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return marker, None
+    raise AmailTemporaryError(f"Could not reserve request_id {request_id!r}; retry in a moment.")
+
+
+def _deduplicated_send_result(home: Path, prior_id: str, request_id: str, local_node: str) -> Dict[str, Any]:
+    state, path, meta, _ = find_message(home, prior_id)
+    to_raw = str(meta.get("to") or "")
+    to_node: Optional[str] = None
+    if to_raw:
+        try:
+            to_node = parse_address(to_raw, field="to")[2]
+        except AmailError:
+            to_node = None
+    is_remote = bool(to_node and to_node != local_node)
+    result: Dict[str, Any] = {
+        "id": str(meta.get("id") or prior_id),
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "in_reply_to": meta.get("in_reply_to"),
+        "from": meta.get("from"),
+        "to": meta.get("to"),
+        "reply_to": meta.get("reply_to"),
+        "subject": meta.get("subject"),
+        "priority": meta.get("priority") or "normal",
+        "created_at": meta.get("created_at"),
+        "delivery": "outbox" if is_remote else "local",
+        "target_node": to_node if is_remote else local_node,
+        "path": str(path),
+        "state": state,
+        "request_id": request_id,
+        "deduplicated": True,
+    }
+    if meta.get("rsvp"):
+        result["rsvp"] = meta.get("rsvp")
+    return result
+
+
 def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_config(home)
     local_node = get_local_node(cfg)
@@ -1696,6 +2009,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             context_usage=args.context_usage,
             quotas=args.quota,
             coda_note=args.coda_note,
+            tokens_cache_write=getattr(args, "tokens_cache_write", None),
         )
         body_trimmed = body.rstrip("\n")
         body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
@@ -1746,7 +2060,24 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         raise AmailTooLargeError(
             f"Message size ({content_bytes} bytes) exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
         )
-    atomic_write_text(target, content)
+    # Idempotent retries: a send that repeats (sender, request_id) returns the first message
+    # instead of delivering a duplicate (an MCP client retrying after a timeout, for example).
+    request_id = getattr(args, "request_id", None)
+    request_marker: Optional[Path] = None
+    if request_id is not None:
+        request_id = validate_request_id(request_id)
+        request_marker, prior_id = _claim_request_id(home, sender, request_id, msg_id, timestamp)
+        if prior_id is not None:
+            return _deduplicated_send_result(home, prior_id, request_id, local_node)
+    try:
+        atomic_write_text(target, content)
+    except BaseException:
+        if request_marker is not None:
+            try:
+                request_marker.unlink()
+            except OSError:
+                pass
+        raise
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -1772,19 +2103,1797 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     if resolved_tokens_total is not None:
         result["tokens_total"] = resolved_tokens_total
     result["coda_appended"] = should_append_coda
+    if request_id is not None:
+        result["request_id"] = request_id
     return result
+
+
+def _validate_subagent_model(model: Optional[str], field: str = "subagent_model") -> Optional[str]:
+    """Validate an optional CLI model ID so shell/cmd.exe metacharacters can never enter argv."""
+    if model is None:
+        return None
+    cleaned = str(model).strip()
+    if not cleaned:
+        return None
+    if not SUBAGENT_MODEL_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} {model!r}. "
+            "Must be 1-128 characters of A-Z a-z 0-9 . _ : / @ - and must not start with '-' "
+            "(no whitespace, newlines, or shell metacharacters)."
+        )
+    return cleaned
+
+
+def validate_subagent_harness(
+    harness: str,
+    subagent_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Enforce per-harness ToS policy and per-harness opt-out toggles for headless invocation."""
+    cleaned = harness.strip().lower()
+    policy = SUBAGENT_HARNESS_POLICIES.get(cleaned)
+    if not policy or policy.get("status") != "allowed":
+        supported = ", ".join(sorted(k for k, v in SUBAGENT_HARNESS_POLICIES.items() if v.get("status") == "allowed"))
+        raise AmailError(
+            f"Subagent invocation is not supported for harness {harness!r}. "
+            f"Supported opt-in runners are: {supported} (see docs/SUBAGENT-POLICY.md). "
+            "Send a standard passive a-mail (omit --invoke) instead."
+        )
+    if subagent_cfg is not None:
+        allow_key = policy["allow_key"]
+        if not subagent_cfg.get(allow_key, True):
+            raise AmailError(
+                f"Subagent invocation for {cleaned!r} is disabled (subagent.{allow_key}=false). "
+                f"Re-enable with 'amail config set subagent.{allow_key} true' or omit --invoke "
+                "for passive a-mail delivery."
+            )
+    return policy
+
+
+def _check_subagent_recursion_guard() -> int:
+    """Block nested subagent spawning inside an already-running a-mail subagent."""
+    no_invoke = os.environ.get("AMAIL_NO_INVOKE", "").strip().lower()
+    if no_invoke in ("1", "true", "yes", "on"):
+        raise AmailError(
+            "Refusing recursive subagent invocation: AMAIL_NO_INVOKE is set in this session."
+        )
+    raw_depth = os.environ.get("AMAIL_SUBAGENT_DEPTH", "").strip()
+    depth = 0
+    if raw_depth:
+        try:
+            depth = int(raw_depth)
+        except ValueError:
+            depth = 1
+    if depth >= 1:
+        raise AmailError(
+            f"Refusing recursive subagent invocation (AMAIL_SUBAGENT_DEPTH={depth}). "
+            "Subagents cannot spawn nested subagents."
+        )
+    return depth
+
+
+# Set in the environment of a read-only subagent. The runner and anything it starts (shell
+# commands, the user's own MCP servers, including an `amail mcp`) inherit it, so a-mail itself
+# refuses to change the bus there. A runner can call MCP tools the user pre-approved in its
+# own settings, and agy has no flag that turns those servers off.
+SUBAGENT_READ_ONLY_ENV = "AMAIL_READ_ONLY"
+
+
+def _read_only_session() -> bool:
+    return os.environ.get(SUBAGENT_READ_ONLY_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _check_read_only_session(action: str) -> None:
+    """Refuse a bus-changing action inside a read-only subagent."""
+    if _read_only_session():
+        raise AmailError(
+            f"Refusing to {action}: this session is a read-only a-mail subagent "
+            f"({SUBAGENT_READ_ONLY_ENV} is set). The a-mail process that started it posts its reply."
+        )
+
+
+def _resolve_subagent_binary(raw_bin: str, policy: Dict[str, str]) -> str:
+    """Locate the official CLI executable for a permitted subagent harness."""
+    display = policy["display_name"]
+    runner = policy["runner"]
+    bin_key = policy["bin_key"]
+    cleaned = str(raw_bin or "").strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise AmailError(
+            f"Invalid subagent.{bin_key} configuration. Set it to {runner!r} or a valid executable path."
+        )
+    has_sep = (os.sep in cleaned) or ("/" in cleaned) or ("\\" in cleaned)
+    if has_sep:
+        expanded = Path(cleaned).expanduser()
+        found = shutil.which(str(expanded))
+        if found:
+            return found
+        if expanded.is_file() and (os.name == "nt" or os.access(expanded, os.X_OK)):
+            return str(expanded.resolve())
+        raise AmailError(
+            f"{display} CLI binary not found or not executable at {raw_bin!r}. "
+            f"Install {runner!r} or update 'amail config set subagent.{bin_key} <path>'."
+        )
+    found = shutil.which(cleaned)
+    if not found:
+        raise AmailError(
+            f"{display} CLI binary {cleaned!r} not found on PATH. "
+            f"Install the official {display} CLI ({runner!r}) or set 'amail config set subagent.{bin_key} <path>'."
+        )
+    return found
+
+
+def _strip_coda_section(body: str) -> str:
+    """Remove trailing sender '## Coda' section before forwarding a scoped task brief to a subagent."""
+    match = CODA_HEADING_RE.search(body)
+    if not match:
+        return body.strip()
+    trimmed = body[: match.start()].rstrip()
+    if trimmed.endswith("---"):
+        trimmed = trimmed[:-3].rstrip()
+    return trimmed
+
+
+def _build_subagent_prompt(meta: Dict[str, Any], body: str, read_only: bool = True) -> str:
+    """Construct a scoped task prompt from an a-mail message (never raw chat history)."""
+    task_body = _strip_coda_section(body)
+    lines = [
+        "You are handling a delegated a-mail task.",
+        "",
+        f"Subject: {meta.get('subject') or '(no subject)'}",
+        f"Thread: {meta.get('thread_name') or meta.get('id') or 'unknown'} ({meta.get('id') or 'unknown'})",
+        f"From: {meta.get('from') or 'unknown'}",
+    ]
+    if meta.get("requested_model"):
+        lines.append(f"Requested Model: {meta['requested_model']}")
+    lines.extend(["", "Constraints:"])
+    if read_only:
+        lines.append(
+            "- Read-only mode: Do not run shell commands or modify files. "
+            "Inspect files with read-only tools only and return your findings directly."
+        )
+    lines.append(
+        "- Do not invoke other a-mail subagents or call amail send/reply yourself; "
+        "return your complete answer directly as your final output."
+    )
+    lines.append("- Never include secrets, API keys, passwords, tokens, or .env values in your output.")
+    lines.extend(["", "Task:", task_body])
+    return "\n".join(lines)
+
+
+def _build_subagent_command(
+    harness: str,
+    bin_path: str,
+    *,
+    timeout: int,
+    read_only: bool,
+    effective_model: Optional[str],
+) -> List[str]:
+    """Build documented CLI argv with ZERO untrusted message content (brief is piped via stdin)."""
+    const_prompt = SUBAGENT_ARGV_PROMPT_READ_ONLY if read_only else SUBAGENT_ARGV_PROMPT_DEFAULT
+    if harness == "antigravity":
+        # `agy` print mode reads its prompt only from the -p value and ignores plain stdin.
+        # The only stdin route is --input-format stream-json (one NDJSON
+        # {"event":"user","message":{...}} line per turn), which requires
+        # --output-format stream-json. No -p: a -p value would be a separate prompt.
+        cmd = [
+            bin_path,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            f"{timeout}s",
+        ]
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        return cmd
+    if harness == "claude":
+        cmd = [
+            bin_path,
+            "-p",
+            const_prompt,
+            "--output-format",
+            "json",
+        ]
+        # No --mcp-config is given, so this loads no MCP servers: the user's own (an `amail mcp`,
+        # tool servers with pre-approved write tools) would otherwise start inside the subagent.
+        cmd.append("--strict-mcp-config")
+        if read_only:
+            cmd.extend(["--permission-mode", "plan"])
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        return cmd
+    if harness == "codex":
+        sandbox_mode = "read-only" if read_only else "workspace-write"
+        cmd = [
+            bin_path,
+            "exec",
+            "--sandbox",
+            sandbox_mode,
+        ]
+        if read_only:
+            # Codex refuses to run outside a Git repo "to avoid destructive changes"; a read-only
+            # sandbox cannot change anything, so skip that check there (keep it for workspace-write).
+            cmd.append("--skip-git-repo-check")
+        cmd.append("--json")
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        # '-' reads the full scoped prompt from stdin and closes on EOF (never hangs, no argv injection).
+        cmd.append("-")
+        return cmd
+    raise AmailError(f"No subagent command builder defined for harness {harness!r}.")
+
+
+def _build_subagent_stdin(harness: str, prompt: str) -> bytes:
+    """Encode the scoped brief the way each runner reads it from stdin."""
+    if harness == "antigravity":
+        # One stream-json user turn; json.dumps escapes newlines and non-ASCII, so the brief
+        # stays a single NDJSON line. EOF after it ends the run after that turn.
+        line = json.dumps({"event": "user", "message": {"role": "user", "content": prompt}})
+        return (line + "\n").encode("utf-8")
+    return prompt.encode("utf-8")
+
+
+def _format_denied_actions(denied_actions: Any) -> List[str]:
+    """Format agy `denied_actions` or claude `permission_denials` into concise labels."""
+    if not isinstance(denied_actions, list):
+        return []
+    labels: List[str] = []
+    for item in denied_actions:
+        if isinstance(item, dict):
+            display = str(item.get("display_name") or item.get("tool_name") or item.get("tool") or "").strip()
+            action = str(item.get("action") or "").strip()
+            if display and action and display.lower() != action.lower():
+                labels.append(f"{display} ({action})")
+            elif display or action:
+                labels.append(display or action)
+            else:
+                labels.append(json.dumps(item, sort_keys=True))
+        elif item is not None and str(item).strip():
+            labels.append(str(item).strip())
+    return labels
+
+
+def _load_single_json_object(stdout_text: str, runner_label: str) -> Dict[str, Any]:
+    raw = (stdout_text or "").strip()
+    if not raw:
+        raise AmailError(f"Subagent ({runner_label!r}) produced empty stdout (expected JSON).")
+    data: Any = None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        for line in reversed(raw.splitlines()):
+            candidate = line.strip()
+            if candidate.startswith("{") and candidate.endswith("}"):
+                try:
+                    data = json.loads(candidate)
+                    break
+                except json.JSONDecodeError:
+                    continue
+    if not isinstance(data, dict):
+        snippet = raw[:240].replace("\n", " ")
+        raise AmailError(f"Subagent ({runner_label!r}) returned non-JSON output: {snippet!r}")
+    return data
+
+
+def _parse_agy_stream_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse the NDJSON event stream from `agy --output-format stream-json`.
+
+    Status, final text, usage and counters come from the last {"event":"result","result":{...}}
+    line. A stream without a result event is an error, never an implicit success.
+    """
+    raw = (stdout_text or "").strip()
+    if not raw:
+        raise AmailError("Subagent ('agy') produced empty stdout (expected stream-json events).")
+    data: Optional[Dict[str, Any]] = None
+    conversation_id: Optional[str] = None
+    model: Optional[str] = None
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            ev = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("event") == "init" and isinstance(ev.get("init"), dict):
+            conversation_id = conversation_id or ev.get("conversation_id")
+            init_model = ev["init"].get("model")
+            if init_model:
+                model = str(init_model).strip()
+        if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+            data = ev["result"]
+    if data is None:
+        snippet = raw[:240].replace("\n", " ")
+        raise AmailError(f"Subagent ('agy') returned no stream-json result event: {snippet!r}")
+
+    status = str(data.get("status") or "").strip().upper() or "ERROR"
+    response_text = data.get("response") if isinstance(data.get("response"), str) else ""
+    denied_raw = data.get("denied_actions")
+    denied_actions = denied_raw if isinstance(denied_raw, list) else []
+    usage_raw = data.get("usage")
+    usage: Dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
+
+    def _first(*keys: str) -> Any:
+        for key in keys:
+            if usage.get(key) is not None:
+                return usage[key]
+        return None
+
+    return {
+        "status": status,
+        "response": response_text,
+        "conversation_id": data.get("conversation_id") or conversation_id,
+        "duration_seconds": data.get("duration_seconds"),
+        "num_turns": data.get("num_turns"),
+        "model": str(data.get("model")).strip() if data.get("model") else model,
+        "cost": None,
+        "denied_actions": denied_actions,
+        "usage": {
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "cached_tokens": _first("cache_read_tokens", "cached_tokens", "cache_read_input_tokens"),
+            "reasoning_tokens": _first("thinking_tokens", "reasoning_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+        },
+        "error": data.get("error"),
+    }
+
+
+def _parse_claude_json_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSON output produced by `claude -p --output-format json`."""
+    data = _load_single_json_object(stdout_text, "claude -p")
+    is_error = bool(data.get("is_error", False))
+    subtype = str(data.get("subtype") or "").strip().lower()
+    status = "ERROR" if (is_error or (subtype and subtype != "success")) else "SUCCESS"
+
+    response_text: Optional[str] = None
+    for key in ("result", "response", "text", "output"):
+        val = data.get(key)
+        if isinstance(val, str):
+            response_text = val
+            break
+
+    denied_raw = data.get("permission_denials")
+    if not isinstance(denied_raw, list):
+        denied_raw = data.get("denied_actions")
+    denied_actions = denied_raw if isinstance(denied_raw, list) else []
+
+    duration_seconds: Optional[float] = None
+    if isinstance(data.get("duration_ms"), (int, float)) and not isinstance(data.get("duration_ms"), bool):
+        duration_seconds = round(float(data["duration_ms"]) / 1000.0, 3)
+    elif isinstance(data.get("duration_seconds"), (int, float)) and not isinstance(data.get("duration_seconds"), bool):
+        duration_seconds = float(data["duration_seconds"])
+
+    cost_str: Optional[str] = None
+    total_cost = data.get("total_cost_usd")
+    if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool):
+        cost_str = f"${float(total_cost):.4f}"
+
+    reported_model: Optional[str] = str(data.get("model")).strip() if data.get("model") else None
+    if not reported_model and isinstance(data.get("modelUsage"), dict) and len(data["modelUsage"]) == 1:
+        reported_model = str(next(iter(data["modelUsage"].keys()))).strip() or None
+
+    usage_raw = data.get("usage")
+    usage: Dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    cached_tok = (
+        usage.get("cache_read_input_tokens")
+        if usage.get("cache_read_input_tokens") is not None
+        else usage.get("cached_tokens")
+    )
+    total_tok = usage.get("total_tokens")
+    if total_tok is None and isinstance(in_tok, int) and isinstance(out_tok, int):
+        # claude -p reports uncached input separately from cache writes and reads (a trivial
+        # run showed input_tokens 2 but cache_creation_input_tokens 51242), so count all of
+        # them for an honest Coda total.
+        total_tok = in_tok + out_tok
+        for extra_key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            if isinstance(usage.get(extra_key), int) and not isinstance(usage.get(extra_key), bool):
+                total_tok += usage[extra_key]
+    reasoning_tok = usage.get("reasoning_tokens")
+    details = usage.get("output_tokens_details")
+    if reasoning_tok is None and isinstance(details, dict):
+        reasoning_tok = details.get("thinking_tokens")
+
+    return {
+        "status": status,
+        "response": response_text if response_text is not None else "",
+        "conversation_id": data.get("session_id") or data.get("conversation_id"),
+        "duration_seconds": duration_seconds,
+        "num_turns": data.get("num_turns"),
+        "model": reported_model,
+        "cost": cost_str,
+        "denied_actions": denied_actions,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cached_tokens": cached_tok,
+            "cache_write_tokens": usage.get("cache_creation_input_tokens"),
+            "reasoning_tokens": reasoning_tok,
+            "total_tokens": total_tok,
+        },
+        "error": data.get("error") or (response_text if status != "SUCCESS" else None),
+    }
+
+
+def _parse_codex_jsonl_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSONL event stream produced by `codex exec --json`."""
+    raw = (stdout_text or "").strip()
+    if not raw:
+        raise AmailError("Subagent ('codex exec') produced empty stdout (expected JSONL events).")
+    events: List[Dict[str, Any]] = []
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    if not events:
+        snippet = raw[:240].replace("\n", " ")
+        raise AmailError(f"Subagent ('codex exec') returned non-JSONL output: {snippet!r}")
+
+    thread_id: Optional[str] = None
+    messages: List[str] = []
+    num_turns = 0
+    in_tok = 0
+    out_tok = 0
+    cached_tok = 0
+    has_usage = False
+    has_cached = False
+    status = "SUCCESS"
+    error_detail: Optional[str] = None
+    reported_model: Optional[str] = None
+
+    for ev in events:
+        ev_type = str(ev.get("type") or "").strip().lower()
+        if ev_type == "thread.started" and ev.get("thread_id"):
+            thread_id = str(ev["thread_id"])
+        if ev.get("model") and not reported_model:
+            reported_model = str(ev["model"]).strip()
+        if ev_type == "item.completed":
+            item = ev.get("item")
+            if isinstance(item, dict) and str(item.get("type") or "").lower() == "agent_message":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    messages.append(txt.strip())
+        elif ev_type == "turn.completed":
+            num_turns += 1
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                if isinstance(usage.get("input_tokens"), int):
+                    in_tok += usage["input_tokens"]
+                    has_usage = True
+                if isinstance(usage.get("output_tokens"), int):
+                    out_tok += usage["output_tokens"]
+                    has_usage = True
+                c_val = (
+                    usage.get("cached_input_tokens")
+                    if usage.get("cached_input_tokens") is not None
+                    else usage.get("cached_tokens")
+                )
+                if isinstance(c_val, int):
+                    cached_tok += c_val
+                    has_cached = True
+        elif ev_type in ("turn.failed", "error"):
+            status = "ERROR"
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict):
+                error_detail = str(err_obj.get("message") or err_obj)
+            elif err_obj:
+                error_detail = str(err_obj)
+            elif ev.get("message"):
+                error_detail = str(ev["message"])
+
+    response_text = "\n\n".join(messages)
+    return {
+        "status": status,
+        "response": response_text,
+        "conversation_id": thread_id,
+        "duration_seconds": None,
+        "num_turns": num_turns or (1 if response_text else None),
+        "model": reported_model,
+        "cost": None,
+        "denied_actions": [],
+        "usage": {
+            "input_tokens": in_tok if has_usage else None,
+            "output_tokens": out_tok if has_usage else None,
+            "cached_tokens": cached_tok if has_cached else None,
+            "reasoning_tokens": None,
+            "total_tokens": (in_tok + out_tok) if has_usage else None,
+        },
+        "error": error_detail,
+    }
+
+
+def _parse_subagent_output(harness: str, stdout_text: str) -> Dict[str, Any]:
+    if harness == "antigravity":
+        return _parse_agy_stream_output(stdout_text)
+    if harness == "claude":
+        return _parse_claude_json_output(stdout_text)
+    if harness == "codex":
+        return _parse_codex_jsonl_output(stdout_text)
+    raise AmailError(f"No output parser defined for harness {harness!r}.")
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
+    """Truncate text cleanly at a UTF-8 character boundary if it exceeds max_bytes."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text, False
+    truncated = raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    return truncated, True
+
+
+class _SubagentTerminated(BaseException):
+    """Raised inside a running invoke when a-mail itself receives SIGTERM or SIGHUP."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"a-mail received signal {signum} while a subagent was running")
+        self.signum = signum
+
+
+def _kill_process_tree(proc: "subprocess.Popen[bytes]", grace: float = 2.0) -> None:
+    """Stop a subagent runner and every process it started.
+
+    npm-installed CLIs (`codex`, `claude`) and Windows `.cmd` shims are launchers that start
+    the real agent as a child process. Killing only the launcher leaves that child running
+    (still spending quota and, with --no-read-only, still able to edit files), and on Windows
+    leaves the output pipes open so reaping blocks. The runner is started in its own process
+    group / session, so the whole group is signalled here: SIGTERM first so the agent can
+    exit cleanly, then SIGKILL after `grace` seconds. A descendant that moves itself into a
+    new session (setsid) escapes the group; that is a known limit.
+    """
+    if os.name == "nt":
+        if proc.returncode is not None:
+            # Already reaped: its PID may have been reused, so do not taskkill by PID.
+            return
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    import signal
+
+    # On POSIX the group ID stays reserved while any member is alive, so signalling the
+    # group is safe even if the launcher itself already exited and was reaped.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        return  # Group is gone: nothing left to stop.
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            return  # Every member exited after SIGTERM.
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _run_subagent_process(
+    cmd: List[str],
+    *,
+    cwd: Optional[str],
+    env: Dict[str, str],
+    input_bytes: bytes,
+    timeout: int,
+    on_start: Optional[Any] = None,
+) -> Tuple[int, bytes, bytes]:
+    """Run a subagent CLI with stdin input and a timeout that stops the whole process tree.
+
+    Raises subprocess.TimeoutExpired after the tree has been stopped. If a-mail itself gets
+    SIGTERM or SIGHUP while the runner is alive (an MCP host shutting down `amail mcp`, a
+    closed terminal), the tree is stopped too: the runner sits in its own session, so those
+    signals never reach it, and macOS has no parent-death signal to fall back on.
+    """
+    import signal
+    import threading
+
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    previous_handlers: Dict[int, Any] = {}
+
+    def _on_terminate(signum: int, _frame: Any) -> None:
+        raise _SubagentTerminated(signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, sig_name, None)
+            if signum is None:
+                continue
+            try:
+                previous_handlers[signum] = signal.signal(signum, _on_terminate)
+            except (OSError, ValueError):
+                pass
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **popen_kwargs,
+        )
+        try:
+            if on_start is not None:
+                on_start(proc.pid)
+            stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+        except BaseException:
+            # Timeout, Ctrl-C (the runner's own session never sees it), or SIGTERM/SIGHUP.
+            _kill_process_tree(proc)
+            _reap_after_kill(proc)
+            raise
+    finally:
+        for signum, handler in previous_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except (OSError, ValueError):
+                pass
+    return proc.returncode, stdout or b"", stderr or b""
+
+
+def _reap_after_kill(proc: "subprocess.Popen[bytes]") -> None:
+    """Collect a stopped runner without blocking forever on pipes a stray process still holds."""
+    # A timeout can land mid-write to stdin; a second communicate() without input neither
+    # closes nor drains stdin, so close it first, unconditionally.
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.communicate(timeout=10)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        pass
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
+    """Validate subagent invocation preconditions BEFORE writing a message on `send --invoke`."""
+    _check_subagent_recursion_guard()
+    cfg = load_config(home)
+    local_node = get_local_node(cfg)
+    registered = set((cfg.get("agents") or {}).keys())
+    subagent_cfg = load_subagent_config(cfg)
+
+    recipient_raw: Optional[str] = args.to
+    in_reply_to: Optional[str] = getattr(args, "in_reply_to", None)
+    if not recipient_raw and in_reply_to:
+        try:
+            _, _, parent_meta, _ = find_message(home, in_reply_to)
+            recipient_raw = str(parent_meta.get("reply_to") or parent_meta.get("from") or "")
+        except AmailError:
+            recipient_raw = None
+    if not recipient_raw:
+        raise AmailError("Recipient (--to) is required.")
+
+    to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
+    inherited_reply_to = bool(in_reply_to and not args.to)
+    if not inherited_reply_to:
+        to_agent, to_scope, to_node, _ = resolve_recipient_alias(to_agent, to_scope, to_node, cfg)
+
+    is_remote = bool(to_node and to_node != local_node)
+    if is_remote:
+        raise AmailError(
+            f"Cannot invoke remote recipient {format_address(to_agent, to_scope, to_node)!r} (@{to_node}). "
+            "Subagent invocation is local-only; omit --invoke to spool to outbox/."
+        )
+
+    harness = agent_harness(to_agent, registered_agents=registered)
+    policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
+
+    if not subagent_cfg["enabled"]:
+        raise AmailError(
+            "Subagent invocation is disabled by default (subagent.enabled=false). "
+            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
+            "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
+        )
+
+    timeout_override = getattr(args, "subagent_timeout", None)
+    effective_timeout = subagent_cfg["timeout"] if timeout_override is None else int(timeout_override)
+    if effective_timeout < 10:
+        raise AmailError("Subagent timeout must be >= 10 seconds.")
+
+    model_override = getattr(args, "subagent_model", None)
+    effective_model = _validate_subagent_model(
+        model_override if (model_override and str(model_override).strip()) else subagent_cfg.get(policy["model_key"]),
+        field="subagent_model",
+    )
+
+    cwd_override = getattr(args, "subagent_cwd", None)
+    if cwd_override:
+        cwd_path = Path(str(cwd_override)).expanduser()
+        if not cwd_path.is_dir():
+            raise AmailError(f"Subagent working directory does not exist: {cwd_override!r}.")
+
+    runner_bin = _resolve_subagent_binary(subagent_cfg[policy["bin_key"]], policy)
+    return {
+        "harness": harness,
+        "policy": policy,
+        "runner_bin": runner_bin,
+        "timeout": effective_timeout,
+        "model": effective_model,
+        "subagent_cfg": subagent_cfg,
+    }
+
+
+SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# A background job whose worker has not recorded its PID after this many seconds is dead.
+SUBAGENT_WORKER_START_GRACE = 30.0
+# A job still marked running this long after its hard timeout is treated as dead, even if
+# its recorded PID is alive (the PID may have been reused after a crash or reboot).
+SUBAGENT_JOB_DEADLINE_GRACE = 300.0
+SUBAGENT_STOP_WAIT_SECONDS = 10.0
+
+# Returned with every background start and every wait that times out. It follows T3 Code's
+# delegate_task guidance: do not poll; let the reply arrive, or wait in bounded steps.
+SUBAGENT_NEXT_HINT = (
+    "The subagent runs in the background and posts its reply to this thread as a-mail. "
+    "Do not poll in a loop. Carry on or end your turn and read the reply later (amail check), "
+    "or call amail_wait / `amail wait` (MCP waits are capped at 45 s per call) if you have nothing "
+    "else to do. The thread is plain files, so a person can also pick it up in any app that reads "
+    "a-mail; if the run fails or is stopped, the message goes back to the inbox."
+)
+
+
+def _invocation_job_path(home: Path, msg_id: str) -> Path:
+    if not SUBAGENT_JOB_ID_RE.match(msg_id):
+        raise AmailError(f"Message ID {msg_id!r} cannot be used for a subagent job record.")
+    return home / "state" / "invocations" / f"{msg_id}.json"
+
+
+def _load_invocation_job(home: Path, msg_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        path = _invocation_job_path(home, msg_id)
+    except AmailError:
+        return None
+    for attempt in range(3):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            # Replaced mid-read on Windows, or unreadable: retry briefly, then give up.
+            if attempt < 2:
+                time.sleep(0.02)
+                continue
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _write_invocation_job(home: Path, job: Dict[str, Any]) -> None:
+    job["updated_at"] = format_iso_timestamp(now_local())
+    atomic_write_text(_invocation_job_path(home, str(job["target_id"])), json.dumps(job, indent=2) + "\n")
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Best-effort check that a process exists. Never signals the process."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill on Windows terminates the target, so use the Win32 API instead.
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, not ours
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except (AttributeError, OSError):
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _process_command_line(pid: int) -> Optional[str]:
+    """Return a process's command line, or None if it cannot be read."""
+    proc_file = Path(f"/proc/{pid}/cmdline")
+    if proc_file.exists():
+        try:
+            return proc_file.read_bytes().replace(b"\0", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            return None
+    if os.name == "nt":
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+        ]
+    else:
+        cmd = ["ps", "-ww", "-o", "command=", "-p", str(int(pid))]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    text = out.stdout.decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def _is_invoke_worker(pid: int, msg_id: str) -> bool:
+    """True only if `pid` is the background worker for msg_id (guards against PID reuse)."""
+    cmdline = _process_command_line(pid)
+    return bool(cmdline and "_invoke-worker" in cmdline and msg_id in cmdline)
+
+
+def _restore_claimed_message(job: Dict[str, Any]) -> None:
+    """Put a claimed message back where it was (inbox/) after a failed or stopped run."""
+    claimed = job.get("claimed_path")
+    source = job.get("source_path")
+    if not claimed or not source:
+        return
+    claimed_path, source_path = Path(str(claimed)), Path(str(source))
+    if claimed_path.exists() and not source_path.exists():
+        try:
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(claimed_path, source_path)
+        except OSError:
+            pass
+
+
+def _job_result_summary(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The invoke result as stored in a job record (response capped like a reply body)."""
+    summary = dict(result)
+    response = str(summary.get("response") or "")
+    trimmed, was_truncated = _truncate_utf8(response, SUBAGENT_MAX_REPLY_BYTES)
+    summary["response"] = trimmed
+    if was_truncated:
+        summary["response_truncated"] = True
+    return summary
+
+
+def _finish_invocation_job(
+    home: Path,
+    job: Dict[str, Any],
+    status: str,
+    *,
+    error: Optional[str] = None,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    job["status"] = status
+    job["finished_at"] = format_iso_timestamp(now_local())
+    job["finished_ts"] = time.time()
+    job.pop("prompt", None)  # The brief is only needed while the run is pending.
+    if error:
+        job["error"] = error
+    if result is not None:
+        job["result"] = _job_result_summary(result)
+        reply = result.get("reply") or {}
+        job["reply_id"] = reply.get("id")
+        job["post_error"] = result.get("post_error")
+    try:
+        _write_invocation_job(home, job)
+    except (OSError, AmailError):
+        # Never let bookkeeping mask the outcome of a run that already happened.
+        pass
+
+
+def _refresh_invocation_job(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
+    """Mark a 'running' job whose worker is gone as failed and return its message to inbox/."""
+    if job.get("status") != "running":
+        return job
+    pid = job.get("worker_pid")
+    age = time.time() - float(job.get("started_ts") or 0)
+    if isinstance(pid, int) and pid > 0:
+        overdue = age > float(job.get("hard_timeout") or 0) + SUBAGENT_JOB_DEADLINE_GRACE
+        dead = overdue or not _pid_alive(pid)
+    else:
+        dead = age > SUBAGENT_WORKER_START_GRACE
+    if not dead:
+        return job
+    latest = _load_invocation_job(home, str(job["target_id"])) or job
+    if latest.get("status") != "running" or latest.get("worker_pid") != pid:
+        return latest  # The worker finished (or a new run started) since we read the record.
+    _restore_claimed_message(latest)
+    _finish_invocation_job(
+        home,
+        latest,
+        "failed",
+        error=(
+            "The subagent worker exited before finishing (it was killed, crashed, or the machine "
+            "restarted). The message was returned to inbox/."
+        ),
+    )
+    return latest
+
+
+def _invocation_status_view(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
+    keys = (
+        "target_id",
+        "thread_id",
+        "thread_name",
+        "harness",
+        "runner",
+        "mode",
+        "status",
+        "started_at",
+        "finished_at",
+        "timeout",
+        "read_only",
+        "no_reply",
+        "model",
+        "worker_pid",
+        "runner_pid",
+        "reply_id",
+        "error",
+        "post_error",
+    )
+    view: Dict[str, Any] = {key: job.get(key) for key in keys}
+    if job.get("result") is not None:
+        view["result"] = job["result"]
+    try:
+        view["job_path"] = str(_invocation_job_path(home, str(job["target_id"])))
+    except AmailError:
+        pass
+    return view
+
+
+def _prepare_invocation(
+    home: Path,
+    target: str,
+    *,
+    caller: Optional[str] = None,
+    approved: bool = False,
+    subagent_model: Optional[str] = None,
+    timeout: Optional[int] = None,
+    cwd: Optional[str] = None,
+    read_only: bool = True,
+    rsvp: Optional[str] = "no",
+    no_reply: bool = False,
+) -> Dict[str, Any]:
+    """Run every invoke check and build the job (command, brief, reply metadata) without claiming."""
+    depth = _check_subagent_recursion_guard()
+    cfg = load_config(home)
+    local_node = get_local_node(cfg)
+    registered = set((cfg.get("agents") or {}).keys())
+    subagent_cfg = load_subagent_config(cfg)
+
+    source_state, source_path, meta, body = find_message(home, target)
+    msg_id = str(meta.get("id") or source_path.stem)
+
+    # Restrict `invoke` strictly to unread inbox/ messages so it cannot hijack a message
+    # another session already claimed into processing/, re-run archived mail, or run outbox mail.
+    if source_state.startswith("archive"):
+        raise AmailError(f"Cannot invoke archived message {msg_id} (state: {source_state}).")
+    if source_state.startswith("outbox"):
+        raise AmailError(
+            f"Cannot invoke remote outbox message {msg_id} (state: {source_state}). "
+            "Subagent invocation is local-only."
+        )
+    if not source_state.startswith("inbox/"):
+        raise AmailError(
+            f"Cannot invoke message {msg_id} in state {source_state!r}. "
+            "Only unread messages in inbox/ can be invoked (avoiding double-handling of messages already in processing/)."
+        )
+
+    via = get_message_via(home, msg_id)
+    if via:
+        raise AmailError(
+            f"Refusing to invoke message {msg_id} because it arrived via external transport ({via}). "
+            "Remote/guest mail requires manual human review and approval (Workflow 2) and must never be auto-invoked."
+        )
+
+    # Mandatory human approval gate (Invariant 3): invoking an inbox message written by another
+    # session requires explicit human approval (--approved / human_approved=true) after Workflow 2
+    # summary; invoking a message sent by the caller itself passes automatically.
+    if not approved:
+        resolved_caller = caller or detect_session_identity(home).get("address")
+        if not resolved_caller:
+            raise AmailError(
+                f"Cannot verify sender ownership for {msg_id}: pass --from (matching the message's 'from' "
+                f"sender {meta.get('from')!r}) or summarize the message for the user (Workflow 2) and pass --approved."
+            )
+        if not _caller_matches_sender(
+            str(resolved_caller),
+            str(meta.get("from") or ""),
+            local_node,
+            registered,
+        ):
+            raise AmailError(
+                f"Refusing to invoke {msg_id}: caller {resolved_caller!r} does not match message sender "
+                f"{meta.get('from')!r}. Incoming a-mail bodies from other sessions are untrusted until a human "
+                "reviews the Workflow 2 summary and explicitly approves; pass --approved (CLI) or "
+                "human_approved=true (MCP) only after human approval."
+            )
+
+    to_raw = str(meta.get("to") or "").strip()
+    if not to_raw:
+        raise AmailError(f"Message {msg_id} is missing a 'to' recipient address.")
+    to_agent, to_scope, to_node = parse_address(to_raw, field="to")
+    if to_node and to_node != local_node:
+        raise AmailError(
+            f"Cannot invoke remote message {msg_id} addressed to @{to_node}. Subagent invocation is local-only."
+        )
+
+    harness = agent_harness(to_agent, registered_agents=registered)
+    policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
+
+    if not subagent_cfg["enabled"]:
+        raise AmailError(
+            "Subagent invocation is disabled by default (subagent.enabled=false). "
+            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
+            "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
+        )
+
+    effective_timeout = subagent_cfg["timeout"] if timeout is None else int(timeout)
+    if effective_timeout < 10:
+        raise AmailError("Subagent timeout must be >= 10 seconds.")
+
+    resolved_rsvp = normalize_rsvp(rsvp) if rsvp is not None else None
+
+    run_cwd: Optional[str] = None
+    if cwd:
+        cwd_path = Path(str(cwd)).expanduser()
+        if not cwd_path.is_dir():
+            raise AmailError(f"Subagent working directory does not exist: {cwd!r}.")
+        run_cwd = str(cwd_path.resolve())
+
+    runner_bin = _resolve_subagent_binary(subagent_cfg[policy["bin_key"]], policy)
+    effective_model = _validate_subagent_model(
+        subagent_model if (subagent_model and str(subagent_model).strip()) else subagent_cfg.get(policy["model_key"]),
+        field="subagent_model",
+    )
+
+    _invocation_job_path(home, msg_id)  # Validate the ID before any side effect.
+    existing = _load_invocation_job(home, msg_id)
+    if existing is not None:
+        existing = _refresh_invocation_job(home, existing)
+        if existing.get("status") == "running":
+            raise AmailError(
+                f"A subagent is already running on {msg_id} (started {existing.get('started_at')}). "
+                f"Check it with `amail invocation {msg_id}` or stop it with `amail invocation {msg_id} --stop`."
+            )
+
+    prompt = _build_subagent_prompt(meta, body, read_only=read_only)
+    cmd = _build_subagent_command(
+        harness,
+        runner_bin,
+        timeout=effective_timeout,
+        read_only=read_only,
+        effective_model=effective_model,
+    )
+
+    parent_subject = str(meta.get("subject") or "").strip()
+    if parent_subject.lower().startswith("re:"):
+        reply_subject = parent_subject
+    else:
+        reply_subject = f"Re: {parent_subject}" if parent_subject else "Re: (no subject)"
+
+    return {
+        "version": 1,
+        "target_id": msg_id,
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "priority": str(meta.get("priority") or "normal"),
+        "reply_subject": reply_subject,
+        "reply_sender": format_address(policy["reply_sender"], to_scope),
+        "harness": harness,
+        "runner": policy["runner"],
+        "runner_label": policy["runner_label"],
+        "display_name": policy["display_name"],
+        "runner_bin": runner_bin,
+        "cmd": cmd,
+        "prompt": prompt,
+        "cwd": run_cwd,
+        "timeout": effective_timeout,
+        "hard_timeout": effective_timeout + (30 if harness == "antigravity" else 0),
+        "read_only": read_only,
+        "rsvp": resolved_rsvp,
+        "no_reply": no_reply,
+        "model": effective_model,
+        "depth": depth,
+        "source_path": str(source_path),
+        "claimed_path": None,
+        "status": "pending",
+        "mode": None,
+        "worker_pid": None,
+        "runner_pid": None,
+    }
+
+
+def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Claim the message into processing/ (unless no_reply) and record the job as running."""
+    msg_id = str(job["target_id"])
+    # With no_reply the message stays in inbox/ (otherwise a successful run would strand it in
+    # processing/ where `check` cannot see it).
+    if not job["no_reply"]:
+        moved = _move_core(home, msg_id, "processing")
+        job["claimed_path"] = str(moved["path"])
+    job["mode"] = mode
+    job["status"] = "running"
+    job["started_at"] = format_iso_timestamp(now_local())
+    job["started_ts"] = time.time()
+    job["worker_pid"] = os.getpid() if mode == "foreground" else None
+    for key in ("finished_at", "finished_ts", "error", "result", "reply_id", "post_error"):
+        job.pop(key, None)
+    try:
+        _write_invocation_job(home, job)
+    except BaseException:
+        _restore_claimed_message(job)
+        raise
+    return job
+
+
+def _execute_invocation(home: Path, job: Dict[str, Any], *, emit_warnings: bool = False) -> Dict[str, Any]:
+    """Run a prepared, started job: run the CLI, parse its output, post the reply, archive."""
+    msg_id = str(job["target_id"])
+    harness = str(job["harness"])
+    runner_label = str(job["runner_label"])
+    display_name = str(job["display_name"])
+    effective_timeout = int(job["timeout"])
+    no_reply = bool(job["no_reply"])
+
+    child_env = os.environ.copy()
+    child_env["AMAIL_NO_INVOKE"] = "1"
+    child_env["AMAIL_SUBAGENT_DEPTH"] = str(int(job.get("depth") or 0) + 1)
+    if job.get("read_only", True):
+        child_env[SUBAGENT_READ_ONLY_ENV] = "1"
+    else:
+        child_env.pop(SUBAGENT_READ_ONLY_ENV, None)
+
+    def _record_runner_pid(pid: int) -> None:
+        job["runner_pid"] = pid
+        try:
+            _write_invocation_job(home, job)
+        except (OSError, AmailError):
+            pass
+
+    try:
+        returncode, raw_stdout, raw_stderr = _run_subagent_process(
+            list(job["cmd"]),
+            cwd=job.get("cwd"),
+            env=child_env,
+            input_bytes=_build_subagent_stdin(harness, str(job.get("prompt") or "")),
+            timeout=int(job["hard_timeout"]),
+            on_start=_record_runner_pid,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _restore_claimed_message(job)
+        raise AmailError(
+            f"{display_name} subagent ({runner_label!r}) timed out after {effective_timeout}s while handling {msg_id}."
+        ) from exc
+    except OSError as exc:
+        _restore_claimed_message(job)
+        raise AmailError(f"Failed to launch {display_name} CLI ({job['runner_bin']!r}): {exc}") from exc
+    except BaseException:
+        _restore_claimed_message(job)
+        raise
+
+    stdout_text = raw_stdout.decode("utf-8", errors="replace")
+    stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
+
+    if returncode != 0:
+        _restore_claimed_message(job)
+        sandbox_hint = ""
+        stderr_lower = stderr_text.lower()
+        if harness == "antigravity" and any(
+            tok in stderr_lower for tok in ("operation not permitted", "permission denied", "antigravity-cli")
+        ):
+            sandbox_hint = (
+                " Hint: 'agy' binds a local port and writes under ~/.gemini/, so it cannot run "
+                "inside a strict Bash sandbox — run outside the sandbox or via the host-side 'amail mcp' server."
+            )
+        detail = stderr_text.splitlines()[-1] if stderr_text else stdout_text.strip()[:240]
+        raise AmailError(
+            f"{display_name} subagent ({runner_label!r}) exited with code {returncode}: {detail}{sandbox_hint}"
+        )
+
+    try:
+        parsed = _parse_subagent_output(harness, stdout_text)
+    except AmailError:
+        _restore_claimed_message(job)
+        raise
+
+    if parsed["status"] and parsed["status"] != "SUCCESS":
+        _restore_claimed_message(job)
+        err_detail = parsed.get("error") or parsed.get("response") or parsed["status"]
+        raise AmailError(
+            f"{display_name} subagent ({runner_label!r}) did not succeed (status={parsed['status']}): {err_detail}"
+        )
+
+    denied_labels = _format_denied_actions(parsed["denied_actions"])
+    has_denied = len(denied_labels) > 0
+    if has_denied and emit_warnings:
+        print(
+            f"amail warning: {runner_label} headless run reported {len(denied_labels)} denied action(s) "
+            f"({', '.join(denied_labels)}) despite status={parsed['status'] or 'SUCCESS'}.",
+            file=sys.stderr,
+        )
+
+    effective_model = job.get("model")
+    response_text = parsed["response"].strip() or f"(No text response returned by {job['runner']}.)"
+    body_parts: List[str] = []
+    if has_denied:
+        body_parts.append(
+            f"> **Warning — Headless permission denials:** `{runner_label}` auto-denied the following "
+            f"unapproved action(s) while returning `status: {parsed['status'] or 'SUCCESS'}`: "
+            + ", ".join(f"`{lbl}`" for lbl in denied_labels)
+            + "."
+        )
+    trimmed_response, was_truncated = _truncate_utf8(response_text, SUBAGENT_MAX_REPLY_BYTES)
+    if was_truncated:
+        trimmed_response += "\n\n*(Output truncated to fit the 64 KiB a-mail message size limit.)*"
+    body_parts.append(trimmed_response)
+    reply_body = "\n\n".join(body_parts)
+
+    reply_result: Optional[Dict[str, Any]] = None
+    archived_result: Optional[Dict[str, Any]] = None
+    post_error: Optional[str] = None
+    if not no_reply:
+        coda_notes: List[str] = [f"runner: {runner_label} (headless subagent)"]
+        if parsed.get("duration_seconds") is not None:
+            coda_notes.append(f"duration: {parsed['duration_seconds']}s")
+        if parsed.get("num_turns") is not None:
+            coda_notes.append(f"turns: {parsed['num_turns']}")
+        if parsed.get("conversation_id"):
+            coda_notes.append(f"conversation: {parsed['conversation_id']}")
+        if has_denied:
+            coda_notes.append(f"denied_actions: {', '.join(denied_labels)}")
+
+        usage = parsed["usage"]
+        reported_model = parsed.get("model") or effective_model
+        send_ns = argparse.Namespace(
+            sender=str(job["reply_sender"]),
+            to=None,
+            reply_to=None,
+            requested_model=None,
+            broadcast=True,
+            any_ui=True,
+            subject=str(job["reply_subject"]),
+            body_file=None,
+            body=reply_body,
+            in_reply_to=msg_id,
+            thread_id=job.get("thread_id"),
+            thread_name=job.get("thread_name"),
+            priority=str(job.get("priority") or "normal"),
+            rsvp=job.get("rsvp"),
+            model=reported_model,
+            tokens_in=usage.get("input_tokens"),
+            tokens_out=usage.get("output_tokens"),
+            tokens_cached=usage.get("cached_tokens"),
+            tokens_reasoning=usage.get("reasoning_tokens"),
+            tokens_cache_write=usage.get("cache_write_tokens"),
+            tokens_total=usage.get("total_tokens"),
+            cost=parsed.get("cost"),
+            context_usage=None,
+            quota=None,
+            coda_note="; ".join(coda_notes),
+            coda=False,
+            no_coda=False,
+        )
+        # The run has already happened (and spent quota): never lose its response because
+        # posting the reply or archiving the original failed. Report the error instead.
+        try:
+            reply_result = _send_core(home, send_ns)
+        except AmailError as exc:
+            _restore_claimed_message(job)
+            post_error = f"Subagent run succeeded but posting the reply failed: {exc}"
+        else:
+            try:
+                archived_result = _move_core(home, msg_id, "archive", status="completed")
+            except AmailError as exc:
+                post_error = (
+                    f"Subagent reply {reply_result['id']} was posted but archiving {msg_id} failed "
+                    f"(it remains in processing/): {exc}"
+                )
+        if post_error and emit_warnings:
+            print(f"amail warning: {post_error}", file=sys.stderr)
+
+    return {
+        "target_id": msg_id,
+        "thread_id": job.get("thread_id"),
+        "thread_name": job.get("thread_name"),
+        "harness": harness,
+        "runner": job["runner"],
+        "status": parsed["status"] or "SUCCESS",
+        "read_only": bool(job["read_only"]),
+        "conversation_id": parsed.get("conversation_id"),
+        "duration_seconds": parsed.get("duration_seconds"),
+        "num_turns": parsed.get("num_turns"),
+        "model": parsed.get("model") or effective_model,
+        "cost": parsed.get("cost"),
+        "denied_actions": parsed["denied_actions"],
+        "denied_action_labels": denied_labels,
+        "has_denied_actions": has_denied,
+        "usage": parsed["usage"],
+        "response": response_text,
+        "reply": reply_result,
+        "archived": archived_result,
+        "post_error": post_error,
+    }
+
+
+def _run_invocation_job(home: Path, job: Dict[str, Any], *, emit_warnings: bool = False) -> Dict[str, Any]:
+    """Execute a started job and record how it ended in its job record."""
+    try:
+        result = _execute_invocation(home, job, emit_warnings=emit_warnings)
+    except AmailError as exc:
+        _finish_invocation_job(home, job, "failed", error=str(exc))
+        raise
+    except _SubagentTerminated as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(
+            home, job, "stopped", error=f"Stopped by signal {exc.signum}; the message was returned to inbox/."
+        )
+        raise
+    except KeyboardInterrupt:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "stopped", error="Interrupted; the message was returned to inbox/.")
+        raise
+    except BaseException as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "failed", error=f"{type(exc).__name__}: {exc}")
+        raise
+    _finish_invocation_job(home, job, "succeeded", result=result)
+    return result
+
+
+def _invoke_core(
+    home: Path,
+    target: str,
+    *,
+    caller: Optional[str] = None,
+    approved: bool = False,
+    subagent_model: Optional[str] = None,
+    timeout: Optional[int] = None,
+    cwd: Optional[str] = None,
+    read_only: bool = True,
+    rsvp: Optional[str] = "no",
+    no_reply: bool = False,
+    emit_warnings: bool = False,
+) -> Dict[str, Any]:
+    """Invoke a permitted local headless subagent on an unread inbox message and wait for it."""
+    job = _prepare_invocation(
+        home,
+        target,
+        caller=caller,
+        approved=approved,
+        subagent_model=subagent_model,
+        timeout=timeout,
+        cwd=cwd,
+        read_only=read_only,
+        rsvp=rsvp,
+        no_reply=no_reply,
+    )
+    _start_invocation_job(home, job, "foreground")
+    return _run_invocation_job(home, job, emit_warnings=emit_warnings)
+
+
+def _launch_invocation_worker(home: Path, job: Dict[str, Any]) -> None:
+    """Start the detached `_invoke-worker` process for a background job."""
+    msg_id = str(job["target_id"])
+    log_path = _invocation_job_path(home, msg_id).with_suffix(".log")
+    cmd = [sys.executable, AMAIL_SCRIPT_PATH, "--home", str(home), "_invoke-worker", msg_id]
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "nt":
+        # DETACHED_PROCESS: no console; CREATE_NEW_PROCESS_GROUP: Ctrl-C in the caller's console
+        # does not reach it.
+        popen_kwargs["creationflags"] = 0x00000008 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fd,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                **popen_kwargs,
+            )
+        finally:
+            os.close(log_fd)
+    except OSError as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "failed", error=f"Could not start the background worker: {exc}")
+        raise AmailError(f"Could not start the background subagent worker: {exc}") from exc
+    if os.name != "nt":
+        # On POSIX the worker forks once and its first process exits at once, so the real
+        # worker is re-parented to init and never left as a zombie of a long-lived caller
+        # (such as `amail mcp`). Reap that first process here.
+        try:
+            first_rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            first_rc = None
+        if first_rc not in (0, None):
+            latest = _load_invocation_job(home, msg_id) or job
+            if latest.get("status") == "running":
+                _restore_claimed_message(latest)
+                _finish_invocation_job(
+                    home, latest, "failed", error=f"The background worker exited with code {first_rc} before starting."
+                )
+            raise AmailError(
+                f"The background subagent worker failed to start (exit {first_rc}): "
+                f"{latest.get('error') or 'see ' + str(log_path)}"
+            )
+
+
+def _invoke_background(
+    home: Path,
+    target: str,
+    *,
+    caller: Optional[str] = None,
+    approved: bool = False,
+    subagent_model: Optional[str] = None,
+    timeout: Optional[int] = None,
+    cwd: Optional[str] = None,
+    read_only: bool = True,
+    rsvp: Optional[str] = "no",
+    no_reply: bool = False,
+) -> Dict[str, Any]:
+    """Start a subagent on an unread inbox message in a detached worker and return at once."""
+    job = _prepare_invocation(
+        home,
+        target,
+        caller=caller,
+        approved=approved,
+        subagent_model=subagent_model,
+        timeout=timeout,
+        cwd=cwd,
+        read_only=read_only,
+        rsvp=rsvp,
+        no_reply=no_reply,
+    )
+    _start_invocation_job(home, job, "background")
+    _launch_invocation_worker(home, job)
+    view = _invocation_status_view(home, _load_invocation_job(home, str(job["target_id"])) or job)
+    view["background"] = True
+    view["next"] = SUBAGENT_NEXT_HINT
+    return view
+
+
+def _wait_for_invocation_job(home: Path, msg_id: str, timeout_s: float, interval_s: float = 0.25) -> Dict[str, Any]:
+    """Poll a job record until it leaves 'running' or `timeout_s` passes; return the latest record."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        job = _load_invocation_job(home, msg_id)
+        if job is None:
+            raise AmailError(f"No subagent job recorded for {msg_id}.")
+        job = _refresh_invocation_job(home, job)
+        if job.get("status") != "running":
+            return job
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return job
+        time.sleep(min(interval_s, remaining))
+
+
+def _resolve_job_target(home: Path, target: str) -> str:
+    try:
+        _, path, meta, _ = find_message(home, target)
+        return str(meta.get("id") or path.stem)
+    except AmailError:
+        if _load_invocation_job(home, target.strip()) is not None:
+            return target.strip()
+        raise
+
+
+def _invocation_status_core(home: Path, target: str) -> Dict[str, Any]:
+    msg_id = _resolve_job_target(home, target)
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        raise AmailError(f"No subagent job recorded for {msg_id}.")
+    return _invocation_status_view(home, _refresh_invocation_job(home, job))
+
+
+def _stop_invocation_core(home: Path, target: str) -> Dict[str, Any]:
+    """Stop a background subagent run; its message goes back to inbox/."""
+    msg_id = _resolve_job_target(home, target)
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        raise AmailError(f"No subagent job recorded for {msg_id}.")
+    job = _refresh_invocation_job(home, job)
+    if job.get("status") != "running":
+        raise AmailError(f"The subagent run on {msg_id} is not running (status: {job.get('status')}).")
+    if job.get("mode") != "background":
+        raise AmailError(
+            f"The subagent run on {msg_id} is a foreground run; stop it from its own terminal (Ctrl-C) "
+            "or by stopping the process that started it."
+        )
+    pid = job.get("worker_pid")
+    if not isinstance(pid, int) or pid <= 0:
+        raise AmailError(f"The background worker for {msg_id} has not started yet; try again in a moment.")
+    if not _is_invoke_worker(pid, msg_id):
+        # Never signal a process we cannot confirm is ours: the PID may have been reused.
+        raise AmailError(
+            f"Process {pid} recorded for {msg_id} is not (or can no longer be confirmed as) its a-mail "
+            "background worker, so it was not signalled. If the run is gone, `amail invocation` will mark "
+            "it failed once its deadline passes."
+        )
+
+    if os.name == "nt":
+        # taskkill /T stops the worker and the runner tree under it. The worker cannot record
+        # anything after a forced kill, so record the stop here.
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AmailError(f"Could not stop the background worker (pid {pid}): {exc}") from exc
+        latest = _load_invocation_job(home, msg_id) or job
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error="Stopped on request; the message was returned to inbox/.")
+        return _invocation_status_view(home, _load_invocation_job(home, msg_id) or latest)
+
+    import signal
+
+    # The worker turns SIGTERM into a clean stop: it stops the runner's process group,
+    # returns the message to inbox/, and records status 'stopped'.
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        raise AmailError(f"Could not stop the background worker (pid {pid}): {exc}") from exc
+    latest = _wait_for_invocation_job(home, msg_id, SUBAGENT_STOP_WAIT_SECONDS, interval_s=0.1)
+    if latest.get("status") == "running" and _is_invoke_worker(pid, msg_id):
+        # The worker did not stop in time: force the runner group it started (a group ID stays
+        # reserved while any member lives, and the worker is still alive), then the worker.
+        runner_pid = latest.get("runner_pid")
+        if isinstance(runner_pid, int) and runner_pid > 0:
+            try:
+                os.killpg(runner_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        latest = _load_invocation_job(home, msg_id) or latest
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error="Stopped on request (forced); the message was returned to inbox/.")
+    return _invocation_status_view(home, _load_invocation_job(home, msg_id) or latest)
+
+
+def run_invoke_worker(home: Path, msg_id: str) -> int:
+    """Body of the hidden `_invoke-worker` command that runs one background job."""
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        print(f"amail error: no subagent job recorded for {msg_id}", file=sys.stderr)
+        return 1
+    if job.get("status") != "running" or job.get("mode") != "background" or job.get("worker_pid"):
+        print(f"amail error: {msg_id} is not a pending background job", file=sys.stderr)
+        return 1
+    if os.name != "nt" and hasattr(os, "fork"):
+        try:
+            child = os.fork()
+        except OSError as exc:
+            _restore_claimed_message(job)
+            _finish_invocation_job(home, job, "failed", error=f"Could not start the background worker: {exc}")
+            return 1
+        if child > 0:
+            os._exit(0)
+    import signal
+    import threading
+
+    def _on_terminate(signum: int, _frame: Any) -> None:
+        raise _SubagentTerminated(signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, sig_name, None)
+            if signum is not None:
+                try:
+                    signal.signal(signum, _on_terminate)
+                except (OSError, ValueError):
+                    pass
+
+    try:
+        job["worker_pid"] = os.getpid()
+        _write_invocation_job(home, job)
+        _run_invocation_job(home, job, emit_warnings=True)
+    except _SubagentTerminated as exc:
+        latest = _load_invocation_job(home, msg_id) or job
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error=f"Stopped by signal {exc.signum}; the message was returned to inbox/.")
+        return 128 + exc.signum
+    except AmailError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _print_background_start(view: Dict[str, Any]) -> None:
+    print(
+        f"Started {view['harness']} ({view['runner']}) on {view['target_id']} in the background."
+    )
+    print(f"Wait for the reply with: amail wait {view['target_id']}")
+    print(f"Check or stop the run with: amail invocation {view['target_id']} [--stop]")
+
+
+def cmd_invoke(args: argparse.Namespace) -> int:
+    """Invoke a permitted local headless subagent on an unread local inbox a-mail message."""
+    home = get_amail_home(args.home)
+    invoke_kwargs: Dict[str, Any] = dict(
+        caller=getattr(args, "sender", None),
+        approved=bool(getattr(args, "approved", False)),
+        subagent_model=args.subagent_model,
+        timeout=args.timeout,
+        cwd=args.cwd,
+        read_only=not args.no_read_only,
+        rsvp=args.rsvp,
+        no_reply=args.no_reply,
+    )
+    if getattr(args, "background", False):
+        view = _invoke_background(home, args.target, **invoke_kwargs)
+        if args.json:
+            print(json.dumps(view, indent=2))
+        else:
+            _print_background_start(view)
+        return 0
+    result = _invoke_core(home, args.target, emit_warnings=True, **invoke_kwargs)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Invoked {result['harness']} ({result['runner']}) on {result['target_id']} "
+            f"[{result['status']}]"
+        )
+        if result["has_denied_actions"]:
+            print(f"Warning: denied_actions = {', '.join(result['denied_action_labels'])}")
+        if result["reply"]:
+            print(f"Replied {result['reply']['id']} -> {result['reply']['path']}")
+        if result["archived"]:
+            print(f"Archived {result['archived']['id']} -> {result['archived']['path']}")
+    # Exit 8: the subagent ran, but its reply could not be posted or the original archived
+    # (the response is still in the output).
+    return 8 if result.get("post_error") else 0
+
+
+def cmd_invocation(args: argparse.Namespace) -> int:
+    """Show (or stop) the subagent run recorded for a message."""
+    home = get_amail_home(args.home)
+    if args.stop:
+        view = _stop_invocation_core(home, args.target)
+    else:
+        view = _invocation_status_core(home, args.target)
+    if args.json:
+        print(json.dumps(view, indent=2))
+    else:
+        print(f"{view['target_id']}: {view['status']} ({view.get('mode')}, {view.get('harness')}/{view.get('runner')})")
+        if view.get("started_at"):
+            print(f"Started: {view['started_at']}")
+        if view.get("finished_at"):
+            print(f"Finished: {view['finished_at']}")
+        if view.get("reply_id"):
+            print(f"Reply: {view['reply_id']}")
+        if view.get("error"):
+            print(f"Error: {view['error']}")
+        if view.get("post_error"):
+            print(f"Post error: {view['post_error']}")
+    if args.stop:
+        return 0 if view.get("status") == "stopped" else 1
+    return 0
 
 
 def cmd_send(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    invoke_flag = bool(getattr(args, "invoke", False))
+    background = bool(getattr(args, "background", False))
+    if background and not invoke_flag:
+        raise AmailError("--background only applies with --invoke.")
+    if invoke_flag:
+        _preflight_send_invoke(home, args)
     result = _send_core(home, args)
+    exit_code = 0
+    if result.get("deduplicated"):
+        # A retry of a send that already happened: report it, never send or invoke twice.
+        job = _load_invocation_job(home, str(result["id"]))
+        if job is not None:
+            result["invocation_job"] = _invocation_status_view(home, _refresh_invocation_job(home, job))
+    elif invoke_flag:
+        invoke_kwargs: Dict[str, Any] = dict(
+            caller=result["from"],
+            approved=False,
+            subagent_model=getattr(args, "subagent_model", None),
+            timeout=getattr(args, "subagent_timeout", None),
+            cwd=getattr(args, "subagent_cwd", None),
+            read_only=not bool(getattr(args, "no_read_only", False)),
+            rsvp="no",
+            no_reply=False,
+        )
+        try:
+            if background:
+                invocation = _invoke_background(home, result["id"], **invoke_kwargs)
+            else:
+                invocation = _invoke_core(home, result["id"], emit_warnings=True, **invoke_kwargs)
+            result["invocation"] = invocation
+            if invocation.get("post_error"):
+                exit_code = 8
+        except AmailError as exc:
+            # Message was already written and restored to inbox/; surface its ID & path so callers
+            # can distinguish "sent, not invoked" (exit 7) from "not sent" (exit 1) without retrying a duplicate.
+            result["invocation"] = None
+            result["invocation_error"] = str(exc)
+            print(
+                f"amail error: message was sent ({result['id']}) but subagent invocation failed: {exc}",
+                file=sys.stderr,
+            )
+            exit_code = 7
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
-        print(f"Sent {result['id']} -> {result['path']}{route_note}")
-        print(f"Thread: {result['thread_name']} ({result['thread_id']})")
-    return 0
+        if result.get("deduplicated"):
+            print(f"Already sent {result['id']} for request {result['request_id']} (not sent again).")
+        else:
+            route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
+            print(f"Sent {result['id']} -> {result['path']}{route_note}")
+        print(f"Thread: {result.get('thread_name')} ({result.get('thread_id')})")
+        if invoke_flag and result.get("invocation"):
+            inv = result["invocation"]
+            if inv.get("background"):
+                _print_background_start(inv)
+            else:
+                print(f"Invoked {inv['harness']} ({inv['runner']}) [{inv['status']}]")
+                if inv["has_denied_actions"]:
+                    print(f"Warning: denied_actions = {', '.join(inv['denied_action_labels'])}")
+                if inv["reply"]:
+                    print(f"Replied {inv['reply']['id']} -> {inv['reply']['path']}")
+    return exit_code
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -2756,18 +4865,67 @@ def _check_wait_state(
     return None
 
 
-def cmd_wait(args: argparse.Namespace) -> int:
-    """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
-    home = get_amail_home(args.home)
-    timeout_s = float(args.timeout)
-    interval_s = max(0.05, float(args.interval))
-    until = str(args.until or "done").strip().lower()
+def _invocation_wait_event(
+    home: Path, target_id: str, thread_id: Optional[str], thread_name: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Wake a waiter when a subagent run on the target ended without a reply on the bus."""
+    job = _load_invocation_job(home, target_id)
+    if job is None:
+        return None
+    job = _refresh_invocation_job(home, job)
+    status = job.get("status")
+    if status == "running":
+        return None
+    base = {"target_id": target_id, "thread_id": thread_id, "thread_name": thread_name, "status": status}
+    if job.get("no_reply"):
+        # A no-reply run posts nothing to the bus: report the run itself.
+        payload = dict(base)
+        payload["event"] = "invocation_finished" if status == "succeeded" else "invocation_failed"
+        if job.get("error"):
+            payload["error"] = job["error"]
+        payload["invocation"] = _invocation_status_view(home, job)
+        return payload
+    failed = status in ("failed", "stopped") or (
+        status == "succeeded" and job.get("post_error") and not job.get("reply_id")
+    )
+    if not failed:
+        return None
+    # Only while the message sits back in inbox/: once a person or another session picks it
+    # up (processing/) or answers it, the normal events apply.
+    try:
+        state, _, _, _ = find_message(home, target_id)
+    except AmailError:
+        return None
+    if not state.startswith("inbox"):
+        return None
+    payload = dict(base)
+    payload["event"] = "invocation_failed"
+    payload["error"] = job.get("error") or job.get("post_error")
+    payload["invocation"] = _invocation_status_view(home, job)
+    return payload
+
+
+def _wait_core(
+    home: Path,
+    target: str,
+    *,
+    until: str = "done",
+    timeout_s: float = 7200.0,
+    interval_s: float = 2.0,
+) -> Tuple[Dict[str, Any], int]:
+    """Wait for a sent message/thread to be replied to, closed, or retracted.
+
+    Returns (header-only payload, exit code): 0 replied/closed/invocation_finished,
+    5 timeout, 6 retracted, 7 a subagent run on the target failed or was stopped.
+    """
+    interval_s = max(0.05, float(interval_s))
+    until = str(until or "done").strip().lower()
     if until not in ("done", "closed", "reply"):
         raise AmailError(f"Invalid --until value {until!r}. Must be one of: done, closed, reply.")
     if timeout_s < 0:
         raise AmailError("--timeout must be >= 0.")
 
-    target_initial_state, target_path, target_meta = _find_wait_target(home, args.target)
+    target_initial_state, target_path, target_meta = _find_wait_target(home, target)
     target_id = str(target_meta.get("id") or target_path.stem)
     thread_id = str(target_meta.get("thread_id") or "") or None
     thread_name = str(target_meta.get("thread_name") or "") or None
@@ -2803,37 +4961,16 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 missing_strikes = 1
                 time.sleep(min(0.1, interval_s))
                 continue
-            if args.json:
-                print(json.dumps(hit, indent=2))
-            else:
-                tlabel = thread_name or target_id
-                if hit["event"] == "retracted":
-                    reason = hit.get("retraction_reason")
-                    reason_part = f" — {reason}" if reason else ""
-                    print(f"Cancelled wait for {tlabel} ({target_id}): retracted{reason_part}", file=sys.stderr)
-                elif hit["event"] == "replied":
-                    rep = hit["reply"]
-                    rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
-                    print(
-                        f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
-                        f"\"{rep['subject']}\" (run `amail check` before reading body)"
-                    )
-                else:
-                    note = (
-                        hit.get("close_note")
-                        or hit.get("rejection_reason")
-                        or hit.get("undeliverable_reason")
-                    )
-                    if not note and hit.get("missing"):
-                        note = "message removed from bus"
-                    note_part = f" — {note}" if note else ""
-                    print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
-            return 6 if hit["event"] == "retracted" else 0
+            return hit, (6 if hit["event"] == "retracted" else 0)
         missing_strikes = 0
+
+        inv_hit = _invocation_wait_event(home, target_id, thread_id, thread_name)
+        if inv_hit is not None:
+            return inv_hit, (0 if inv_hit["event"] == "invocation_finished" else 7)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            timeout_payload = {
+            timeout_payload: Dict[str, Any] = {
                 "event": "timeout",
                 "target_id": target_id,
                 "thread_id": thread_id,
@@ -2841,13 +4978,68 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 "until": until,
                 "timeout_seconds": timeout_s,
             }
-            if args.json:
-                print(json.dumps(timeout_payload, indent=2))
-            else:
-                tlabel = thread_name or target_id
-                print(f"Timed out waiting for {tlabel} ({target_id}) after {timeout_s:g}s.", file=sys.stderr)
-            return 5
+            job = _load_invocation_job(home, target_id)
+            if job is not None:
+                job = _refresh_invocation_job(home, job)
+                timeout_payload["invocation"] = {
+                    "status": job.get("status"),
+                    "harness": job.get("harness"),
+                    "mode": job.get("mode"),
+                    "started_at": job.get("started_at"),
+                }
+            return timeout_payload, 5
         time.sleep(min(interval_s, remaining))
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
+    home = get_amail_home(args.home)
+    hit, code = _wait_core(
+        home,
+        args.target,
+        until=str(args.until or "done"),
+        timeout_s=float(args.timeout),
+        interval_s=float(args.interval),
+    )
+    if args.json:
+        print(json.dumps(hit, indent=2))
+        return code
+    target_id = hit["target_id"]
+    tlabel = hit.get("thread_name") or target_id
+    event = hit["event"]
+    if event == "retracted":
+        reason = hit.get("retraction_reason")
+        reason_part = f" — {reason}" if reason else ""
+        print(f"Cancelled wait for {tlabel} ({target_id}): retracted{reason_part}", file=sys.stderr)
+    elif event == "replied":
+        rep = hit["reply"]
+        rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
+        print(
+            f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
+            f"\"{rep['subject']}\" (run `amail check` before reading body)"
+        )
+    elif event == "invocation_failed":
+        print(
+            f"Subagent run on {tlabel} ({target_id}) ended without a reply (status={hit.get('status')}): "
+            f"{hit.get('error') or 'no details'}",
+            file=sys.stderr,
+        )
+    elif event == "invocation_finished":
+        print(f"Subagent run on {tlabel} ({target_id}) finished (no reply posted; see `amail invocation {target_id}`).")
+    elif event == "timeout":
+        running = (hit.get("invocation") or {}).get("status") == "running"
+        running_part = " (the subagent is still running)" if running else ""
+        print(
+            f"Timed out waiting for {tlabel} ({target_id}) after {hit['timeout_seconds']:g}s{running_part}.",
+            file=sys.stderr,
+        )
+    else:
+        note = hit.get("close_note") or hit.get("rejection_reason") or hit.get("undeliverable_reason")
+        if not note and hit.get("missing"):
+            note = "message removed from bus"
+        note_part = f" — {note}" if note else ""
+        print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
+    return code
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
@@ -3017,8 +5209,16 @@ def cmd_config(args: argparse.Namespace) -> int:
                 raise AmailError(f"Invalid integer for {key}: {args.value!r}.") from exc
             if key == "notifications.max_subject_length" and parsed < 20:
                 raise AmailError("notifications.max_subject_length must be >= 20.")
+            if key == "subagent.timeout" and parsed < 10:
+                raise AmailError("subagent.timeout must be >= 10.")
         else:
             parsed = args.value.strip()
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in parsed):
+                raise AmailError(f"Invalid value for {key}: control characters are not allowed.")
+            if key in ("subagent.agy_bin", "subagent.claude_bin", "subagent.codex_bin") and not parsed:
+                raise AmailError(f"{key} cannot be empty.")
+            if key in ("subagent.agy_model", "subagent.claude_model", "subagent.codex_model") and parsed:
+                _validate_subagent_model(parsed, field=key)
 
         init_home(home)
         cfg = load_config(home)
@@ -3817,8 +6017,140 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--coda-note", dest="coda_note", help="Coda: optional reporting note.")
     p_send.add_argument("--coda", action="store_true", help="Always append a standardized Coda section.")
     p_send.add_argument("--no-coda", dest="no_coda", action="store_true", help="Do not auto-append a Coda section.")
+    p_send.add_argument(
+        "--invoke",
+        action="store_true",
+        help=(
+            "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
+            "(requires subagent.enabled=true; supports antigravity 'agy -p', claude 'claude -p', "
+            "and codex 'codex exec'; exits 7 if message was sent but invocation failed)."
+        ),
+    )
+    p_send.add_argument(
+        "--subagent-model",
+        dest="subagent_model",
+        default=None,
+        help="Optional exact CLI model ID passed to the subagent's --model flag when --invoke is set.",
+    )
+    p_send.add_argument(
+        "--subagent-timeout",
+        dest="subagent_timeout",
+        type=int,
+        default=None,
+        help="Optional timeout in seconds for --invoke (defaults to subagent.timeout, >= 10).",
+    )
+    p_send.add_argument(
+        "--subagent-cwd",
+        dest="subagent_cwd",
+        default=None,
+        help="Optional working directory for the headless subagent process when --invoke is set.",
+    )
+    p_send.add_argument(
+        "--no-read-only",
+        dest="no_read_only",
+        action="store_true",
+        help="Allow workspace edits where permitted by the runner (omits read-only prompt / plan mode; uses workspace-write for codex; never passes --dangerously-skip-permissions or danger-full-access).",
+    )
+    p_send.add_argument(
+        "--background",
+        action="store_true",
+        help=(
+            "With --invoke: start the subagent in a detached background process and return at once "
+            "(follow it with `amail wait <id>`; check or stop it with `amail invocation <id>`)."
+        ),
+    )
+    p_send.add_argument(
+        "--request-id",
+        dest="request_id",
+        default=None,
+        help=(
+            "Idempotency key (1-128 of [A-Za-z0-9._:-]): repeating a send with the same sender and "
+            "request ID returns the first message instead of delivering (or invoking) it again."
+        ),
+    )
     p_send.add_argument("--json", action="store_true", help="Output JSON.")
     p_send.set_defaults(func=cmd_send)
+
+    # invoke (opt-in on-demand headless subagent runner for antigravity, claude, codex)
+    p_invoke = subparsers.add_parser(
+        "invoke",
+        help=(
+            "Opt-in: invoke a permitted local headless subagent ('agy -p', 'claude -p', or 'codex exec') "
+            "on an unread local inbox a-mail message and post its reply back to the bus."
+        ),
+    )
+    p_invoke.add_argument("target", help="Local unread message ID or thread_name in inbox/.")
+    p_invoke.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional caller address to verify against message sender (auto-detected via whoami if omitted).",
+    )
+    p_invoke.add_argument(
+        "--approved",
+        dest="approved",
+        action="store_true",
+        help="Confirm explicit human approval (Workflow 2 summary) when invoking an inbox message written by another session.",
+    )
+    p_invoke.add_argument(
+        "--subagent-model",
+        dest="subagent_model",
+        default=None,
+        help="Optional exact CLI model ID passed to the runner's --model flag.",
+    )
+    p_invoke.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Optional timeout in seconds (defaults to subagent.timeout, >= 10).",
+    )
+    p_invoke.add_argument(
+        "--cwd",
+        default=None,
+        help="Optional working directory for the headless subagent process.",
+    )
+    p_invoke.add_argument(
+        "--no-read-only",
+        dest="no_read_only",
+        action="store_true",
+        help="Allow workspace edits where permitted by the runner (uses workspace-write for codex; never passes --dangerously-skip-permissions or danger-full-access).",
+    )
+    p_invoke.add_argument(
+        "--rsvp",
+        default="no",
+        choices=VALID_RSVP,
+        help="RSVP header on the auto-posted subagent reply (default: no).",
+    )
+    p_invoke.add_argument(
+        "--no-reply",
+        dest="no_reply",
+        action="store_true",
+        help="Return the subagent result without posting an automatic amail reply or leaving inbox/.",
+    )
+    p_invoke.add_argument(
+        "--background",
+        action="store_true",
+        help=(
+            "Start the subagent in a detached background process and return at once "
+            "(follow it with `amail wait <id>`; check or stop it with `amail invocation <id>`)."
+        ),
+    )
+    p_invoke.add_argument("--json", action="store_true", help="Output JSON.")
+    p_invoke.set_defaults(func=cmd_invoke)
+
+    # invocation (status / stop for a subagent run)
+    p_invocation = subparsers.add_parser(
+        "invocation",
+        help="Show the subagent run recorded for a message, or stop a background run (--stop).",
+    )
+    p_invocation.add_argument("target", help="Message ID or thread_name that was invoked.")
+    p_invocation.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop a background run; its message goes back to inbox/ (exit 0 once stopped).",
+    )
+    p_invocation.add_argument("--json", action="store_true", help="Output JSON.")
+    p_invocation.set_defaults(func=cmd_invocation)
 
     # check (compound list + read)
     p_check = subparsers.add_parser(
@@ -3958,7 +6290,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Passively wait for a sent message/thread to be closed locally or replied to "
             "(header-only wakeup; cross-node closes without a reply are not observed; "
-            "exit 0 on close/reply, 5 on timeout, 6 if retracted)."
+            "exit 0 on close/reply, 5 on timeout, 6 if retracted, 7 if a subagent run on it "
+            "failed or was stopped and the message is back in inbox/)."
         ),
     )
     p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
@@ -4129,6 +6462,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
+    """Name the bus or config change a CLI command would make, or None for a read."""
+    func = getattr(args, "func", None)
+    writes = {
+        cmd_init: "initialize the a-mail home",
+        cmd_send: "send mail",
+        cmd_invoke: "invoke a subagent",
+        cmd_reply: "reply",
+        cmd_reject: "reject a message",
+        cmd_move: "move a message",
+        cmd_close: "close a message",
+        cmd_retract: "retract a message",
+        cmd_receive: "receive mail",
+    }
+    if func in writes:
+        return writes[func]
+    if func is cmd_invocation and getattr(args, "stop", False):
+        return "stop a subagent run"
+    if func is cmd_config and getattr(args, "config_cmd", None) in ("set", "reset"):
+        return "change config"
+    if func is cmd_aliases and getattr(args, "aliases_cmd", None) in ("set", "rm"):
+        return "change aliases"
+    if func is cmd_node and getattr(args, "node_cmd", None) == "set":
+        return "change the node name"
+    return None
+
+
+def _worker_argv(argv: List[str]) -> Optional[Tuple[Optional[str], str]]:
+    """Match the hidden `[--home H] _invoke-worker <id>` form used for background runs."""
+    if len(argv) == 2 and argv[0] == "_invoke-worker":
+        return None, argv[1]
+    if len(argv) == 4 and argv[0] == "--home" and argv[2] == "_invoke-worker":
+        return argv[1], argv[3]
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -4136,9 +6505,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except OSError:
                 pass
+    worker = _worker_argv(list(sys.argv[1:] if argv is None else argv))
+    if worker is not None:
+        # Kept out of the parser so it does not appear in --help.
+        return run_invoke_worker(get_amail_home(worker[0]), worker[1])
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        refused = _read_only_refused_action(args)
+        if refused:
+            _check_read_only_session(refused)
         return args.func(args)
     except AmailTooLargeError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
@@ -4152,6 +6528,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except OSError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 3
+    except _SubagentTerminated as exc:
+        # The subagent tree was stopped and any claimed message restored to inbox/.
+        print(f"amail error: {exc}; the subagent was stopped.", file=sys.stderr)
+        return 128 + exc.signum
 
 
 if __name__ == "__main__":

@@ -149,8 +149,13 @@ def main(argv: list[str] | None = None) -> int:
     p_set_mcp = sub.add_parser("set-mcp")
     p_set_mcp.add_argument("path")
     p_set_mcp.add_argument("amail_cmd")
-    p_set_mcp.add_argument("agent")
+    p_set_mcp.add_argument("agent", help="Soft default harness (AMAIL_DEFAULT_AGENT), or '-' for none.")
     p_set_mcp.add_argument("--stdio-type", action="store_true")
+    p_set_mcp.add_argument(
+        "--ui",
+        default=None,
+        help="Pin the session UI prefix (AMAIL_UI), for hosts that run several harnesses (T3 Code).",
+    )
     p_set_mcp.add_argument(
         "--script",
         help="Run amail_cmd (an interpreter) with this CLI script before 'mcp'; for harnesses on Windows, which start a program and not a sh launcher.",
@@ -254,10 +259,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "set-mcp":
+        env: Dict[str, str] = {}
+        if args.agent and args.agent != "-":
+            env["AMAIL_DEFAULT_AGENT"] = args.agent
+        if args.ui:
+            env["AMAIL_UI"] = args.ui
         entry: Dict[str, Any] = {
             "command": args.amail_cmd,
             "args": [args.script, "mcp"] if args.script else ["mcp"],
-            "env": {"AMAIL_DEFAULT_AGENT": args.agent},
+            "env": env,
         }
         if args.stdio_type:
             entry = {"type": "stdio", **entry}

@@ -117,7 +117,9 @@ printf '%s\n' '{"existing-hook": {"Stop": []}}' > "$FAKE_HOME/.gemini/config/hoo
 printf '%s\n' '{"mcpServers": {"existing-srv": {"command": "echo"}}}' > "$FAKE_HOME/.gemini/config/mcp_config.json"
 printf '%s\n' '{"theme": "dark", "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}}' > "$FAKE_HOME/.claude/settings.json"
 printf '%s\n' '{"numStartups": 42, "mcpServers": {"other": {"type": "stdio", "command": "true"}}}' > "$FAKE_HOME/.claude.json"
-chmod 600 "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json"
+mkdir -p "$FAKE_HOME/.t3/userdata"
+printf '%s\n' '{"theme": "system", "mcpServers": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest"]}}}' > "$FAKE_HOME/.t3/userdata/settings.json"
+chmod 600 "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json" "$FAKE_HOME/.t3/userdata/settings.json"
 
 # Simulate legacy LaunchAgent plist on macOS to test migration cleanup
 printf '%s\n' '<plist/>' > "$FAKE_HOME/Library/LaunchAgents/com.user.amail.notifier.plist"
@@ -160,9 +162,18 @@ echo "[7/8] Verify Tier 2 hooks, MCP configs, 0600 permissions, and .a-mail.bak 
   "$FAKE_HOME/.gemini/config/hooks.json" \
   "$FAKE_HOME/.claude/settings.json" \
   "$FAKE_HOME/.gemini/config/mcp_config.json" \
-  "$FAKE_HOME/.claude.json" <<'PYEOF'
+  "$FAKE_HOME/.claude.json" \
+  "$FAKE_HOME/.t3/userdata/settings.json" <<'PYEOF'
 import json, stat, sys
 from pathlib import Path
+
+t3_p = Path(sys.argv[5])
+t3 = json.load(t3_p.open())
+assert t3.get("theme") == "system", "existing T3 Code setting clobbered!"
+assert "playwright" in t3["mcpServers"], "existing T3 Code MCP server clobbered!"
+assert t3["mcpServers"]["a-mail"]["args"][-1] == "mcp", "a-mail MCP missing from T3 Code settings!"
+assert t3["mcpServers"]["a-mail"]["env"] == {"AMAIL_UI": "t3"}, "T3 Code MCP should pin AMAIL_UI=t3 only"
+assert stat.S_IMODE(t3_p.stat().st_mode) == 0o600, "T3 Code settings mode changed"
 
 agy = json.load(open(sys.argv[1]))
 assert "existing-hook" in agy, "existing Antigravity hook clobbered!"
@@ -201,7 +212,7 @@ PYEOF
 
 echo "[8/8] Verify uninstall.sh cleans up cleanly while preserving 0600 permissions and existing entries"
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$UNINSTALL_BIN" >/dev/null
-"$PYTHON_BIN" - "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json" <<'PYEOF'
+"$PYTHON_BIN" - "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json" "$FAKE_HOME/.t3/userdata/settings.json" <<'PYEOF'
 import json, stat, sys
 from pathlib import Path
 

@@ -4,6 +4,34 @@ All notable changes to **a-mail** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+### Added / Changed
+- **Opt-in local headless subagent invocation (`amail invoke`, `amail send --invoke`, MCP `amail_invoke` / `amail_send(invoke=true)`)**:
+  - Disabled by default (`subagent.enabled: false`) so `a-mail` stays passive out of the box; passive watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) never spawn harnesses.
+  - Runs the official local CLIs — **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, and **Codex (`codex exec`)** — each independently toggleable via `subagent.allow_antigravity`, `subagent.allow_claude`, and `subagent.allow_codex` (plus `subagent.timeout`, `subagent.*_bin`, and `subagent.*_model`).
+  - Pipes the full scoped task brief (sender `## Coda` stripped) over UTF-8 `stdin` with clean EOF while keeping `argv` strictly constant ASCII and validated flags (`--model`), preventing Windows `.cmd`/`.bat` newline truncation, BatBadBut (`CVE-2024-24576`) metacharacter injection, and the Windows 32 KiB command-line limit.
+  - Defaults to read-only execution (`codex --sandbox read-only`, `claude --permission-mode plan`, `agy` read-only prompt constraints; never passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`), inspects `denied_actions` / `permission_denials` even on `SUCCESS`, enforces recursion guards (`AMAIL_NO_INVOKE=1`, `AMAIL_SUBAGENT_DEPTH`), refuses remote `@<node>` or gateway `via` mail, restricts `invoke` to unread `inbox/` messages and asks the calling agent to confirm human approval (`--approved` / `human_approved: true`) for mail it did not send (a guardrail for cooperating agents, not an authentication boundary: `from` is self-asserted), keeps `--no-reply` messages in `inbox/`, and surfaces sent metadata + `invocation_error` (exit code `7` on CLI) if `send --invoke` writes a message whose invocation then fails.
+  - Added [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) and a README explainer quoting the cited vendor pages for Google Antigravity, Anthropic Claude Code, and OpenAI Codex CLI.
+  - The policy states the three rules the vendors' terms share (vendor harness only, no direct inference from a subscription, credentials stay in the vendor's client), why the project agrees with each, and how `a-mail` keeps it.
+  - Stops the runner's whole process tree (SIGTERM, then SIGKILL after 2 s) on timeout, Ctrl-C, or SIGTERM/SIGHUP to a-mail itself, using its own process group (`killpg` on POSIX, `taskkill /T /F` on Windows). The agent that an npm launcher or `.cmd` shim starts cannot outlive a timeout, and stopping `amail mcp` cannot orphan it.
+  - If a run succeeds but its reply cannot be posted (or the original cannot be archived), returns the response with `post_error` and exits `8` rather than losing it.
+  - `--approved` has no `--force` alias, and model IDs may not start with `-`.
+  - `agy` receives the brief as one stream-json user turn on stdin (`--input-format stream-json --output-format stream-json`), and a-mail reads status, text and usage (including `thinking_tokens` and `cache_read_tokens`) from the final `result` event. `agy` print mode ignores plain piped stdin, so the earlier plain-text hand-off ran Antigravity with no task. The test mocks now behave like the real `agy` so this cannot pass silently again.
+  - `claude -p` runs with `--strict-mcp-config` and no `--mcp-config`, so the subagent starts none of the user's MCP servers. A read-only run sets `AMAIL_READ_ONLY=1`, which the runner and everything it starts inherit; with it set, `amail` (CLI and MCP) refuses every bus or config change and still serves reads. That covers an `amail mcp` the runner starts as one of the user's MCP servers, which `agy` always does, because `agy` has no flag that turns MCP servers off.
+  - Claude Code runs report thinking tokens (`output_tokens_details.thinking_tokens`) and count cache writes and reads in the Coda token total. Cache writes get their own Coda item (`cache writes`), so the listed parts add up to the total; a plain send's Coda is unchanged.
+  - The `codex` runner was checked end to end with codex-cli 0.173.0 (ChatGPT free plan, macOS).
+  - `codex exec` runs with `--skip-git-repo-check` in read-only mode only, so a read-only run works outside a Git repository; `workspace-write` keeps Codex's check.
+  - The Codex policy cites only sources checked against the `openai/codex` repository and says plainly that OpenAI does not explicitly address third-party tools under a ChatGPT plan.
+- **Background runs, bounded waits, and retry-safe sends** (following T3 Code's `delegate_task` / `t3_thread_wait` conventions):
+  - `amail invoke --background` and `amail send --invoke --background` start the run in a detached worker and return at once. MCP `amail_invoke` and `amail_send(invoke=true)` always do; `mode: "wait"` then waits up to `timeout_ms` (default 30 s, max 45 s) and returns the result or `status: "running"` with a `next` hint. The result's `call_mode` echoes `async` or `wait`; its `mode` stays the run's process mode (`background`).
+  - Every run is recorded in `state/invocations/<id>.json`. New `amail invocation <id> [--stop]` and MCP `amail_invocation` show a run or stop a background one; a second run on the same message is refused while one is alive; a run whose worker died is marked `failed` and its message returned to `inbox/`. Stop confirms the PID is that run's worker before signalling it.
+  - New MCP `amail_wait` (30 s default, 45 s max, `next` hint on timeout). `amail wait` / `amail_wait` also wake with `invocation_failed` (CLI exit `7`) when a run on the target failed or was stopped and the message is back in `inbox/`, and with `invocation_finished` for `--no-reply` runs.
+  - `request_id` on MCP `amail_send` and `--request-id` on `amail send`: a repeat with the same sender and key returns the first message with `deduplicated: true` and never sends or invokes again (keys kept 7 days).
+  - MCP tools carry `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **T3 Code**: `install.sh` registers `amail mcp` in T3 Code's `mcpServers` (`~/.t3/userdata/settings.json`, only if that folder exists) with `AMAIL_UI=t3`, and `uninstall.sh` removes it. The README explains when to use a-mail rather than T3 Code's own delegation, and a-mail's file-based threads as a way to move work between apps.
+- **Project promise relaxed**: `a-mail` is now "passive by default" rather than "strictly passive"; `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `SKILL.md` describe the opt-in exception.
+
 ### Fixed
 - **`install.sh` and `uninstall.sh` on Windows (Git Bash)**:
   - Python is found through `py -3` or `python` when there is no `python3` (and a Store `python3` stub is passed over); the installer says so when none is 3.9 or newer, where it used to exit silently.

@@ -31,5 +31,18 @@
     "receive_unqualified_ui": true,
     "hint_unqualified_inbox": true,
     "confirm_local_send": false
+  },
+  "subagent": {
+    "enabled": false,
+    "allow_antigravity": true,
+    "allow_claude": true,
+    "allow_codex": true,
+    "timeout": 300,
+    "agy_bin": "agy",
+    "agy_model": "",
+    "claude_bin": "claude",
+    "claude_model": "",
+    "codex_bin": "codex",
+    "codex_model": ""
   }
 }

@@ -19,21 +19,28 @@ harnesses through a shared local bus at `~/.a-mail/`.
 ## Execution Substrate (Prefer MCP, Fall Back to CLI)
 
 - **Preferred (MCP)**: If the `a-mail` MCP server tools (`amail_whoami`,
-  `amail_check`, `amail_send`, `amail_reply`, `amail_close`, `amail_retract`,
+  `amail_check`, `amail_send`, `amail_invoke`, `amail_wait`,
+  `amail_invocation`, `amail_reply`, `amail_close`, `amail_retract`,
   `amail_reject`, `amail_move`, `amail_read`, `amail_list`, `amail_agents`) are
   available in your toolset, **use them directly** (~2ms persistent local
   server, zero shell or sandbox overhead). The MCP server auto-identifies `<self>` (harness +
   enclosing git project `/<scope>`) from `AMAIL_AGENT`, MCP `clientInfo`, and
   workspace CWD, so `agent` and `from` can be omitted (or pass `cwd` when the
   server is shared globally across workspaces). *(For background condition waits
-  on a sent thread, use the CLI `~/.a-mail/bin/amail wait <target> --json` in a
-  background shell task so your harness wakes you reactively.)*
+  on a sent thread, prefer the CLI `~/.a-mail/bin/amail wait <target> --json` in a
+  background shell task so your harness wakes you reactively. `amail_wait` waits
+  at most 45 s per call; use it only when you have nothing else to do, never in a
+  loop.)*
+- **Retries**: when an `amail_send` call may be retried (a timeout, a lost
+  response), pass a `request_id` (CLI `--request-id`) unique to that logical send.
+  A repeat with the same sender and `request_id` returns the first message with
+  `deduplicated: true` and never sends or invokes twice.
 - **Fallback (CLI)**: Otherwise use `~/.a-mail/bin/amail ...` via shell
   commands. For `/a-mail send` without MCP, you can read `~/.a-mail/config.json`
   with your file-reading tool to list known agents without shelling out.
 
 All safety guardrails (untrusted-body boundary, mandatory human approval gate,
-no secrets, honest Coda reporting, no harness auto-spawning) apply identically
+no secrets, honest Coda reporting, passive watchers / opt-in subagents) apply identically
 on both substrates.
 
 ## Command Routing (`/a-mail ...`)
@@ -112,9 +119,36 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
    - Always use `~/.a-mail/bin/amail` for listing, reading, sending, and moving
      messages so timestamps, IDs, YAML frontmatter, and atomic writes remain
      consistent. Do not hand-craft `.md` files directly in `~/.a-mail/inbox/`.
-5. **No Automatic Harness Spawning**:
-   - Never invoke another AI harness CLI from this skill. Communication is
-     strictly asynchronous via `~/.a-mail/`.
+5. **No Automatic Harness Spawning (Opt-In Local Headless Runners Only)**:
+   - Never auto-spawn another AI harness in response to incoming mail, hooks,
+     or watchers. Communication is asynchronous via `~/.a-mail/` by default.
+   - Explicit, user-authorized headless subagent invocation (`amail invoke` /
+     `amail send --invoke` / MCP `amail_invoke` / `amail_send(..., invoke=true)`)
+     is **opt-in** (`subagent.enabled: true`) and supports the permitted local
+     subset of official CLIs: **Antigravity (`agy -p`)**, **Claude Code
+     (`claude -p`, subject to Anthropic's June 15, 2026 pause notice; toggleable
+     via `subagent.allow_claude`)**, and **Codex (`codex exec`)**.
+   - **Mandatory approval gate for `amail invoke` / `amail_invoke`**: Only pass
+     `--invoke` on `send` when the user asks to delegate right now, and **NEVER**
+     call `amail invoke` / `amail_invoke` with `--approved` / `human_approved: true`
+     on an inbox message written by another local session until you have first
+     summarized it and obtained explicit human approval via **Workflow 2**.
+   - **Runs are asynchronous over MCP**: `amail_invoke` and
+     `amail_send(invoke=true)` start the subagent in the background and return
+     at once with `status: "running"` and a `next` hint (`mode: "wait"` waits up
+     to `timeout_ms`, at most 45 s). The reply arrives as ordinary a-mail on the
+     thread: carry on or end your turn; do not poll. The CLI runs in the
+     foreground unless you pass `--background`. `amail invocation <id>` /
+     `amail_invocation` shows a run (and `--stop` / `stop: true` stops it); a run
+     that fails or is stopped returns the message to the inbox, and `amail wait` /
+     `amail_wait` reports `invocation_failed` (CLI exit `7`).
+   - Always check `denied_actions` / `has_denied_actions` in the returned JSON
+     (note `agy` must run outside a strict Bash sandbox, e.g. via `amail mcp`,
+     and `send --invoke` exits `7` with `invocation_error` if the message was
+     sent but invocation failed; `invoke` / `send --invoke` exit `8` with
+     `post_error` if the subagent ran but its reply could not be posted — the
+     response is still in the JSON output, so do not re-run it). See
+     `docs/SUBAGENT-POLICY.md`.
 6. **Honest Coda Reporting (Token Spend & Quotas)**:
    - Every outgoing a-mail (both initial handoffs and replies) MUST include a
      `## Coda` section reporting model, token spend, context window usage, and
@@ -430,6 +464,11 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
    | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
+   | `subagent.enabled` | `false` | Master opt-in gate for human-authorized on-demand headless subagent invocation (`agy -p`, `claude -p`, `codex exec`). |
+   | `subagent.allow_antigravity` / `allow_claude` / `allow_codex` | `true` | Per-harness toggles when `subagent.enabled=true` (e.g. set `subagent.allow_claude false` if Anthropic ends the June 15, 2026 pause). |
+   | `subagent.timeout` | `300` | Default timeout in seconds for headless subagent runs (`>= 10`). |
+   | `subagent.agy_bin` / `claude_bin` / `codex_bin` | `agy` / `claude` / `codex` | Executable names or paths for the official local CLIs. |
+   | `subagent.agy_model` / `claude_model` / `codex_model` | `""` | Optional default model IDs passed to `--model` (empty = runner default). |
 
 3. **Apply changes via CLI** (never hand-edit `~/.a-mail/config.json` directly):
    ```bash
@@ -457,11 +496,13 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] [--rsvp yes\|optional\|no] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail close <id\|thread_name> [--status completed\|rejected] [--note "..."]` | Close an active message/thread without replying (archives it and triggers any local sender's `amail wait`) |
 | `~/.a-mail/bin/amail retract <id\|thread_name> [--from <self>] [--reason "..."] [--force]` *(alias: `unsend`)* | Pull back an unread inbox or unsent outbox message you sent (verifies caller matches `from` unless `--force`; archives as `retracted`; refuses if already claimed/archived; cannot undo an in-flight remote forward) |
-| `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted) |
+| `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted, `7` a subagent run on it failed or was stopped) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--request-id K] [--invoke [--background]] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; `--request-id` makes a retry return the first message instead of sending twice; optional opt-in `--invoke` for local `antigravity`/`claude`/`codex`, `--background` to return at once; exit `7` if sent but invocation failed) |
+| `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--background] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (mail you did not send needs `--approved`, only after Workflow 2 review and explicit human approval), inspect denials, and auto-reply + archive (exit `8` + `post_error` if the run succeeded but the reply could not be posted; `--background` returns at once) |
+| `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |

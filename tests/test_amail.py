@@ -10,11 +10,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
 
 
 class TestAmailCLI(unittest.TestCase):
@@ -1239,6 +1243,7 @@ class TestAmailCLI(unittest.TestCase):
             ("whoami", "--help"),
             ("aliases", "--help"),
             ("config", "--help"),
+            ("invoke", "--help"),
         ):
             res = self.run_amail(*argv)
             self.assertIn("usage:", res.stdout)
@@ -2558,9 +2563,9 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
-        # 7. Version bumped to 0.4.0 and config help text references valid key
+        # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.4.0")
+        self.assertEqual(ver_out, "amail 0.5.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
@@ -3175,6 +3180,1052 @@ class TestAmailCLI(unittest.TestCase):
             with self.assertRaises(OSError):
                 amail_mod._retract_core(self.home, rb_msg["id"], caller="t3.antigravity/a-mail")
         self.assertTrue(rb_path.exists(), "original message must be restored on publish failure")
+
+    def _write_mock_cli(self, name: str, py_body: str) -> Path:
+        """Create a cross-platform mock CLI executable (POSIX script or Windows .cmd wrapper)."""
+        bin_dir = Path(self._tmpdir.name) / "mock_bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        py_path = bin_dir / f"{name}.py"
+        py_path.write_text(py_body, encoding="utf-8")
+        if os.name == "nt":
+            cmd_path = bin_dir / f"{name}.cmd"
+            cmd_path.write_text(
+                f'@echo off\r\n"{sys.executable}" "{py_path}" %*\r\n',
+                encoding="utf-8",
+            )
+            return cmd_path
+        sh_path = bin_dir / name
+        sh_path.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{py_path}" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(sh_path, 0o755)
+        return sh_path
+
+    def test_subagent_invoke_policy_guardrails_and_round_trip(self) -> None:
+        self.run_amail("init")
+
+        # 1. Subagent is disabled by default; config validation enforces bounds & safe model IDs
+        self.assertEqual(self.run_amail("config", "get", "subagent.enabled").stdout.strip(), "false")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_antigravity").stdout.strip(), "true")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_claude").stdout.strip(), "true")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_codex").stdout.strip(), "true")
+        self.assertEqual(self.run_amail("config", "get", "subagent.timeout").stdout.strip(), "300")
+        bad_timeout = self.run_amail("config", "set", "subagent.timeout", "5", expect_ok=False)
+        self.assertNotEqual(bad_timeout.returncode, 0)
+        self.assertIn(">= 10", bad_timeout.stderr)
+        bad_bin = self.run_amail("config", "set", "subagent.agy_bin", "   ", expect_ok=False)
+        self.assertNotEqual(bad_bin.returncode, 0)
+        bad_model = self.run_amail("config", "set", "subagent.claude_model", "opus & echo pwn", expect_ok=False)
+        self.assertNotEqual(bad_model.returncode, 0)
+
+        # 2. Custom/unlisted harness is rejected BEFORE writing anything
+        self.run_amail("agents", "add", "custombot")
+        custom_res = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "custombot",
+            "--subject",
+            "Unsupported custom",
+            "--body",
+            "Should not be written.",
+            "--invoke",
+            expect_ok=False,
+        )
+        self.assertEqual(custom_res.returncode, 1)
+        self.assertIn("not supported", custom_res.stderr.lower())
+        self.assertEqual(list((self.home / "inbox" / "custombot").glob("*.md")), [])
+
+        # 3. Attempting --invoke while subagent.enabled=false refuses BEFORE writing
+        for target in ("neon", "opus", "codex"):
+            disabled_res = self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                target,
+                "--subject",
+                "Disabled check",
+                "--body",
+                "Should not be written.",
+                "--invoke",
+                expect_ok=False,
+            )
+            self.assertEqual(disabled_res.returncode, 1)
+            self.assertIn("subagent.enabled", disabled_res.stderr)
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+        self.assertEqual(list((self.home / "inbox" / "claude").glob("*.md")), [])
+        self.assertEqual(list((self.home / "inbox" / "codex").glob("*.md")), [])
+
+        # 4. Enable subagent opt-in and wire mock CLIs for all 3 harnesses (reading prompt from UTF-8 stdin!)
+        agy_capture = Path(self._tmpdir.name) / "agy_capture.json"
+        mock_agy_ok = self._write_mock_cli(
+            "agy_ok",
+            AGY_MOCK_PRELUDE
+            + f"""import os
+from pathlib import Path
+brief = read_brief()
+Path({str(agy_capture)!r}).write_text(
+    json.dumps({{
+        "argv": sys.argv[1:],
+        "stdin": brief,
+        "raw_stdin": RAW_STDIN,
+        "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
+        "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
+    }}),
+    encoding="utf-8",
+)
+emit({{
+    "conversation_id": "conv-test-123",
+    "status": "SUCCESS",
+    "response": "## Review Findings\\nAll checks look clean.",
+    "duration_seconds": 2.5,
+    "num_turns": 1,
+    "model": "Gemini 4 Neon",
+    "usage": {{"input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 50, "cache_read_tokens": 400, "total_tokens": 1500}},
+}})
+""",
+        )
+        claude_capture = Path(self._tmpdir.name) / "claude_capture.json"
+        mock_claude_ok = self._write_mock_cli(
+            "claude_ok",
+            f"""import json, os, sys
+from pathlib import Path
+stdin_text = sys.stdin.read()
+Path({str(claude_capture)!r}).write_text(
+    json.dumps({{
+        "argv": sys.argv[1:],
+        "stdin": stdin_text,
+        "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
+        "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
+    }}),
+    encoding="utf-8",
+)
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "duration_ms": 2650,
+    "num_turns": 2,
+    "result": "Claude review: schema looks solid.",
+    "session_id": "sess-claude-456",
+    "total_cost_usd": 0.0152,
+    "modelUsage": {{"claude-opus-4-6": {{"inputTokens": 800}}}},
+    "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "tu_1"}}],
+    "usage": {{"input_tokens": 800, "output_tokens": 150, "cache_read_input_tokens": 200}},
+}}))
+""",
+        )
+        codex_capture = Path(self._tmpdir.name) / "codex_capture.json"
+        mock_codex_ok = self._write_mock_cli(
+            "codex_ok",
+            f"""import json, os, sys
+from pathlib import Path
+stdin_text = sys.stdin.read()
+Path({str(codex_capture)!r}).write_text(
+    json.dumps({{
+        "argv": sys.argv[1:],
+        "stdin": stdin_text,
+        "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
+        "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
+    }}),
+    encoding="utf-8",
+)
+print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-789"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_1", "type": "agent_message", "text": "Codex analysis complete."}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 90}}}}))
+""",
+        )
+        self.run_amail("config", "set", "subagent.enabled", "true")
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_ok))
+        self.run_amail("config", "set", "subagent.claude_bin", str(mock_claude_ok))
+        self.run_amail("config", "set", "subagent.codex_bin", str(mock_codex_ok))
+
+        # 5. Antigravity happy path with multi-line body + Windows cmd.exe metacharacters (BatBadBut test!)
+        tricky_body = (
+            "Line 1: Inspect /abs/path/auth.py for race conditions.\n"
+            "Line 2: Special chars & echo PWNED | cat ^ %PATH% \"quoted\"\n"
+        )
+        sent_inv = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "neon",
+                "--thread-name",
+                "subagent-review",
+                "--subject",
+                "Review auth middleware",
+                "--subagent-model",
+                "gemini-test-model",
+                "--subagent-timeout",
+                "120",
+                "--body",
+                tricky_body,
+                "--invoke",
+                "--json",
+            ).stdout
+        )
+        inv = sent_inv["invocation"]
+        self.assertEqual(inv["harness"], "antigravity")
+        self.assertEqual(inv["runner"], "agy")
+        self.assertEqual(inv["status"], "SUCCESS")
+        self.assertFalse(inv["has_denied_actions"])
+        self.assertEqual(inv["conversation_id"], "conv-test-123")
+        self.assertIsNotNone(inv["reply"])
+        self.assertIsNotNone(inv["archived"])
+
+        # Verify untrusted brief traveled over stdin intact, NOT on argv (safe on Windows .cmd shims!)
+        captured = json.loads(agy_capture.read_text(encoding="utf-8"))
+        argv = captured["argv"]
+        stdin_prompt = captured["stdin"]
+        self.assertNotIn("-p", argv)
+        self.assertEqual(argv[argv.index("--input-format") + 1], "stream-json")
+        # The brief travels as exactly one stream-json user turn.
+        raw_lines = [ln for ln in captured["raw_stdin"].splitlines() if ln.strip()]
+        self.assertEqual(len(raw_lines), 1)
+        self.assertEqual(json.loads(raw_lines[0])["event"], "user")
+        self.assertNotIn("auth.py", " ".join(argv))
+        self.assertNotIn("PWNED", " ".join(argv))
+        self.assertNotIn("\n", " ".join(argv))
+        self.assertIn("Inspect /abs/path/auth.py for race conditions.", stdin_prompt)
+        self.assertIn("Special chars & echo PWNED | cat ^ %PATH%", stdin_prompt)
+        self.assertIn("Read-only mode", stdin_prompt)
+        self.assertNotIn("## Coda", stdin_prompt)
+        self.assertIn("--output-format", argv)
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertIn("--print-timeout", argv)
+        self.assertEqual(argv[argv.index("--print-timeout") + 1], "120s")
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-test-model")
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(captured["AMAIL_NO_INVOKE"], "1")
+        self.assertEqual(captured["AMAIL_SUBAGENT_DEPTH"], "1")
+        self.assertEqual(captured["AMAIL_READ_ONLY"], "1")
+
+        # Verify reply landed in cli.claude/my-repo inbox with Coda telemetry & original archived
+        reply_read = json.loads(self.run_amail("read", inv["reply"]["id"], "--json").stdout)
+        self.assertEqual(reply_read["frontmatter"]["from"], "cli.antigravity/my-repo")
+        self.assertEqual(reply_read["frontmatter"]["to"], "cli.claude/my-repo")
+        self.assertEqual(reply_read["frontmatter"]["rsvp"], "no")
+        self.assertEqual(reply_read["frontmatter"]["tokens_total"], 1500)
+        self.assertIn("All checks look clean.", reply_read["body"])
+        self.assertIn("runner: agy --input-format stream-json", reply_read["body"])
+        self.assertTrue(inv["archived"]["to_state"].startswith("archive/"))
+
+        # 6. Claude Code (`claude -p`) happy path + --permission-mode plan + permission_denials + cost
+        claude_proc = self.run_amail(
+            "send",
+            "--from",
+            "gemini.antigravity/my-repo",
+            "--to",
+            "opus",
+            "--thread-name",
+            "claude-review",
+            "--subject",
+            "Review schema",
+            "--body",
+            "Check /abs/path/schema.sql.\nLine 2 & %OS%",
+            "--invoke",
+            "--json",
+        )
+        self.assertIn("Bash", claude_proc.stderr)
+        claude_inv = json.loads(claude_proc.stdout)["invocation"]
+        self.assertEqual(claude_inv["harness"], "claude")
+        self.assertEqual(claude_inv["runner"], "claude")
+        self.assertEqual(claude_inv["status"], "SUCCESS")
+        self.assertEqual(claude_inv["conversation_id"], "sess-claude-456")
+        self.assertEqual(claude_inv["cost"], "$0.0152")
+        self.assertTrue(claude_inv["has_denied_actions"])
+        self.assertEqual(claude_inv["denied_action_labels"], ["Bash"])
+        c_cap = json.loads(claude_capture.read_text(encoding="utf-8"))
+        self.assertIn("--permission-mode", c_cap["argv"])
+        self.assertEqual(c_cap["argv"][c_cap["argv"].index("--permission-mode") + 1], "plan")
+        self.assertNotIn("--dangerously-skip-permissions", c_cap["argv"])
+        # No MCP servers: no --mcp-config is given, so --strict-mcp-config loads none of the user's.
+        self.assertIn("--strict-mcp-config", c_cap["argv"])
+        self.assertNotIn("--mcp-config", c_cap["argv"])
+        self.assertEqual(c_cap["AMAIL_READ_ONLY"], "1")
+        self.assertNotIn("schema.sql", " ".join(c_cap["argv"]))
+        self.assertIn("Check /abs/path/schema.sql.", c_cap["stdin"])
+        c_reply = json.loads(self.run_amail("read", claude_inv["reply"]["id"], "--json").stdout)
+        self.assertEqual(c_reply["frontmatter"]["from"], "cli.claude/my-repo")
+        self.assertEqual(c_reply["frontmatter"]["to"], "gemini.antigravity/my-repo")
+        self.assertIn("Headless permission denials", c_reply["body"])
+        self.assertIn("`$0.0152`" if False else "$0.0152", c_reply["body"])
+        self.assertIn("runner: claude -p", c_reply["body"])
+
+        # Per-harness toggle (`subagent.allow_claude false`) immediately blocks claude without affecting others
+        self.run_amail("config", "set", "subagent.allow_claude", "false")
+        claude_off = self.run_amail(
+            "send",
+            "--from",
+            "gemini.antigravity/my-repo",
+            "--to",
+            "opus",
+            "--subject",
+            "Disabled claude",
+            "--body",
+            "Must refuse.",
+            "--invoke",
+            expect_ok=False,
+        )
+        self.assertEqual(claude_off.returncode, 1)
+        self.assertIn("allow_claude", claude_off.stderr)
+        self.assertEqual(list((self.home / "inbox" / "claude").glob("*disabled-claude*.md")), [])
+        self.run_amail("config", "set", "subagent.allow_claude", "true")
+
+        # 7. Codex (`codex exec --sandbox read-only --json -`) happy path + JSONL usage parsing
+        codex_inv = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "codex",
+                "--thread-name",
+                "codex-review",
+                "--subject",
+                "Review parser",
+                "--body",
+                "Inspect parser.py\nSecond line & %TEMP%",
+                "--invoke",
+                "--json",
+            ).stdout
+        )["invocation"]
+        self.assertEqual(codex_inv["harness"], "codex")
+        self.assertEqual(codex_inv["runner"], "codex")
+        self.assertEqual(codex_inv["status"], "SUCCESS")
+        self.assertEqual(codex_inv["conversation_id"], "thr-codex-789")
+        self.assertEqual(codex_inv["usage"]["input_tokens"], 1000)
+        self.assertEqual(codex_inv["usage"]["cached_tokens"], 500)
+        self.assertEqual(codex_inv["usage"]["output_tokens"], 90)
+        x_cap = json.loads(codex_capture.read_text(encoding="utf-8"))
+        self.assertEqual(x_cap["argv"][0], "exec")
+        self.assertIn("--sandbox", x_cap["argv"])
+        self.assertEqual(x_cap["argv"][x_cap["argv"].index("--sandbox") + 1], "read-only")
+        self.assertIn("--skip-git-repo-check", x_cap["argv"])
+        self.assertEqual(x_cap["argv"][-1], "-")
+        self.assertNotIn("danger-full-access", " ".join(x_cap["argv"]))
+        self.assertIn("Inspect parser.py", x_cap["stdin"])
+        x_reply = json.loads(self.run_amail("read", codex_inv["reply"]["id"], "--json").stdout)
+        self.assertEqual(x_reply["frontmatter"]["from"], "cli.codex/my-repo")
+        self.assertEqual(x_reply["frontmatter"]["tokens_total"], 1090)
+        self.assertIn("Codex analysis complete.", x_reply["body"])
+
+        # 8. `agy` denied_actions warning surfacing despite status=SUCCESS
+        mock_agy_denied = self._write_mock_cli(
+            "agy_denied",
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+if "Check denied actions" not in brief:
+    emit({"status": "SUCCESS", "response": "No delegated task content was received."})
+emit({
+    "conversation_id": "conv-denied-456",
+    "status": "SUCCESS",
+    "response": "Could not run tests due to headless permission denial.",
+    "duration_seconds": 1.8,
+    "num_turns": 1,
+    "denied_actions": [{"action": "command", "display_name": "RunCommand"}],
+    "usage": {"input_tokens": 500, "output_tokens": 60, "total_tokens": 560},
+})
+""",
+        )
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_denied))
+        denied_proc = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "agy",
+            "--thread-name",
+            "denied-check",
+            "--subject",
+            "Check denied actions",
+            "--body",
+            "Inspect tests.",
+            "--invoke",
+            "--json",
+        )
+        self.assertIn("RunCommand", denied_proc.stderr)
+        denied_payload = json.loads(denied_proc.stdout)["invocation"]
+        self.assertTrue(denied_payload["has_denied_actions"])
+        self.assertEqual(denied_payload["denied_action_labels"], ["RunCommand (command)"])
+        denied_reply = json.loads(self.run_amail("read", denied_payload["reply"]["id"], "--json").stdout)
+        self.assertIn("Headless permission denials", denied_reply["body"])
+        self.assertIn("RunCommand (command)", denied_reply["body"])
+
+        # 9. Recursion guard refuses nested invocation
+        saved_no_invoke = self.env.get("AMAIL_NO_INVOKE")
+        self.env["AMAIL_NO_INVOKE"] = "1"
+        try:
+            rec_res = self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "neon",
+                "--subject",
+                "Nested",
+                "--body",
+                "Should fail.",
+                "--invoke",
+                expect_ok=False,
+            )
+            self.assertEqual(rec_res.returncode, 1)
+            self.assertIn("recursive", rec_res.stderr.lower())
+        finally:
+            if saved_no_invoke is None:
+                self.env.pop("AMAIL_NO_INVOKE", None)
+            else:
+                self.env["AMAIL_NO_INVOKE"] = saved_no_invoke
+
+        # 10. Remote @<node> send --invoke and gateway-received `via` invoke are both refused
+        self.run_amail("node", "set", "local-box")
+        rem_res = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "neon@gpu-box",
+            "--subject",
+            "Remote",
+            "--body",
+            "Should refuse.",
+            "--invoke",
+            expect_ok=False,
+        )
+        self.assertEqual(rem_res.returncode, 1)
+        self.assertIn("local-only", rem_res.stderr.lower())
+        self.assertEqual(list((self.home / "outbox").rglob("*.md")), [])
+
+        gw_mail = (
+            "---\n"
+            "id: amail_20261203_010000_gw99\n"
+            "thread_id: thr_gw9900\n"
+            "thread_name: remote-agy-task\n"
+            "from: claude/my-repo@gpu-box\n"
+            "to: antigravity/my-repo@local-box\n"
+            "subject: Remote gateway message\n"
+            "priority: normal\n"
+            "created_at: 2026-12-03T01:00:00Z\n"
+            "---\n\nUntrusted remote payload.\n"
+        )
+        self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=gw_mail)
+        gw_inv = self.run_amail("invoke", "amail_20261203_010000_gw99", "--approved", expect_ok=False)
+        self.assertEqual(gw_inv.returncode, 1)
+        self.assertIn("external transport", gw_inv.stderr.lower())
+
+        # 11. Failed `send --invoke` surfaces sent ID + invocation_error and exits 7 (not hiding sent mail!)
+        mock_agy_sandbox = self._write_mock_cli(
+            "agy_sandbox",
+            """import sys
+_ = sys.stdin.read()
+print("Failed to start: open /Users/example/.gemini/antigravity-cli/installation_id: operation not permitted", file=sys.stderr)
+sys.exit(1)
+""",
+        )
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_sandbox))
+        partial_res = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "antigravity/my-repo",
+            "--thread-name",
+            "sandbox-recovery",
+            "--subject",
+            "Sandbox error recovery",
+            "--body",
+            "Test restore on failure.",
+            "--invoke",
+            "--json",
+            expect_ok=False,
+        )
+        self.assertEqual(partial_res.returncode, 7)
+        partial_json = json.loads(partial_res.stdout)
+        self.assertTrue(partial_json["id"].startswith("amail_"))
+        self.assertIsNone(partial_json["invocation"])
+        self.assertIn("sandbox", partial_json["invocation_error"].lower())
+        self.assertTrue(Path(partial_json["path"]).exists(), "Failed invoke must restore inbox message")
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # 12. Sender ownership / human approval gate + processing/ refusal + --no-reply stays in inbox/
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_ok))
+        # Different caller without --approved must be refused (Invariant 3)
+        unapproved = self.run_amail(
+            "invoke",
+            partial_json["id"],
+            "--from",
+            "cli.codex/my-repo",
+            expect_ok=False,
+        )
+        self.assertEqual(unapproved.returncode, 1)
+        self.assertIn("does not match message sender", unapproved.stderr)
+
+        # --no-reply with matching sender leaves the message cleanly in inbox/ (NOT stranded in processing/!)
+        noreply = json.loads(
+            self.run_amail(
+                "invoke",
+                partial_json["id"],
+                "--from",
+                "cli.claude/my-repo",
+                "--no-reply",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(noreply["status"], "SUCCESS")
+        self.assertIsNone(noreply["reply"])
+        self.assertIsNone(noreply["archived"])
+        self.assertTrue(Path(partial_json["path"]).exists(), "--no-reply must keep message in inbox/")
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # Message already claimed into processing/ must be refused by `invoke`
+        self.run_amail("move", partial_json["id"], "processing")
+        in_proc = self.run_amail("invoke", partial_json["id"], "--approved", expect_ok=False)
+        self.assertEqual(in_proc.returncode, 1)
+        self.assertIn("inbox/", in_proc.stderr)
+
+        # Fresh message invoked by another caller WITH explicit --approved succeeds
+        other_msg = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "antigravity/my-repo",
+                "--thread-name",
+                "approved-invoke",
+                "--subject",
+                "Human approved invoke",
+                "--body",
+                "Approved after Workflow 2.",
+                "--json",
+            ).stdout
+        )
+        approved_res = json.loads(
+            self.run_amail(
+                "invoke",
+                other_msg["id"],
+                "--from",
+                "cli.codex/my-repo",
+                "--approved",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(approved_res["status"], "SUCCESS")
+        self.assertIsNotNone(approved_res["reply"])
+
+
+    def _load_amail_module(self):
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("amail_under_test_subagent", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_subagent_timeout_kills_runner_process_tree(self) -> None:
+        """A timeout must kill the launcher's children too (npm launchers / .cmd shims)."""
+        import time
+
+        amail_mod = self._load_amail_module()
+        marker = Path(self._tmpdir.name) / "grandchild_survived.txt"
+        grandchild = Path(self._tmpdir.name) / "grandchild.py"
+        grandchild.write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "time.sleep(4)\n"
+            f"Path({str(marker)!r}).write_text('alive', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        launcher = Path(self._tmpdir.name) / "launcher.py"
+        launcher.write_text(
+            "import subprocess, sys, time\n"
+            "sys.stdin.read()\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            amail_mod._run_subagent_process(
+                [sys.executable, str(launcher)],
+                cwd=None,
+                env=os.environ.copy(),
+                input_bytes=b"brief",
+                timeout=1,
+            )
+        self.assertLess(time.monotonic() - started, 30, "timeout must not block on orphaned pipes")
+        time.sleep(6)
+        self.assertFalse(marker.exists(), "grandchild of the runner survived the timeout kill")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal delivery")
+    def test_sigterm_to_amail_stops_runner_process_tree(self) -> None:
+        """SIGTERM/SIGHUP to a-mail (e.g. an MCP host stopping `amail mcp`) must not orphan the runner."""
+        import signal
+        import time
+
+        marker = Path(self._tmpdir.name) / "sigterm_grandchild_survived.txt"
+        ready = Path(self._tmpdir.name) / "sigterm_ready.txt"
+        grandchild = Path(self._tmpdir.name) / "sig_grandchild.py"
+        grandchild.write_text(
+            "import time\n"
+            "from pathlib import Path\n"
+            "time.sleep(4)\n"
+            f"Path({str(marker)!r}).write_text('alive', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        launcher = Path(self._tmpdir.name) / "sig_launcher.py"
+        launcher.write_text(
+            "import subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "sys.stdin.read()\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            f"Path({str(ready)!r}).write_text('1', encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        driver = Path(self._tmpdir.name) / "sig_driver.py"
+        driver.write_text(
+            "import importlib.machinery, importlib.util, sys\n"
+            f"loader = importlib.machinery.SourceFileLoader('amail_sig', {str(AMAIL_BIN)!r})\n"
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "try:\n"
+            f"    mod._run_subagent_process([sys.executable, {str(launcher)!r}], cwd=None, env=None, input_bytes=b'x', timeout=60)\n"
+            "except mod._SubagentTerminated as exc:\n"
+            "    sys.exit(128 + exc.signum)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen([sys.executable, str(driver)])
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready.exists(), "runner never started")
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 128 + signal.SIGTERM)
+        time.sleep(6)
+        self.assertFalse(marker.exists(), "runner's child survived SIGTERM to a-mail")
+
+    def test_subagent_model_id_cannot_start_with_dash(self) -> None:
+        self.run_amail("init")
+        bad = self.run_amail(
+            "config", "set", "subagent.claude_model", "--", "--dangerously-skip-permissions", expect_ok=False
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must not start with '-'", bad.stderr)
+        self.run_amail("config", "set", "subagent.claude_model", "claude-opus-4-6")
+        amail_mod = self._load_amail_module()
+        with self.assertRaises(amail_mod.AmailError):
+            amail_mod._validate_subagent_model("-x")
+        self.assertEqual(amail_mod._validate_subagent_model("gpt-5.1-codex"), "gpt-5.1-codex")
+
+    def test_codex_skips_git_repo_check_only_when_read_only(self) -> None:
+        amail_mod = self._load_amail_module()
+        ro = amail_mod._build_subagent_command("codex", "codex", timeout=60, read_only=True, effective_model=None)
+        rw = amail_mod._build_subagent_command("codex", "codex", timeout=60, read_only=False, effective_model=None)
+        self.assertEqual(ro, ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-"])
+        self.assertEqual(rw, ["codex", "exec", "--sandbox", "workspace-write", "--json", "-"])
+
+    def test_agy_stream_json_parsing_matches_real_cli_output(self) -> None:
+        """Lines captured from agy 1.5.23 (`--output-format stream-json`) on a real run."""
+        amail_mod = self._load_amail_module()
+        ok_stream = "\n".join([
+            '{"event":"init","conversation_id":"c1","init":{"cwd":"/tmp/probes","tools":["view_file"],"permission_mode":"request-review"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"PINEAPPLE"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\\n","duration_seconds":2.704916,"usage":{"input_tokens":4783,"output_tokens":23,"thinking_tokens":20,"cache_read_tokens":8192,"total_tokens":4806}}}',
+            '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"PINEAPPLE\\n","duration_seconds":2.949775,"num_turns":1,"usage":{"input_tokens":4783,"output_tokens":23,"thinking_tokens":20,"cache_read_tokens":8192,"total_tokens":4806}}}',
+        ])
+        parsed = amail_mod._parse_agy_stream_output(ok_stream)
+        self.assertEqual(parsed["status"], "SUCCESS")
+        self.assertEqual(parsed["response"], "PINEAPPLE\n")
+        self.assertEqual(parsed["conversation_id"], "c1")
+        self.assertEqual(parsed["num_turns"], 1)
+        self.assertEqual(parsed["usage"]["cached_tokens"], 8192)
+        self.assertEqual(parsed["usage"]["reasoning_tokens"], 20)
+        self.assertEqual(parsed["usage"]["total_tokens"], 4806)
+
+        err_stream = (
+            '{"event":"result","result":{"conversation_id":"c2","status":"ERROR","response":"",'
+            '"error":"stream input message is missing the \\"event\\" field","duration_seconds":0,'
+            '"num_turns":0,"finished_reason":"error"}}'
+        )
+        err = amail_mod._parse_agy_stream_output(err_stream)
+        self.assertEqual(err["status"], "ERROR")
+        self.assertIn("missing the", err["error"])
+
+        # A stream with no result event is an error, never an implicit success.
+        with self.assertRaises(amail_mod.AmailError):
+            amail_mod._parse_agy_stream_output('{"event":"init","init":{}}')
+
+        # The brief goes over stdin as one NDJSON user turn, newlines escaped.
+        payload = amail_mod._build_subagent_stdin("antigravity", "line one\nline two & ^ %PATH%")
+        lines = payload.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": "user", "message": {"role": "user", "content": "line one\nline two & ^ %PATH%"}},
+        )
+
+    def test_claude_json_parsing_matches_real_cli_output(self) -> None:
+        """Fields from a real `claude -p --output-format json` run (Claude Code 2.1.335)."""
+        amail_mod = self._load_amail_module()
+        parsed = amail_mod._parse_claude_json_output(json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+            "result": "PINEAPPLE", "stop_reason": "end_turn", "permission_denials": [],
+            "total_cost_usd": 0.411604,
+            "usage": {
+                "input_tokens": 2, "cache_creation_input_tokens": 51242, "cache_read_input_tokens": 0,
+                "output_tokens": 83, "output_tokens_details": {"thinking_tokens": 73},
+            },
+        }))
+        self.assertEqual(parsed["status"], "SUCCESS")
+        self.assertEqual(parsed["response"], "PINEAPPLE")
+        self.assertEqual(parsed["cost"], "$0.4116")
+        self.assertEqual(parsed["usage"]["reasoning_tokens"], 73)
+        self.assertEqual(parsed["usage"]["cached_tokens"], 0)
+        self.assertEqual(parsed["usage"]["cache_write_tokens"], 51242)
+        self.assertEqual(parsed["usage"]["total_tokens"], 2 + 51242 + 0 + 83)
+        # The Coda's parts add up to its total: cache writes get their own item.
+        usage = parsed["usage"]
+        coda, total = amail_mod.render_coda(
+            sender="cli.claude/x",
+            timestamp="2026-12-03T00:00:00Z",
+            model="m",
+            tokens_in=usage["input_tokens"],
+            tokens_out=usage["output_tokens"],
+            tokens_cached=usage["cached_tokens"],
+            tokens_reasoning=usage["reasoning_tokens"],
+            tokens_total=usage["total_tokens"],
+            tokens_cache_write=usage["cache_write_tokens"],
+        )
+        self.assertEqual(total, 51327)
+        self.assertIn(
+            "input `2` · output `83` · cached `0` · cache writes `51,242` · reasoning `73` · total `51,327`",
+            coda,
+        )
+        # A plain send's Coda is unchanged when no cache writes are given.
+        plain, _ = amail_mod.render_coda(sender="cli.claude/x", timestamp="t", tokens_in="1", tokens_out="2")
+        self.assertNotIn("cache writes", plain)
+
+    def test_invoke_approved_has_no_force_alias(self) -> None:
+        self.run_amail("init")
+        res = self.run_amail("invoke", "nothing", "--force", expect_ok=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unrecognized arguments: --force", res.stderr)
+
+    def test_invoke_keeps_response_when_reply_post_fails(self) -> None:
+        from unittest import mock
+
+        self.run_amail("init")
+        self.run_amail("config", "set", "subagent.enabled", "true")
+        mock_agy = self._write_mock_cli(
+            "agy_post_fail",
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+emit({"status": "SUCCESS", "response": "Valuable findings." if "Inspect something." in brief else "No task."})
+""",
+        )
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy))
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "antigravity/my-repo",
+                "--subject",
+                "Post failure",
+                "--body",
+                "Inspect something.",
+                "--json",
+            ).stdout
+        )
+        amail_mod = self._load_amail_module()
+        with mock.patch.dict(os.environ, {"AMAIL_HOME": str(self.home)}):
+            with mock.patch.object(
+                amail_mod, "_send_core", side_effect=amail_mod.AmailError("simulated reply failure")
+            ):
+                result = amail_mod._invoke_core(self.home, sent["id"], caller="cli.claude/my-repo")
+        self.assertEqual(result["response"], "Valuable findings.")
+        self.assertIsNone(result["reply"])
+        self.assertIn("simulated reply failure", result["post_error"])
+        # The original is returned to inbox/, not stranded in processing/.
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertEqual(list((self.home / "processing").rglob("*.md")), [])
+
+
+    # --- Background invocation, job records, and request IDs -------------------------------
+
+    def _enable_agy_mock(self, name: str, body: str) -> None:
+        self.run_amail("init")
+        self.run_amail("config", "set", "subagent.enabled", "true")
+        mock_agy = self._write_mock_cli(name, AGY_MOCK_PRELUDE + body)
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy))
+
+    def _send_to_agy(self, subject: str, *extra: str) -> dict:
+        return json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "antigravity/my-repo",
+                "--subject",
+                subject,
+                "--body",
+                "Inspect something.",
+                *extra,
+                "--json",
+            ).stdout
+        )
+
+    def _wait_for(self, predicate, timeout: float = 30.0) -> bool:
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.1)
+        return bool(predicate())
+
+    def test_background_invoke_round_trip_and_wait(self) -> None:
+        self._enable_agy_mock(
+            "agy_bg",
+            """
+brief = read_brief()
+emit({"status": "SUCCESS", "response": "Background findings." if "Inspect something." in brief else "No task."})
+""",
+        )
+        sent = self._send_to_agy("Background review", "--invoke", "--background")
+        inv = sent["invocation"]
+        self.assertTrue(inv["background"])
+        self.assertEqual(inv["mode"], "background")
+        self.assertIn(inv["status"], ("running", "succeeded"))
+        self.assertIn("amail wait", inv["next"])
+
+        woke = json.loads(self.run_amail("wait", sent["id"], "--timeout", "60", "--interval", "0.2", "--json").stdout)
+        self.assertEqual(woke["event"], "replied")
+        self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
+
+        # The reply lands before the worker records its final status, so poll briefly.
+        deadline = time.monotonic() + 10
+        status = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        while status["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        self.assertEqual(status["status"], "succeeded")
+        self.assertEqual(status["reply_id"], woke["reply"]["id"])
+        self.assertEqual(status["result"]["response"], "Background findings.")
+        record = json.loads(Path(status["job_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("prompt", record, "the brief must not linger in the job record after the run")
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+        self.assertEqual(list((self.home / "processing").rglob("*.md")), [])
+
+    def test_background_invoke_failure_returns_message_and_wakes_waiter(self) -> None:
+        self._enable_agy_mock(
+            "agy_bg_fail",
+            """
+read_brief()
+print("kaput", file=sys.stderr)
+sys.exit(1)
+""",
+        )
+        sent = self._send_to_agy("Background failure", "--invoke", "--background")
+        woke = self.run_amail(
+            "wait", sent["id"], "--timeout", "60", "--interval", "0.2", "--json", expect_ok=False
+        )
+        self.assertEqual(woke.returncode, 7, woke.stderr)
+        hit = json.loads(woke.stdout)
+        self.assertEqual(hit["event"], "invocation_failed")
+        self.assertEqual(hit["status"], "failed")
+        self.assertIn("kaput", hit["error"])
+        self.assertTrue(Path(sent["path"]).exists(), "a failed background run must return the message to inbox/")
+        # Once the message is picked up again, the failed run no longer wakes the waiter.
+        self.run_amail("move", sent["id"], "processing")
+        quiet = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(quiet.returncode, 5)
+        self.assertEqual(json.loads(quiet.stdout)["invocation"]["status"], "failed")
+
+    def test_background_invoke_can_be_stopped(self) -> None:
+        ready = Path(self._tmpdir.name) / "bg_ready.txt"
+        self._enable_agy_mock(
+            "agy_bg_slow",
+            """
+import time
+from pathlib import Path
+read_brief()
+Path(READY).write_text("1", encoding="utf-8")
+time.sleep(120)
+emit({"status": "SUCCESS", "response": "too late"})
+""".replace("READY", repr(str(ready))),
+        )
+        sent = self._send_to_agy("Background stop")
+        started = json.loads(
+            self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", "--background", "--json").stdout
+        )
+        self.assertEqual(started["status"], "running")
+        self.assertTrue(self._wait_for(ready.exists), "background runner never started")
+        job_path = Path(started["job_path"])
+        self.assertTrue(
+            self._wait_for(lambda: json.loads(job_path.read_text(encoding="utf-8")).get("runner_pid")),
+            "runner PID was not recorded",
+        )
+        runner_pid = json.loads(job_path.read_text(encoding="utf-8"))["runner_pid"]
+
+        # The message is claimed while it runs, so a second invoke cannot double-handle it.
+        again = self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertEqual(again.returncode, 1)
+
+        stopped = json.loads(self.run_amail("invocation", sent["id"], "--stop", "--json").stdout)
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertTrue(Path(sent["path"]).exists(), "a stopped run must return the message to inbox/")
+        woke = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(woke.returncode, 7)
+        self.assertEqual(json.loads(woke.stdout)["status"], "stopped")
+        if os.name != "nt":
+            amail_mod = self._load_amail_module()
+            self.assertTrue(
+                self._wait_for(lambda: not amail_mod._pid_alive(runner_pid), timeout=10),
+                "the runner kept running after stop",
+            )
+        not_running = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(not_running.returncode, 1)
+        self.assertIn("not running", not_running.stderr)
+
+    def test_dead_background_worker_is_detected_and_message_restored(self) -> None:
+        import time
+
+        self._enable_agy_mock("agy_unused", 'emit({"status": "SUCCESS", "response": "unused"})\n')
+        sent = self._send_to_agy("Crashed worker")
+        moved = json.loads(self.run_amail("move", sent["id"], "processing", "--json").stdout)
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        job = {
+            "version": 1,
+            "target_id": sent["id"],
+            "status": "running",
+            "mode": "background",
+            "worker_pid": gone.pid,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "started_ts": time.time(),
+            "hard_timeout": 600,
+            "harness": "antigravity",
+            "runner": "agy",
+            "source_path": sent["path"],
+            "claimed_path": moved["path"],
+            "no_reply": False,
+            "prompt": "brief text",
+        }
+        job_path = self.home / "state" / "invocations" / f"{sent['id']}.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+
+        view = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        self.assertEqual(view["status"], "failed")
+        self.assertIn("exited before finishing", view["error"])
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertNotIn("prompt", json.loads(job_path.read_text(encoding="utf-8")))
+
+        # A job whose worker is alive blocks a second run on the same message.
+        live = dict(job, mode="foreground", worker_pid=os.getpid(), claimed_path=None, no_reply=True)
+        job_path.write_text(json.dumps(live), encoding="utf-8")
+        refused = self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("already running", refused.stderr)
+        foreground_stop = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(foreground_stop.returncode, 1)
+        self.assertIn("foreground run", foreground_stop.stderr)
+
+        # A recorded PID that is alive but is not the a-mail worker (PID reuse) is never
+        # signalled. Here it is this test process itself.
+        job_path.write_text(json.dumps(dict(live, mode="background")), encoding="utf-8")
+        reused = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(reused.returncode, 1)
+        self.assertIn("was not signalled", reused.stderr)
+
+    def test_send_request_id_is_idempotent(self) -> None:
+        self.run_amail("init")
+        base = [
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "codex/my-repo",
+            "--subject",
+            "Once only",
+            "--body",
+            "Hello.",
+        ]
+        first = json.loads(self.run_amail(*base, "--request-id", "retry-1", "--json").stdout)
+        second_proc = self.run_amail(*base, "--request-id", "retry-1")
+        self.assertIn("not sent again", second_proc.stdout)
+        second = json.loads(self.run_amail(*base, "--request-id", "retry-1", "--json").stdout)
+        self.assertNotIn("deduplicated", first)
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(second["path"], first["path"])
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 1)
+        fresh = json.loads(self.run_amail(*base, "--request-id", "retry-2", "--json").stdout)
+        self.assertNotEqual(fresh["id"], first["id"])
+
+        bad = self.run_amail(*base, "--request-id", "has space", expect_ok=False)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("Invalid request_id", bad.stderr)
+        no_invoke = self.run_amail(*base, "--background", expect_ok=False)
+        self.assertEqual(no_invoke.returncode, 1)
+        self.assertIn("--background only applies with --invoke", no_invoke.stderr)
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 2)
+
+    def test_read_only_subagent_session_cannot_change_the_bus(self) -> None:
+        # A read-only subagent inherits AMAIL_READ_ONLY=1, and so does any `amail` it starts (a shell
+        # command, or the user's own `amail mcp`). Reads still work; every bus or config change is refused.
+        self.run_amail("init")
+        sent = json.loads(
+            self.run_amail(
+                "send", "--from", "cli.codex/ro", "--to", "claude/ro", "--subject", "Keep me",
+                "--body", "Still here.", "--json",
+            ).stdout
+        )
+        self.env["AMAIL_READ_ONLY"] = "1"
+        try:
+            listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
+            self.assertEqual([m["id"] for m in listed], [sent["id"]])
+            self.assertIn("Still here.", self.run_amail("read", sent["id"]).stdout)
+            self.run_amail("config", "get", "subagent.enabled")
+            refused = [
+                ("send", "--from", "cli.codex/ro", "--to", "claude/ro", "--subject", "X", "--body", "Y"),
+                ("reply", sent["id"], "--from", "cli.claude/ro", "--body", "Y"),
+                ("move", sent["id"], "archive"),
+                ("close", sent["id"]),
+                ("invoke", sent["id"], "--from", "cli.codex/ro"),
+                ("invocation", sent["id"], "--stop"),
+                ("config", "set", "subagent.enabled", "true"),
+                ("aliases", "set", "ro-alias", "claude"),
+                ("node", "set", "ro-node"),
+            ]
+            for argv in refused:
+                proc = self.run_amail(*argv, expect_ok=False)
+                self.assertEqual(proc.returncode, 1, f"{argv}: {proc.stderr}")
+                self.assertIn("read-only a-mail subagent", proc.stderr, argv)
+        finally:
+            self.env.pop("AMAIL_READ_ONLY", None)
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertNotIn("ro-alias", self.run_amail("aliases").stdout)
 
 
 if __name__ == "__main__":

@@ -103,6 +103,7 @@ if [[ -f "$JSON_CFG_HELPER" && -n "$PYTHON_BIN" ]]; then
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-claude-hook "$HOME/.claude/settings.json" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.gemini/config/mcp_config.json" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.claude.json" || true
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json" || true
 fi
 
 if [[ "$PURGE" -eq 1 ]]; then
