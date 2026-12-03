@@ -4,6 +4,9 @@ All notable changes to **a-mail** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The README opens with Getting Started, a short Addressing table and a minimal Invoking a Subagent section, followed by two reference blocks: Policy, then Architecture & Mechanics.
+
 ### Fixed
 - The README and `docs/SUBAGENT-POLICY.md` name the headless form a-mail runs `agy` in: stream-json on stdin, which takes no `-p` flag, and why `-p "<brief>"` is not used (#11).
 
