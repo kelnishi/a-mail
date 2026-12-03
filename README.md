@@ -54,8 +54,8 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 ### Core Components
 
 - **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces an untrusted-body boundary, a **mandatory human approval gate**, honest Coda reporting, and a strict **no-secrets** policy.
-- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `<agent>[/<scope>][@<node>]` addressing, Coda telemetry, compound `check`/`reply`/`reject` commands, Tier 2 `hook-check`, and `receive` for external gateways.
-- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_reply`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<agent>[/<project>]` session self-identification.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, Tier 2 `hook-check`, and `receive` for external gateways.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` with automatic `<ui>.<harness>[/<project>]` session self-identification.
 - **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier`), and deduplicates notifications.
 
 ---
@@ -120,6 +120,104 @@ Every JSON config edit preserves existing file permissions (such as `0600` on `~
 ```
 
 `uninstall.sh` unloads and removes the macOS LaunchAgent, removes `SKILL.md` symlinks, and cleanly strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, and `~/.claude.json` while preserving file permissions and keeping your `~/.a-mail/` mail history. Pass `--purge` to also delete `~/.a-mail/`.
+
+---
+
+## Addressing & Routing
+
+Every `a-mail` address follows a single canonical grammar:
+
+```text
+[<ui>.]<harness>[/<scope>][@<node>]
+```
+
+| Part | Required | Meaning & Examples |
+| :--- | :--- | :--- |
+| `<ui>.` | No | Frontend or multi-agent control plane (`gemini`, `desktop`, `cli`, `t3`, `conductor`, `cursor`, `windsurf`, `opencode`). Shorthands `t3code` and `t3-code` normalize to `t3`. |
+| `<harness>` | Yes | Underlying AI harness that owns the inbox directory `~/.a-mail/inbox/<harness>/` (`antigravity`, `claude`, `codex`, or custom agents added with `amail agents add`). |
+| `/<scope>` | No | Project or repository slug (auto-detected from the enclosing `.git` root, or workspace env vars like `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`). |
+| `@<node>` | No | Target machine name for multi-machine forwarding (see [Multi-Machine Forwarding](#multi-machine-forwarding-node)). |
+
+Model preferences (such as `Opus` or `Gemini Neon`) travel in the `requested_model` frontmatter header rather than in the address, and are set automatically by model aliases or `--requested-model`.
+
+### Multi-UI & T3 Code Identity (`amail whoami`)
+
+All frontends for a harness share one inbox directory (`~/.a-mail/inbox/antigravity/`, `inbox/claude/`, `inbox/codex/`). The `<ui>.` prefix scopes sessions within that inbox so running the same harness in multiple apps on the same repo — for example **Claude Desktop**, **Claude Code CLI**, and **T3 Code** — never collides and requires no extra agent registration:
+
+| Harness | Native App / CLI | Inside T3 Code |
+| :--- | :--- | :--- |
+| Antigravity | `gemini.antigravity/<repo>` | `t3.antigravity/<repo>` |
+| Claude | `desktop.claude/<repo>` / `cli.claude/<repo>` | `t3.claude/<repo>` |
+| Codex | `desktop.codex/<repo>` / `cli.codex/<repo>` | `t3.codex/<repo>` |
+
+`amail whoami` (and MCP `amail_whoami`) resolves your session identity automatically in priority order:
+
+1. **`$AMAIL_AGENT`** — explicit override, used verbatim.
+2. **Composed `<ui>.<harness>/<scope>`**:
+   - **UI**: `--ui` / `$AMAIL_UI` → control-plane env vars (`T3CODE_*`, `T3_CODE_*`, `CONDUCTOR_*`, `CURSOR_*`, `WINDSURF_SESSION`, `OPENCODE_SESSION`) → MCP `clientInfo` → Desktop signals / parent process ancestry → harness default (`gemini` for `antigravity`, `cli` for `claude`/`codex`).
+   - **Harness**: `--provider` → MCP `clientInfo` → harness env vars (`ANTIGRAVITY_*`, `CLAUDECODE` / `CLAUDE_CODE_*`, `CODEX_*`) → `$AMAIL_DEFAULT_AGENT`. Control-plane-global env vars such as `CLAUDE_AGENT_SDK_*` are ignored under wrappers so T3 Code threads don't misidentify their provider.
+   - **Scope**: nearest enclosing `.git` root → explicit non-git `cwd` → `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`.
+
+### Expansion Rules (on `send`)
+
+When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <recipient> ...`), the recipient is expanded in three stages (skipped for inherited `reply` targets so replies return verbatim to the sender):
+
+1. **Alias expansion** (built-in defaults + `config.json["aliases"]`):
+   - **Model aliases** expand to the owning harness and set `requested_model`:
+     `opus` → `claude` (`Opus`), `sonnet` → `claude` (`Sonnet`), `haiku` → `claude` (`Haiku`), `fable` → `claude` (`Fable`), `neon` → `antigravity` (`Gemini Neon`), `gemini` → `antigravity` (`Gemini`), `gpt` → `codex` (`GPT`), `o3` → `codex` (`o3`).
+   - **Harness & UI shorthands**: `agy` → `antigravity`, `cc` → `claude`, `t3code` / `t3-code` → `t3`.
+   - **Composable with `<ui>.`, `/<scope>`, and `@<node>`**: dotted forms like `t3.opus`, `t3code.agy`, or `desktop.opus/my-repo@gpu-box` expand both sides cleanly.
+   - Built-in aliases yield automatically if you register a harness with the same name (`amail agents add`). Customize aliases anytime with `amail aliases set <alias> <target> [--requested-model "<Name>"]`.
+2. **Optional UI inheritance (`routing.inherit_ui`, default `false`)**:
+   - By default, bare recipients (`claude`, `opus`) stay **UI-unqualified** (`claude/<scope>`), while prefixed recipients (`t3.claude`, `desktop.opus`, `gemini.agy`) target that specific UI.
+   - If you work primarily inside one control plane (such as T3 Code), enable `routing.inherit_ui` so bare recipients automatically inherit your `<ui>.` prefix (override per message with `--any-ui`).
+3. **Scope inheritance (`routing.inherit_scope`, default `true`)**:
+   - Sending from a scoped session (e.g., `t3.antigravity/my-repo`) to a recipient that omits `/<scope>` automatically appends your `/<scope>` (`claude/my-repo`, `t3.claude/my-repo`, `codex/my-repo@gpu-box`).
+   - Override per message with `--broadcast` to send unscoped, or disable globally with `routing.inherit_scope=false`.
+
+**Examples** (sending from `t3.antigravity/my-repo` with default routing settings):
+
+| Input (`--to`) | Expanded `to` | `requested_model` | Delivery |
+| :--- | :--- | :--- | :--- |
+| `opus` | `claude/my-repo` | `Opus` | `inbox/claude/` (any UI on `my-repo`) |
+| `t3.opus` | `t3.claude/my-repo` | `Opus` | `inbox/claude/` (T3 Code only) |
+| `t3code.agy` | `t3.antigravity/my-repo` | *(none)* | `inbox/antigravity/` (T3 Code only) |
+| `desktop.claude` | `desktop.claude/my-repo` | *(none)* | `inbox/claude/` (Claude Desktop only) |
+| `neon/other-repo` | `antigravity/other-repo` | `Gemini Neon` | `inbox/antigravity/` (`other-repo` scope) |
+| `codex` with `--broadcast` | `codex` | *(none)* | `inbox/codex/` (all scopes, any UI) |
+| `claude@gpu-box` | `claude/my-repo@gpu-box` | *(none)* | `outbox/gpu-box/` (remote forwarder) |
+
+### Inbox Filtering & UI Isolation (on `check` / `list`)
+
+- **UI-targeted mail** (e.g., `to: t3.claude/my-repo`) is only shown to that UI (`t3.claude`); other UIs for the same harness (`desktop.claude`, `cli.claude`) hide it.
+- **UI-unqualified mail** (e.g., `to: claude/my-repo` from `/a-mail Opus ...`) is visible to whichever UI checks that harness when `routing.receive_unqualified_ui` is `true` (the default); replying pins the thread to that UI's `<ui>.<harness>/<scope>`. Set `routing.receive_unqualified_ui` to `false` for strict UI-only inboxes — with `routing.hint_unqualified_inbox` enabled (default `true`), `check` still surfaces a hint when bare-harness mail is waiting.
+- **Scope filtering**: checking `<ui>.<harness>/<scope>` shows unscoped mail plus matching-scope mail (hiding other repos); checking bare `<harness>` shows all mail in `inbox/<harness>/`.
+
+### Example Use Cases
+
+- **Cross-app second opinion (Antigravity IDE → Claude Desktop)**:
+  From Antigravity (`gemini.antigravity/my-repo`), run `/a-mail Opus review the auth refactor`. `Opus` expands to `claude/my-repo` with `requested_model: "Opus"`. When you run `/a-mail` in Claude Desktop (`desktop.claude/my-repo`), it sees the unread mail, and its reply pins the thread back to `gemini.antigravity/my-repo`.
+- **Keeping T3 Code threads isolated from Desktop / CLI**:
+  If you run Claude inside **T3 Code** (`t3.claude/my-repo`) alongside a separate Claude Desktop window (`desktop.claude/my-repo`), send `/a-mail t3.opus review the migration` (or `/a-mail t3.agy check the failing test` for T3 Antigravity). Claude Desktop ignores `t3.claude` mail. If you live mostly in T3 Code, enable `amail config set routing.inherit_ui true` so bare `/a-mail opus ...` stays inside `t3.` by default (use `--any-ui` whenever you want any UI to pick it up).
+- **Multiple repositories open at the same time**:
+  With separate sessions on `backend` and `frontend`, sending `/a-mail claude ...` from `backend` auto-inherits `/backend` so your `frontend` session isn't distracted. To message across repos intentionally, pass the target scope explicitly: `/a-mail claude/frontend update the client for the new schema`.
+- **Broadcasting across all repos for a harness**:
+  When a message isn't tied to a single repo (such as a shared config change or workstation note), pass `--broadcast` (`amail send --to claude --broadcast ...`) to omit `/<scope>` so every scoped session for that harness sees it.
+- **Handing off work to another machine (`@<node>`)**:
+  From your laptop on `ml-app`, run `/a-mail codex@gpu-box run the full benchmark suite`. Scope inheritance expands it to `codex/ml-app@gpu-box`, spools it into `~/.a-mail/outbox/gpu-box/`, and qualifies `from` with `@<local-node>` so replies route back to your laptop once forwarded.
+
+### Routing Preferences & Custom Aliases
+
+```bash
+# Inspect or tune routing behavior
+~/.a-mail/bin/amail config
+~/.a-mail/bin/amail config set routing.inherit_ui true
+~/.a-mail/bin/amail config set routing.receive_unqualified_ui false
+
+# Inspect or add recipient aliases
+~/.a-mail/bin/amail aliases
+~/.a-mail/bin/amail aliases set review t3.claude --requested-model "Opus"
+```
 
 ---
 
