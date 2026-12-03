@@ -166,10 +166,10 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
    - **Model aliases** expand to the owning harness and set `requested_model`:
      `opus` → `claude` (`Opus`), `sonnet` → `claude` (`Sonnet`), `haiku` → `claude` (`Haiku`), `fable` → `claude` (`Fable`), `neon` → `antigravity` (`Gemini Neon`), `gemini` → `antigravity` (`Gemini`), `gpt` → `codex` (`GPT`), `o3` → `codex` (`o3`).
    - **Harness & UI shorthands**: `agy` → `antigravity`, `cc` → `claude`, `t3code` / `t3-code` → `t3`.
-   - **Composable with `<ui>.`, `/<scope>`, and `@<node>`**: dotted forms like `t3.opus`, `t3code.agy`, or `desktop.opus/my-repo@gpu-box` expand both sides cleanly.
+   - **Composable with `<ui>.`, `/<scope>`, and `@<node>`**: dotted forms like `t3.opus`, `t3code.agy`, or `desktop.claude/my-repo@gpu-box` preserve the UI prefix, scope, and node while expanding any aliases.
    - Built-in aliases yield automatically if you register a harness with the same name (`amail agents add`). Customize aliases anytime with `amail aliases set <alias> <target> [--requested-model "<Name>"]`.
 2. **Optional UI inheritance (`routing.inherit_ui`, default `false`)**:
-   - By default, bare recipients (`claude`, `opus`) stay **UI-unqualified** (`claude/<scope>`), while prefixed recipients (`t3.claude`, `desktop.opus`, `gemini.agy`) target that specific UI.
+   - By default, bare recipients (`claude`, `opus`) stay **UI-unqualified** (`claude/<scope>`), while prefixed recipients (`t3.claude`, `desktop.claude`, `gemini.agy`) target that specific UI.
    - If you work primarily inside one control plane (such as T3 Code), enable `routing.inherit_ui` so bare recipients automatically inherit your `<ui>.` prefix (override per message with `--any-ui`).
 3. **Scope inheritance (`routing.inherit_scope`, default `true`)**:
    - Sending from a scoped session (e.g., `t3.antigravity/my-repo`) to a recipient that omits `/<scope>` automatically appends your `/<scope>` (`claude/my-repo`, `t3.claude/my-repo`, `codex/my-repo@gpu-box`).
