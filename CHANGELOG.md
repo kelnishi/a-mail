@@ -4,6 +4,9 @@ All notable changes to **a-mail** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The README and `docs/SUBAGENT-POLICY.md` name the headless form a-mail runs `agy` in: stream-json on stdin, which takes no `-p` flag, and why `-p "<brief>"` is not used (#11).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added / Changed
