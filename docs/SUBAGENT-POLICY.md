@@ -8,10 +8,10 @@
 
 ## 1. Why `a-mail` Separates Passive Delivery from On-Demand Subagent Invocation
 
-Historically, `a-mail` prohibited all harness spawning for **two distinct reasons**:
+Two concerns decide when `a-mail` may start another agent:
 
-1. **Consumer-plan Terms of Service compliance** — Avoiding unauthorized credential extraction, raw-model proxying, or account pooling against consumer AI subscriptions.
-2. **Human-in-the-loop security (prompt-injection boundary)** — Preventing untrusted inbox or remote-gateway messages from automatically triggering code execution or infinite agent loops.
+1. **Vendor terms** — a consumer subscription may not be used to extract credentials, proxy the model, or pool accounts.
+2. **Human-in-the-loop security (prompt-injection boundary)** — untrusted inbox or remote-gateway messages must never trigger code execution or agent loops on their own.
 
 Each vendor documents a headless mode for its official CLI (`agy -p`, `claude -p`, `codex exec`), and the published terms cited below draw a line between running that CLI locally for your own individual tasks and extracting credentials, proxying the model, or pooling/reselling subscription access. `a-mail` only does the former: it runs the official CLI on your machine, on your explicit request, and lets the CLI manage its own authentication, system prompt, and tools. How explicitly each vendor addresses this differs; the per-harness sections below say what each source does and does not say.
 
@@ -36,7 +36,7 @@ Section 2 quotes each source.
 
 > **Not legal advice.** This is the project's reading of the cited pages at the time of writing. Terms change; check them before enabling a runner, and disable it with `subagent.allow_<harness> false` if they change.
 
-Reason #2 (the **human approval gate**) remains unchanged. Accordingly, `a-mail` enforces a strict split:
+The **human approval gate** (concern 2) decides which paths may start a subagent:
 
 | Path / Surface | Behavior | Why |
 | :--- | :--- | :--- |
