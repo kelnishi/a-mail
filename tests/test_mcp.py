@@ -15,6 +15,9 @@ from typing import Any, Dict
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
+
 
 class TestAmailMCP(unittest.TestCase):
     def setUp(self) -> None:
@@ -824,17 +827,19 @@ class TestAmailMCP(unittest.TestCase):
         # 2. Enable opt-in with mock CLIs for agy, claude, codex
         mock_agy = self._write_mock_cli(
             "agy_mcp",
-            """import json, sys
-_ = sys.stdin.read()
-print(json.dumps({
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+if not brief.strip():
+    emit({"status": "SUCCESS", "response": "No delegated task content was received."})
+emit({
     "conversation_id": "conv-mcp-789",
     "status": "SUCCESS",
     "response": "MCP headless agy reply.",
     "duration_seconds": 1.2,
     "num_turns": 1,
-    "denied_actions": [],
     "usage": {"input_tokens": 300, "output_tokens": 45, "total_tokens": 345},
-}))
+})
 """,
         )
         mock_claude = self._write_mock_cli(

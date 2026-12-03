@@ -16,6 +16,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
+
 
 class TestAmailCLI(unittest.TestCase):
     def setUp(self) -> None:
@@ -3259,28 +3262,29 @@ class TestAmailCLI(unittest.TestCase):
         agy_capture = Path(self._tmpdir.name) / "agy_capture.json"
         mock_agy_ok = self._write_mock_cli(
             "agy_ok",
-            f"""import json, os, sys
+            AGY_MOCK_PRELUDE
+            + f"""import os
 from pathlib import Path
-stdin_text = sys.stdin.read()
+brief = read_brief()
 Path({str(agy_capture)!r}).write_text(
     json.dumps({{
         "argv": sys.argv[1:],
-        "stdin": stdin_text,
+        "stdin": brief,
+        "raw_stdin": RAW_STDIN,
         "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
         "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
     }}),
     encoding="utf-8",
 )
-print(json.dumps({{
+emit({{
     "conversation_id": "conv-test-123",
     "status": "SUCCESS",
     "response": "## Review Findings\\nAll checks look clean.",
     "duration_seconds": 2.5,
     "num_turns": 1,
     "model": "Gemini 4 Neon",
-    "denied_actions": [],
-    "usage": {{"input_tokens": 1200, "output_tokens": 300, "cached_tokens": 400, "total_tokens": 1500}},
-}}))
+    "usage": {{"input_tokens": 1200, "output_tokens": 300, "thinking_tokens": 50, "cache_read_tokens": 400, "total_tokens": 1500}},
+}})
 """,
         )
         claude_capture = Path(self._tmpdir.name) / "claude_capture.json"
@@ -3377,7 +3381,12 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         captured = json.loads(agy_capture.read_text(encoding="utf-8"))
         argv = captured["argv"]
         stdin_prompt = captured["stdin"]
-        self.assertEqual(argv[0], "-p")
+        self.assertNotIn("-p", argv)
+        self.assertEqual(argv[argv.index("--input-format") + 1], "stream-json")
+        # The brief travels as exactly one stream-json user turn.
+        raw_lines = [ln for ln in captured["raw_stdin"].splitlines() if ln.strip()]
+        self.assertEqual(len(raw_lines), 1)
+        self.assertEqual(json.loads(raw_lines[0])["event"], "user")
         self.assertNotIn("auth.py", " ".join(argv))
         self.assertNotIn("PWNED", " ".join(argv))
         self.assertNotIn("\n", " ".join(argv))
@@ -3386,7 +3395,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertIn("Read-only mode", stdin_prompt)
         self.assertNotIn("## Coda", stdin_prompt)
         self.assertIn("--output-format", argv)
-        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
         self.assertIn("--print-timeout", argv)
         self.assertEqual(argv[argv.index("--print-timeout") + 1], "120s")
         self.assertIn("--model", argv)
@@ -3402,7 +3411,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertEqual(reply_read["frontmatter"]["rsvp"], "no")
         self.assertEqual(reply_read["frontmatter"]["tokens_total"], 1500)
         self.assertIn("All checks look clean.", reply_read["body"])
-        self.assertIn("runner: agy -p", reply_read["body"])
+        self.assertIn("runner: agy --input-format stream-json", reply_read["body"])
         self.assertTrue(inv["archived"]["to_state"].startswith("archive/"))
 
         # 6. Claude Code (`claude -p`) happy path + --permission-mode plan + permission_denials + cost
@@ -3504,9 +3513,12 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         # 8. `agy` denied_actions warning surfacing despite status=SUCCESS
         mock_agy_denied = self._write_mock_cli(
             "agy_denied",
-            """import json, sys
-_ = sys.stdin.read()
-print(json.dumps({
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+if "Check denied actions" not in brief:
+    emit({"status": "SUCCESS", "response": "No delegated task content was received."})
+emit({
     "conversation_id": "conv-denied-456",
     "status": "SUCCESS",
     "response": "Could not run tests due to headless permission denial.",
@@ -3514,7 +3526,7 @@ print(json.dumps({
     "num_turns": 1,
     "denied_actions": [{"action": "command", "display_name": "RunCommand"}],
     "usage": {"input_tokens": 500, "output_tokens": 60, "total_tokens": 560},
-}))
+})
 """,
         )
         self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_denied))
@@ -3768,6 +3780,47 @@ sys.exit(1)
         self.assertEqual(ro, ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-"])
         self.assertEqual(rw, ["codex", "exec", "--sandbox", "workspace-write", "--json", "-"])
 
+    def test_agy_stream_json_parsing_matches_real_cli_output(self) -> None:
+        """Lines captured from agy 1.5.23 (`--output-format stream-json`) on a real run."""
+        amail_mod = self._load_amail_module()
+        ok_stream = "\n".join([
+            '{"event":"init","conversation_id":"c1","init":{"cwd":"/tmp/probes","tools":["view_file"],"permission_mode":"request-review"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"PINEAPPLE"}}',
+            '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\\n","duration_seconds":2.704916,"usage":{"input_tokens":4783,"output_tokens":23,"thinking_tokens":20,"cache_read_tokens":8192,"total_tokens":4806}}}',
+            '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"PINEAPPLE\\n","duration_seconds":2.949775,"num_turns":1,"usage":{"input_tokens":4783,"output_tokens":23,"thinking_tokens":20,"cache_read_tokens":8192,"total_tokens":4806}}}',
+        ])
+        parsed = amail_mod._parse_agy_stream_output(ok_stream)
+        self.assertEqual(parsed["status"], "SUCCESS")
+        self.assertEqual(parsed["response"], "PINEAPPLE\n")
+        self.assertEqual(parsed["conversation_id"], "c1")
+        self.assertEqual(parsed["num_turns"], 1)
+        self.assertEqual(parsed["usage"]["cached_tokens"], 8192)
+        self.assertEqual(parsed["usage"]["reasoning_tokens"], 20)
+        self.assertEqual(parsed["usage"]["total_tokens"], 4806)
+
+        err_stream = (
+            '{"event":"result","result":{"conversation_id":"c2","status":"ERROR","response":"",'
+            '"error":"stream input message is missing the \\"event\\" field","duration_seconds":0,'
+            '"num_turns":0,"finished_reason":"error"}}'
+        )
+        err = amail_mod._parse_agy_stream_output(err_stream)
+        self.assertEqual(err["status"], "ERROR")
+        self.assertIn("missing the", err["error"])
+
+        # A stream with no result event is an error, never an implicit success.
+        with self.assertRaises(amail_mod.AmailError):
+            amail_mod._parse_agy_stream_output('{"event":"init","init":{}}')
+
+        # The brief goes over stdin as one NDJSON user turn, newlines escaped.
+        payload = amail_mod._build_subagent_stdin("antigravity", "line one\nline two & ^ %PATH%")
+        lines = payload.decode("utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": "user", "message": {"role": "user", "content": "line one\nline two & ^ %PATH%"}},
+        )
+
     def test_invoke_approved_has_no_force_alias(self) -> None:
         self.run_amail("init")
         res = self.run_amail("invoke", "nothing", "--force", expect_ok=False)
@@ -3781,9 +3834,10 @@ sys.exit(1)
         self.run_amail("config", "set", "subagent.enabled", "true")
         mock_agy = self._write_mock_cli(
             "agy_post_fail",
-            """import json, sys
-sys.stdin.read()
-print(json.dumps({"status": "SUCCESS", "response": "Valuable findings.", "denied_actions": []}))
+            AGY_MOCK_PRELUDE
+            + """
+brief = read_brief()
+emit({"status": "SUCCESS", "response": "Valuable findings." if "Inspect something." in brief else "No task."})
 """,
         )
         self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy))
