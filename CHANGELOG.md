@@ -16,6 +16,8 @@ All notable changes to **a-mail** are documented in this file.
   - Kills the runner's whole process tree on timeout (own process group; `killpg` on POSIX, `taskkill /T /F` on Windows), so the agent that an npm launcher or `.cmd` shim starts cannot outlive the timeout.
   - If a run succeeds but its reply cannot be posted (or the original cannot be archived), returns the response with `post_error` and exits `8` rather than losing it.
   - `--approved` has no `--force` alias, and model IDs may not start with `-`.
+  - `codex exec` runs with `--skip-git-repo-check` in read-only mode only, so a read-only run works outside a Git repository; `workspace-write` keeps Codex's check.
+  - The Codex policy cites only sources checked against the `openai/codex` repository and says plainly that OpenAI does not explicitly address third-party tools under a ChatGPT plan.
 - **Project promise relaxed**: `a-mail` is now "passive by default" rather than "strictly passive"; `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `SKILL.md` describe the opt-in exception.
 
 ### Fixed

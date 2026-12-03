@@ -3492,6 +3492,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertEqual(x_cap["argv"][0], "exec")
         self.assertIn("--sandbox", x_cap["argv"])
         self.assertEqual(x_cap["argv"][x_cap["argv"].index("--sandbox") + 1], "read-only")
+        self.assertIn("--skip-git-repo-check", x_cap["argv"])
         self.assertEqual(x_cap["argv"][-1], "-")
         self.assertNotIn("danger-full-access", " ".join(x_cap["argv"]))
         self.assertIn("Inspect parser.py", x_cap["stdin"])
@@ -3759,6 +3760,13 @@ sys.exit(1)
         with self.assertRaises(amail_mod.AmailError):
             amail_mod._validate_subagent_model("-x")
         self.assertEqual(amail_mod._validate_subagent_model("gpt-5.1-codex"), "gpt-5.1-codex")
+
+    def test_codex_skips_git_repo_check_only_when_read_only(self) -> None:
+        amail_mod = self._load_amail_module()
+        ro = amail_mod._build_subagent_command("codex", "codex", timeout=60, read_only=True, effective_model=None)
+        rw = amail_mod._build_subagent_command("codex", "codex", timeout=60, read_only=False, effective_model=None)
+        self.assertEqual(ro, ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-"])
+        self.assertEqual(rw, ["codex", "exec", "--sandbox", "workspace-write", "--json", "-"])
 
     def test_invoke_approved_has_no_force_alias(self) -> None:
         self.run_amail("init")

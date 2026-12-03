@@ -218,11 +218,12 @@ SUBAGENT_HARNESS_POLICIES: Dict[str, Dict[str, str]] = {
         "bin_key": "codex_bin",
         "model_key": "codex_model",
         "reply_sender": "cli.codex",
-        "citation": "https://learn.chatgpt.com/docs/non-interactive-mode",
+        "citation": "https://developers.openai.com/codex/noninteractive",
         "reason": (
-            "Permitted under OpenAI Codex non-interactive mode documentation ('codex exec') "
-            "and OpenAI Codex CLI Discussion #8338 for individual local workflows under your "
-            "own ChatGPT subscription or API key (toggleable via subagent.allow_codex)."
+            "OpenAI documents 'codex exec' as Codex's non-interactive mode for automating workflows; "
+            "it reuses the CLI's existing login (ChatGPT plan or API key). OpenAI does not explicitly "
+            "address third-party tools under a ChatGPT plan; use CODEX_API_KEY for no ambiguity "
+            "(toggleable via subagent.allow_codex)."
         ),
     },
 }
@@ -2131,8 +2132,12 @@ def _build_subagent_command(
             "exec",
             "--sandbox",
             sandbox_mode,
-            "--json",
         ]
+        if read_only:
+            # Codex refuses to run outside a Git repo "to avoid destructive changes"; a read-only
+            # sandbox cannot change anything, so skip that check there (keep it for workspace-write).
+            cmd.append("--skip-git-repo-check")
+        cmd.append("--json")
         if effective_model:
             cmd.extend(["--model", effective_model])
         # '-' reads the full scoped prompt from stdin and closes on EOF (never hangs, no argv injection).
