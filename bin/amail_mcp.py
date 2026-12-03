@@ -768,6 +768,18 @@ def _int_or_none(core: Any, val: Any, field: str) -> Optional[int]:
         raise core.AmailError(f"Invalid integer for {field!r}: {val!r}.") from exc
 
 
+# Tools that change the bus, refused inside a read-only subagent (see `_check_read_only_session`).
+READ_ONLY_REFUSED_TOOLS: Dict[str, str] = {
+    "amail_send": "send mail",
+    "amail_invoke": "invoke a subagent",
+    "amail_reply": "reply",
+    "amail_move": "move a message",
+    "amail_close": "close a message",
+    "amail_retract": "retract a message",
+    "amail_reject": "reject a message",
+}
+
+
 def _dispatch_tool(
     core: Any,
     home: Path,
@@ -777,6 +789,13 @@ def _dispatch_tool(
 ) -> Dict[str, Any]:
     sess_id = identity or SessionIdentity()
     cwd_arg = _str_or_none(arguments.get("cwd"))
+
+    # Parity with the CLI: inside a read-only subagent (AMAIL_READ_ONLY), the bus is read-only.
+    refused = READ_ONLY_REFUSED_TOOLS.get(name)
+    if refused is None and name == "amail_invocation" and bool(arguments.get("stop", False)):
+        refused = "stop a subagent run"
+    if refused:
+        core._check_read_only_session(refused)
 
     if name == "amail_whoami":
         return sess_id.resolve(

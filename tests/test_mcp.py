@@ -1073,6 +1073,56 @@ sys.exit(1)
         too_long = self.rpc("tools/call", {"name": "amail_wait", "arguments": {"target": sent["id"], "timeout_ms": -1}})
         self.assertTrue(too_long["result"].get("isError"))
 
+    def test_read_only_subagent_session_refuses_bus_changes(self) -> None:
+        # Parity with the CLI: an `amail mcp` started inside a read-only subagent serves reads only.
+        sent = self.call_tool(
+            "amail_send",
+            {"from": "cli.codex/ro", "to": "claude/ro", "subject": "Keep me", "body": "Still here."},
+        )
+        env = dict(self.env, AMAIL_READ_ONLY="1")
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def call(req_id: int, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                req = {"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())["result"]
+
+            listed = call(1, "amail_list", {"agent": "claude"})
+            self.assertFalse(listed.get("isError"), listed)
+            for req_id, (name, arguments) in enumerate(
+                [
+                    ("amail_send", {"from": "cli.codex/ro", "to": "claude/ro", "subject": "X", "body": "Y"}),
+                    ("amail_reply", {"target": sent["id"], "from": "cli.claude/ro", "body": "Y"}),
+                    ("amail_move", {"target": sent["id"], "to_state": "archive"}),
+                    ("amail_close", {"target": sent["id"]}),
+                    ("amail_invoke", {"target": sent["id"], "from": "cli.codex/ro"}),
+                    ("amail_invocation", {"target": sent["id"], "stop": True}),
+                ],
+                start=2,
+            ):
+                result = call(req_id, name, arguments)
+                self.assertTrue(result.get("isError"), f"{name}: {result}")
+                self.assertIn("read-only a-mail subagent", result["content"][0]["text"], name)
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
+        self.assertTrue(Path(sent["path"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

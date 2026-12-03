@@ -3273,6 +3273,7 @@ Path({str(agy_capture)!r}).write_text(
         "raw_stdin": RAW_STDIN,
         "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
         "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
     }}),
     encoding="utf-8",
 )
@@ -3299,6 +3300,7 @@ Path({str(claude_capture)!r}).write_text(
         "stdin": stdin_text,
         "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
         "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
     }}),
     encoding="utf-8",
 )
@@ -3329,6 +3331,7 @@ Path({str(codex_capture)!r}).write_text(
         "stdin": stdin_text,
         "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
         "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+        "AMAIL_READ_ONLY": os.environ.get("AMAIL_READ_ONLY"),
     }}),
     encoding="utf-8",
 )
@@ -3403,6 +3406,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertNotIn("--dangerously-skip-permissions", argv)
         self.assertEqual(captured["AMAIL_NO_INVOKE"], "1")
         self.assertEqual(captured["AMAIL_SUBAGENT_DEPTH"], "1")
+        self.assertEqual(captured["AMAIL_READ_ONLY"], "1")
 
         # Verify reply landed in cli.claude/my-repo inbox with Coda telemetry & original archived
         reply_read = json.loads(self.run_amail("read", inv["reply"]["id"], "--json").stdout)
@@ -3443,6 +3447,10 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertIn("--permission-mode", c_cap["argv"])
         self.assertEqual(c_cap["argv"][c_cap["argv"].index("--permission-mode") + 1], "plan")
         self.assertNotIn("--dangerously-skip-permissions", c_cap["argv"])
+        # No MCP servers: no --mcp-config is given, so --strict-mcp-config loads none of the user's.
+        self.assertIn("--strict-mcp-config", c_cap["argv"])
+        self.assertNotIn("--mcp-config", c_cap["argv"])
+        self.assertEqual(c_cap["AMAIL_READ_ONLY"], "1")
         self.assertNotIn("schema.sql", " ".join(c_cap["argv"]))
         self.assertIn("Check /abs/path/schema.sql.", c_cap["stdin"])
         c_reply = json.loads(self.run_amail("read", claude_inv["reply"]["id"], "--json").stdout)
@@ -4154,6 +4162,42 @@ emit({"status": "SUCCESS", "response": "too late"})
         self.assertEqual(no_invoke.returncode, 1)
         self.assertIn("--background only applies with --invoke", no_invoke.stderr)
         self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 2)
+
+    def test_read_only_subagent_session_cannot_change_the_bus(self) -> None:
+        # A read-only subagent inherits AMAIL_READ_ONLY=1, and so does any `amail` it starts (a shell
+        # command, or the user's own `amail mcp`). Reads still work; every bus or config change is refused.
+        self.run_amail("init")
+        sent = json.loads(
+            self.run_amail(
+                "send", "--from", "cli.codex/ro", "--to", "claude/ro", "--subject", "Keep me",
+                "--body", "Still here.", "--json",
+            ).stdout
+        )
+        self.env["AMAIL_READ_ONLY"] = "1"
+        try:
+            listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
+            self.assertEqual([m["id"] for m in listed], [sent["id"]])
+            self.assertIn("Still here.", self.run_amail("read", sent["id"]).stdout)
+            self.run_amail("config", "get", "subagent.enabled")
+            refused = [
+                ("send", "--from", "cli.codex/ro", "--to", "claude/ro", "--subject", "X", "--body", "Y"),
+                ("reply", sent["id"], "--from", "cli.claude/ro", "--body", "Y"),
+                ("move", sent["id"], "archive"),
+                ("close", sent["id"]),
+                ("invoke", sent["id"], "--from", "cli.codex/ro"),
+                ("invocation", sent["id"], "--stop"),
+                ("config", "set", "subagent.enabled", "true"),
+                ("aliases", "set", "ro-alias", "claude"),
+                ("node", "set", "ro-node"),
+            ]
+            for argv in refused:
+                proc = self.run_amail(*argv, expect_ok=False)
+                self.assertEqual(proc.returncode, 1, f"{argv}: {proc.stderr}")
+                self.assertIn("read-only a-mail subagent", proc.stderr, argv)
+        finally:
+            self.env.pop("AMAIL_READ_ONLY", None)
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertNotIn("ro-alias", self.run_amail("aliases").stdout)
 
 
 if __name__ == "__main__":

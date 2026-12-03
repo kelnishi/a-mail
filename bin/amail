@@ -2165,6 +2165,26 @@ def _check_subagent_recursion_guard() -> int:
     return depth
 
 
+# Set in the environment of a read-only subagent. The runner and anything it starts (shell
+# commands, the user's own MCP servers, including an `amail mcp`) inherit it, so a-mail itself
+# refuses to change the bus there. A runner can call MCP tools the user pre-approved in its
+# own settings, and agy has no flag that turns those servers off.
+SUBAGENT_READ_ONLY_ENV = "AMAIL_READ_ONLY"
+
+
+def _read_only_session() -> bool:
+    return os.environ.get(SUBAGENT_READ_ONLY_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _check_read_only_session(action: str) -> None:
+    """Refuse a bus-changing action inside a read-only subagent."""
+    if _read_only_session():
+        raise AmailError(
+            f"Refusing to {action}: this session is a read-only a-mail subagent "
+            f"({SUBAGENT_READ_ONLY_ENV} is set). The a-mail process that started it posts its reply."
+        )
+
+
 def _resolve_subagent_binary(raw_bin: str, policy: Dict[str, str]) -> str:
     """Locate the official CLI executable for a permitted subagent harness."""
     display = policy["display_name"]
@@ -2269,6 +2289,9 @@ def _build_subagent_command(
             "--output-format",
             "json",
         ]
+        # No --mcp-config is given, so this loads no MCP servers: the user's own (an `amail mcp`,
+        # tool servers with pre-approved write tools) would otherwise start inside the subagent.
+        cmd.append("--strict-mcp-config")
         if read_only:
             cmd.extend(["--permission-mode", "plan"])
         if effective_model:
@@ -3252,6 +3275,10 @@ def _execute_invocation(home: Path, job: Dict[str, Any], *, emit_warnings: bool 
     child_env = os.environ.copy()
     child_env["AMAIL_NO_INVOKE"] = "1"
     child_env["AMAIL_SUBAGENT_DEPTH"] = str(int(job.get("depth") or 0) + 1)
+    if job.get("read_only", True):
+        child_env[SUBAGENT_READ_ONLY_ENV] = "1"
+    else:
+        child_env.pop(SUBAGENT_READ_ONLY_ENV, None)
 
     def _record_runner_pid(pid: int) -> None:
         job["runner_pid"] = pid
@@ -6427,6 +6454,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
+    """Name the bus or config change a CLI command would make, or None for a read."""
+    func = getattr(args, "func", None)
+    writes = {
+        cmd_init: "initialize the a-mail home",
+        cmd_send: "send mail",
+        cmd_invoke: "invoke a subagent",
+        cmd_reply: "reply",
+        cmd_reject: "reject a message",
+        cmd_move: "move a message",
+        cmd_close: "close a message",
+        cmd_retract: "retract a message",
+        cmd_receive: "receive mail",
+    }
+    if func in writes:
+        return writes[func]
+    if func is cmd_invocation and getattr(args, "stop", False):
+        return "stop a subagent run"
+    if func is cmd_config and getattr(args, "config_cmd", None) in ("set", "reset"):
+        return "change config"
+    if func is cmd_aliases and getattr(args, "aliases_cmd", None) in ("set", "rm"):
+        return "change aliases"
+    if func is cmd_node and getattr(args, "node_cmd", None) == "set":
+        return "change the node name"
+    return None
+
+
 def _worker_argv(argv: List[str]) -> Optional[Tuple[Optional[str], str]]:
     """Match the hidden `[--home H] _invoke-worker <id>` form used for background runs."""
     if len(argv) == 2 and argv[0] == "_invoke-worker":
@@ -6450,6 +6504,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        refused = _read_only_refused_action(args)
+        if refused:
+            _check_read_only_session(refused)
         return args.func(args)
     except AmailTooLargeError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
