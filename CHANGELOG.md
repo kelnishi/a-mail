@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`install.sh` and `uninstall.sh` on Windows (Git Bash)**:
+  - Python is found through `py -3` or `python` when there is no `python3` (and a Store `python3` stub is passed over); the installer says so when none is 3.9 or newer, where it used to exit silently.
+  - The launcher no longer calls `os.fchmod`, which Windows lacks before Python 3.13, and an `amail.cmd` is written beside the sh launcher for `cmd.exe` and PowerShell.
+  - Paths written into hooks, MCP entries and launchers are Windows paths (`C:/...`), found with Git Bash's own `pwd -W` rather than a `cygpath` that may come earlier on `PATH`.
+  - The Claude Code and Antigravity MCP entries name Python and the CLI script (new `amail_json_cfg.py set-mcp --script`), since a Windows harness cannot start the sh launcher.
+  - `SKILL.md` is linked with a native symbolic link where Windows allows one and copied otherwise; a current copy is left alone on a second run, and `uninstall.sh` removes copies as well as links.
+  - `.gitattributes` keeps the shell scripts and Python entry points in LF, so a checkout with `core.autocrlf` still runs.
+- Tests: `tests/test_install_windows.sh` (Windows, Git Bash; to be added to CI on `windows-latest`) and `tests/test_json_cfg.py`.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added / Changed

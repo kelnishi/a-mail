@@ -1,0 +1,6 @@
+# The installer, its tests and the CLI are run by bash or as scripts: they keep LF line endings even on a
+# Windows checkout with core.autocrlf on, where bash would otherwise fail on the carriage returns.
+*.sh text eol=lf
+bin/amail text eol=lf
+bin/*.py text eol=lf
+tests/*.py text eol=lf

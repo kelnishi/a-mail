@@ -129,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     p_set_mcp.add_argument("amail_cmd")
     p_set_mcp.add_argument("agent")
     p_set_mcp.add_argument("--stdio-type", action="store_true")
+    p_set_mcp.add_argument(
+        "--script",
+        help="Run amail_cmd (an interpreter) with this CLI script before 'mcp'; for harnesses on Windows, which start a program and not a sh launcher.",
+    )
 
     p_unset_mcp = sub.add_parser("unset-mcp")
     p_unset_mcp.add_argument("path")
@@ -228,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "set-mcp":
         entry: Dict[str, Any] = {
             "command": args.amail_cmd,
-            "args": ["mcp"],
+            "args": [args.script, "mcp"] if args.script else ["mcp"],
             "env": {"AMAIL_DEFAULT_AGENT": args.agent},
         }
         if args.stdio_type:

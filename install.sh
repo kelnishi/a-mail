@@ -126,10 +126,50 @@ resolve_python_bin() {
       return 0
     fi
   done
-  command -v python3
+  # Any python3 on PATH, if it is 3.9 or newer.
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  # Windows (Git Bash) has no python3: the py launcher, then python, each resolved to the interpreter itself.
+  # (A fresh Windows has a python3 that only opens the Store; the version check above passes over it.)
+  local launcher
+  for launcher in "py -3" "python"; do
+    # shellcheck disable=SC2086
+    if command -v ${launcher%% *} >/dev/null 2>&1 && $launcher -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      # shellcheck disable=SC2086
+      $launcher -c 'import sys; print(sys.executable)' | tr -d '\r'
+      return 0
+    fi
+  done
+  return 1
 }
 
-PYTHON_BIN="$(resolve_python_bin)"
+if ! PYTHON_BIN="$(resolve_python_bin)" || [[ -z "$PYTHON_BIN" ]]; then
+  echo "install.sh: Python 3.9 or newer was not found (tried python3, py -3 and python)." >&2
+  exit 1
+fi
+
+# Windows under Git Bash (or MSYS2/Cygwin): native programs, and the configs they read, need Windows paths.
+IS_WINDOWS=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+# A path as a native program reads it: C:/Users/... on Windows, unchanged elsewhere. Git Bash's own `pwd -W`
+# first: a cygpath that comes earlier on PATH (Anaconda ships one) can map /tmp and /usr somewhere else.
+native_path() {
+  if [[ "$IS_WINDOWS" -ne 1 ]]; then
+    printf '%s\n' "$1"
+    return 0
+  fi
+  local dir
+  if dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -W 2>/dev/null)"; then
+    printf '%s/%s\n' "${dir%/}" "$(basename "$1")"
+  else
+    cygpath -m "$1"
+  fi
+}
 
 write_amail_launcher() {
   local dst="$1"
@@ -147,23 +187,34 @@ from pathlib import Path
 dst = Path(sys.argv[1])
 py_bin = sys.argv[2]
 script_src = sys.argv[3]
-body = f"#!/bin/sh\nexec {shlex.quote(py_bin)} {shlex.quote(script_src)} \"$@\"\n"
-fd, tmp_name = tempfile.mkstemp(prefix=".amail-launcher-", dir=str(dst.parent))
-tmp_path = Path(tmp_name)
-try:
-    os.fchmod(fd, 0o755)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(body)
-        fh.flush()
-        os.fsync(fh.fileno())
-    # Atomic rename replaces any previous symlink without dereferencing it.
-    os.replace(tmp_path, dst)
-except Exception:
-    if tmp_path.exists():
-        tmp_path.unlink()
-    raise
+
+def write(path, body, newline):
+    fd, tmp_name = tempfile.mkstemp(prefix=".amail-launcher-", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        # os.fchmod is not on Windows before Python 3.13, where the mode means nothing anyway.
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o755)
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Atomic rename replaces any previous symlink without dereferencing it.
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+write(dst, f"#!/bin/sh\nexec {shlex.quote(py_bin)} {shlex.quote(script_src)} \"$@\"\n", "\n")
+if os.name == "nt":
+    # cmd.exe and PowerShell run amail.cmd; a command naming the launcher without an extension finds it too.
+    write(dst.with_name(dst.name + ".cmd"), f'@"{Path(py_bin)}" "{Path(script_src)}" %*\r\n', "")
 PYEOF
   echo "  [launcher] $dst -> $py_bin $script_src"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    echo "  [launcher] $dst.cmd -> $py_bin $script_src"
+  fi
 }
 
 link_file() {
@@ -180,9 +231,27 @@ link_file() {
       return 0
     fi
   elif [[ -e "$dst" ]]; then
+    # On Windows a copy may stand where a link could not be made; one that matches is current.
+    if [[ "$IS_WINDOWS" -eq 1 ]] && cmp -s "$src" "$dst"; then
+      echo "  [ok] copy is current: $dst"
+      return 0
+    fi
     local backup="${dst}.bak.$(date +%Y%m%d%H%M%S)"
     echo "  [backup] existing file moved to $backup"
     run_cmd mv "$dst" "$backup"
+  fi
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    # Git Bash's ln -s copies unless asked for a native link, and Windows makes one only with Developer Mode
+    # on or as an administrator. Without either, a copy is installed, and is brought up to date by re-running.
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] ln -sfn $src $dst (or a copy, if Windows refuses the link)"
+    elif MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -sfn "$src" "$dst" 2>/dev/null; then
+      echo "  [linked] $dst -> $src"
+    else
+      cp -f "$src" "$dst"
+      echo "  [copied] $dst <- $src (Windows refused a symbolic link: turn on Developer Mode for a link, or re-run install.sh after updating a-mail)"
+    fi
+    return 0
   fi
   run_cmd ln -sfn "$src" "$dst"
   echo "  [linked] $dst -> $src"
@@ -217,7 +286,7 @@ fi
 
 # 3. Install fast direct-Python CLI launcher and link notifier into ~/.a-mail/bin/
 echo "==> Installing helper scripts into $AMAIL_HOME/bin/"
-write_amail_launcher "$AMAIL_HOME/bin/amail" "$PYTHON_BIN" "$REPO_DIR/bin/amail"
+write_amail_launcher "$AMAIL_HOME/bin/amail" "$(native_path "$PYTHON_BIN")" "$(native_path "$REPO_DIR/bin/amail")"
 link_file "$REPO_DIR/bin/amail-notify.sh" "$AMAIL_HOME/bin/amail-notify.sh"
 
 # 4. Symlink SKILL.md into installed harness skill directories
@@ -257,7 +326,8 @@ fi
 # 4b. Configure Tier 2 SessionStart lifecycle hooks (passive, header-only unread pokes)
 if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
   echo "==> Configuring Tier 2 SessionStart hooks (passive unread-mail poke)"
-  AMAIL_CMD="$AMAIL_HOME/bin/amail"
+  # On Windows, C:/... runs under Git Bash (the sh launcher) and under cmd.exe (amail.cmd, found by PATHEXT).
+  AMAIL_CMD="$(native_path "$AMAIL_HOME/bin/amail")"
 
   if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.gemini/config" ]]; then
     AGY_HOOKS="$HOME/.gemini/config/hooks.json"
@@ -284,13 +354,20 @@ fi
 if [[ "$INSTALL_MCP" -eq 1 ]]; then
   echo "==> Configuring a-mail stdio MCP server"
   AMAIL_CMD="$AMAIL_HOME/bin/amail"
+  MCP_SCRIPT_ARGS=()
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    # A Windows harness starts an MCP server as a program, which the sh launcher is not:
+    # the server is Python itself, given the CLI script.
+    AMAIL_CMD="$(native_path "$PYTHON_BIN")"
+    MCP_SCRIPT_ARGS=(--script "$(native_path "$REPO_DIR/bin/amail")")
+  fi
 
   if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.gemini/config" ]]; then
     AGY_MCP="$HOME/.gemini/config/mcp_config.json"
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail MCP server into $AGY_MCP"
     else
-      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$AGY_MCP" "$AMAIL_CMD" antigravity
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$AGY_MCP" "$AMAIL_CMD" antigravity ${MCP_SCRIPT_ARGS[@]+"${MCP_SCRIPT_ARGS[@]}"}
       echo "  [configured] Antigravity MCP server in $AGY_MCP"
     fi
   fi
@@ -300,7 +377,7 @@ if [[ "$INSTALL_MCP" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  [dry-run] merge a-mail MCP server into $CLAUDE_JSON"
     else
-      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$CLAUDE_JSON" "$AMAIL_CMD" claude --stdio-type
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$CLAUDE_JSON" "$AMAIL_CMD" claude --stdio-type ${MCP_SCRIPT_ARGS[@]+"${MCP_SCRIPT_ARGS[@]}"}
       echo "  [configured] Claude Code MCP server in $CLAUDE_JSON"
     fi
   fi
