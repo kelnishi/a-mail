@@ -25,7 +25,7 @@ Stop copy-pasting prompts and juggling handoff files between AI coding apps. Sen
 - **Python 3.9+** (standard library only — zero third-party runtime dependencies)
 - **macOS, Linux, or Windows**:
   - **CLI (`bin/amail`)**, **stdio MCP server (`amail mcp`)**, **`amail receive`**, and **`SKILL.md`** work across **macOS, Linux, and Windows** (default bus at `~/.a-mail/`, i.e. `%USERPROFILE%\.a-mail\` on Windows; leading UTF-8 BOMs written by PowerShell/Windows editors are stripped automatically).
-  - **`install.sh`** and Tier 2 `SessionStart` hooks are provided for **macOS and Linux**.
+  - **`install.sh`**, its Tier 2 `SessionStart` hooks and MCP registration work on **macOS and Linux**, and on **Windows from Git Bash** (see [Installing on Windows](#installing-on-windows)).
   - Passive desktop notifications (`launchd` `WatchPaths` / `osascript`) are **macOS-only** and harmlessly skipped/absent on Linux and Windows.
 
 ---
@@ -73,6 +73,17 @@ Run the installer:
 ```bash
 ./install.sh
 ```
+
+### Installing on Windows
+
+Run the same installer from **Git Bash** (it comes with Git for Windows); PowerShell and `cmd.exe` cannot run it. On Windows it:
+
+- finds Python through the `py` launcher or `python` when there is no `python3`, and needs 3.9 or newer;
+- writes two launchers in `~/.a-mail/bin/`: `amail` for Git Bash and `amail.cmd` for `cmd.exe` and PowerShell, so the `SessionStart` hook runs whichever shell the harness uses;
+- registers the MCP server as Python with the CLI script (`python …/bin/amail mcp`), since a Windows harness starts a program and not a shell script;
+- links `SKILL.md` with a native symbolic link where Windows allows one (Developer Mode on, or an administrator shell), and otherwise copies it: re-run `./install.sh` after updating a-mail to refresh a copy. `uninstall.sh` removes a copy as it does a link.
+
+The notifier is macOS-only and is skipped. If Git converted line endings on checkout (`core.autocrlf`), `.gitattributes` keeps the scripts in LF so bash can run them; on a checkout made before that, run `git rm --cached -r . && git reset --hard` once.
 
 ### What `install.sh` Touches in Your Home Directory
 

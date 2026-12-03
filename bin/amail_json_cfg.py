@@ -14,11 +14,33 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict
+
+_CLAUDE_HOOK_RE = re.compile(r'amail(?:\.cmd)?["\']?\s+hook-check\s+claude\b')
+
+
+def _format_hook_cmd(amail_cmd: str, *hook_args: str) -> str:
+    """Format a SessionStart hook command, quoting amail_cmd when needed.
+
+    Windows paths (e.g. C:/... or C:\\...) must be double-quoted so cmd.exe
+    does not split on '/' switches and resolves amail.cmd via PATHEXT; any path
+    containing whitespace must also be quoted for both cmd.exe and POSIX sh.
+    """
+    needs_quotes = (
+        any(ch.isspace() for ch in amail_cmd)
+        or "\\" in amail_cmd
+        or (len(amail_cmd) >= 2 and amail_cmd[1] == ":" and amail_cmd[0].isalpha())
+    )
+    if needs_quotes and not (len(amail_cmd) >= 2 and amail_cmd[0] == '"' and amail_cmd[-1] == '"'):
+        exe = f'"{amail_cmd}"'
+    else:
+        exe = amail_cmd
+    return " ".join([exe, *hook_args])
 
 
 def _create_one_time_backup(target: Path, raw_bytes: bytes) -> None:
@@ -129,6 +151,10 @@ def main(argv: list[str] | None = None) -> int:
     p_set_mcp.add_argument("amail_cmd")
     p_set_mcp.add_argument("agent")
     p_set_mcp.add_argument("--stdio-type", action="store_true")
+    p_set_mcp.add_argument(
+        "--script",
+        help="Run amail_cmd (an interpreter) with this CLI script before 'mcp'; for harnesses on Windows, which start a program and not a sh launcher.",
+    )
 
     p_unset_mcp = sub.add_parser("unset-mcp")
     p_unset_mcp.add_argument("path")
@@ -137,12 +163,14 @@ def main(argv: list[str] | None = None) -> int:
     target = Path(args.path).expanduser()
 
     if args.action == "set-agy-hook":
+        target_cmd = _format_hook_cmd(args.amail_cmd, "hook-check", "antigravity", "--format", "antigravity")
+
         def mutate(data: Dict[str, Any]) -> bool:
             desired = {
                 "SessionStart": [
                     {
                         "type": "command",
-                        "command": f"{args.amail_cmd} hook-check antigravity --format antigravity",
+                        "command": target_cmd,
                         "timeout": 5,
                     }
                 ]
@@ -167,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action == "set-claude-hook":
-        target_cmd = f"{args.amail_cmd} hook-check claude --format claude"
+        target_cmd = _format_hook_cmd(args.amail_cmd, "hook-check", "claude", "--format", "claude")
 
         def mutate(data: Dict[str, Any]) -> bool:
             hooks = data.setdefault("hooks", {})
@@ -175,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
             for entry in session_start:
                 for h in entry.get("hooks", []):
                     cmd = str(h.get("command", ""))
-                    if "amail hook-check claude" in cmd:
+                    if _CLAUDE_HOOK_RE.search(cmd):
                         if cmd == target_cmd:
                             return False
                         h["command"] = target_cmd
@@ -206,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
                 sub_hooks = [
                     h
                     for h in entry.get("hooks", [])
-                    if "amail hook-check claude" not in str(h.get("command", ""))
+                    if not _CLAUDE_HOOK_RE.search(str(h.get("command", "")))
                 ]
                 if len(sub_hooks) != len(entry.get("hooks", [])):
                     removed = True
@@ -228,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "set-mcp":
         entry: Dict[str, Any] = {
             "command": args.amail_cmd,
-            "args": ["mcp"],
+            "args": [args.script, "mcp"] if args.script else ["mcp"],
             "env": {"AMAIL_DEFAULT_AGENT": args.agent},
         }
         if args.stdio_type:

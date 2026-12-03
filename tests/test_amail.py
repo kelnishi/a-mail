@@ -2653,6 +2653,17 @@ class TestAmailCLI(unittest.TestCase):
         wait_by_tid = json.loads(self.run_amail("wait", sent["thread_id"], "--timeout", "0", "--json").stdout)
         self.assertEqual(wait_by_tid["event"], "closed")
 
+        # Concurrent close TOCTOU window: same message ID briefly present in both inbox/ and archive/
+        archived_copy = Path(closed["path"])
+        duplicate_inbox = self.home / "inbox" / "claude" / archived_copy.name
+        duplicate_inbox.write_bytes(archived_copy.read_bytes())
+        try:
+            wait_in_transit = json.loads(self.run_amail("wait", sent["id"], "--timeout", "0", "--json").stdout)
+            self.assertEqual(wait_in_transit["event"], "closed")
+            self.assertEqual(wait_in_transit["status"], "completed")
+        finally:
+            duplicate_inbox.unlink(missing_ok=True)
+
         # 4. Background `amail wait` wakes on reply with header-only payload (never leaks untrusted body)
         ask = json.loads(
             self.run_amail(
