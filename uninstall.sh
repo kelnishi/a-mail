@@ -24,6 +24,11 @@ for arg in "$@"; do
   esac
 done
 
+IS_WINDOWS=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
 resolve_python_bin() {
   local candidate
   for candidate in \
@@ -38,7 +43,11 @@ resolve_python_bin() {
     fi
   done
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
-    command -v python3
+    if [[ "$IS_WINDOWS" -eq 1 ]]; then
+      python3 -c 'import sys; print(sys.executable)' | tr -d '\r'
+    else
+      command -v python3
+    fi
     return 0
   fi
   # Windows (Git Bash): the py launcher, then python, as install.sh finds them.
@@ -73,10 +82,18 @@ for skill_link in \
   "$HOME/.claude/skills/a-mail/SKILL.md" \
   "$HOME/.codex/skills/a-mail/SKILL.md"
 do
-  # On Windows install.sh may have placed a copy where it could not make a link; a copy of this SKILL.md is ours.
-  if [[ -L "$skill_link" ]] || { [[ -f "$skill_link" ]] && cmp -s "$REPO_DIR/SKILL.md" "$skill_link"; }; then
-    rm -f "$skill_link"
-    rmdir "$(dirname "$skill_link")" 2>/dev/null || true
+  skill_dir="$(dirname "$skill_link")"
+  copy_marker="$skill_dir/.SKILL.md.a-mail-copy"
+  # On Windows install.sh may have placed a copy where it could not make a link; remove both current and stale managed copies.
+  if [[ -L "$skill_link" ]] || {
+    [[ -f "$skill_link" ]] && {
+      [[ -f "$copy_marker" ]] \
+        || cmp -s "$REPO_DIR/SKILL.md" "$skill_link" \
+        || awk 'NR<=5 { sub(/\r$/, ""); if ($0 == "name: a-mail") found=1 } END { exit(found ? 0 : 1) }' "$skill_link"
+    }
+  }; then
+    rm -f "$skill_link" "$copy_marker"
+    rmdir "$skill_dir" 2>/dev/null || true
     echo "[removed] $skill_link"
   fi
 done

@@ -48,5 +48,79 @@ class SetMcpTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
 
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.claude_settings = Path(self.tmp.name) / "settings.json"
+        self.agy_hooks = Path(self.tmp.name) / "hooks.json"
+        self.claude_settings.write_text(
+            json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo existing"}]}]}}),
+            encoding="utf-8",
+        )
+        self.agy_hooks.write_text(json.dumps({"existing": {"Stop": []}}), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def claude_cmds(self):
+        data = json.loads(self.claude_settings.read_text(encoding="utf-8"))
+        return [h["command"] for e in data.get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])]
+
+    def test_unix_hook_stays_unquoted_when_no_spaces(self):
+        amail_json_cfg.main(["set-claude-hook", str(self.claude_settings), "/home/u/.a-mail/bin/amail"])
+        self.assertIn("/home/u/.a-mail/bin/amail hook-check claude --format claude", self.claude_cmds())
+        amail_json_cfg.main(["unset-claude-hook", str(self.claude_settings)])
+        self.assertEqual(self.claude_cmds(), ["echo existing"])
+
+    def test_windows_and_space_paths_are_quoted_and_unset_cleanly(self):
+        for cmd_path in (
+            "C:/Users/alice/.a-mail/bin/amail",
+            "C:/Users/Jane Doe/.a-mail/bin/amail",
+            "/Users/Jane Doe/.a-mail/bin/amail",
+        ):
+            with self.subTest(cmd_path=cmd_path):
+                amail_json_cfg.main(["set-claude-hook", str(self.claude_settings), cmd_path])
+                expected_claude = f'"{cmd_path}" hook-check claude --format claude'
+                self.assertEqual(self.claude_cmds(), ["echo existing", expected_claude])
+
+                # Idempotent on re-run
+                before = self.claude_settings.read_bytes()
+                amail_json_cfg.main(["set-claude-hook", str(self.claude_settings), cmd_path])
+                self.assertEqual(self.claude_settings.read_bytes(), before)
+
+                amail_json_cfg.main(["set-agy-hook", str(self.agy_hooks), cmd_path])
+                agy = json.loads(self.agy_hooks.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    agy["a-mail-inbox"]["SessionStart"][0]["command"],
+                    f'"{cmd_path}" hook-check antigravity --format antigravity',
+                )
+
+                amail_json_cfg.main(["unset-claude-hook", str(self.claude_settings)])
+                self.assertEqual(self.claude_cmds(), ["echo existing"])
+                amail_json_cfg.main(["unset-agy-hook", str(self.agy_hooks)])
+                agy = json.loads(self.agy_hooks.read_text(encoding="utf-8"))
+                self.assertNotIn("a-mail-inbox", agy)
+                self.assertIn("existing", agy)
+
+    def test_set_claude_hook_upgrades_legacy_unquoted_windows_entry(self):
+        self.claude_settings.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [
+                            {"hooks": [{"type": "command", "command": "C:/Users/alice/.a-mail/bin/amail hook-check claude --format claude"}]}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        amail_json_cfg.main(["set-claude-hook", str(self.claude_settings), "C:/Users/alice/.a-mail/bin/amail"])
+        self.assertEqual(
+            self.claude_cmds(),
+            ['"C:/Users/alice/.a-mail/bin/amail" hook-check claude --format claude'],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

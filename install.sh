@@ -113,6 +113,12 @@ run_cmd() {
   fi
 }
 
+# Windows under Git Bash (or MSYS2/Cygwin): native programs, and the configs they read, need Windows paths.
+IS_WINDOWS=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
 resolve_python_bin() {
   local candidate
   for candidate in \
@@ -128,7 +134,11 @@ resolve_python_bin() {
   done
   # Any python3 on PATH, if it is 3.9 or newer.
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
-    command -v python3
+    if [[ "$IS_WINDOWS" -eq 1 ]]; then
+      python3 -c 'import sys; print(sys.executable)' | tr -d '\r'
+    else
+      command -v python3
+    fi
     return 0
   fi
   # Windows (Git Bash) has no python3: the py launcher, then python, each resolved to the interpreter itself.
@@ -149,12 +159,6 @@ if ! PYTHON_BIN="$(resolve_python_bin)" || [[ -z "$PYTHON_BIN" ]]; then
   echo "install.sh: Python 3.9 or newer was not found (tried python3, py -3 and python)." >&2
   exit 1
 fi
-
-# Windows under Git Bash (or MSYS2/Cygwin): native programs, and the configs they read, need Windows paths.
-IS_WINDOWS=0
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
-esac
 
 # A path as a native program reads it: C:/Users/... on Windows, unchanged elsewhere. Git Bash's own `pwd -W`
 # first: a cygpath that comes earlier on PATH (Anaconda ships one) can map /tmp and /usr somewhere else.
@@ -220,8 +224,10 @@ PYEOF
 link_file() {
   local src="$1"
   local dst="$2"
-  local dst_dir
+  local dst_dir dst_base copy_marker
   dst_dir="$(dirname "$dst")"
+  dst_base="$(basename "$dst")"
+  copy_marker="$dst_dir/.${dst_base}.a-mail-copy"
   run_cmd mkdir -p "$dst_dir"
   if [[ -L "$dst" ]]; then
     local current_target
@@ -231,14 +237,28 @@ link_file() {
       return 0
     fi
   elif [[ -e "$dst" ]]; then
-    # On Windows a copy may stand where a link could not be made; one that matches is current.
-    if [[ "$IS_WINDOWS" -eq 1 ]] && cmp -s "$src" "$dst"; then
-      echo "  [ok] copy is current: $dst"
-      return 0
+    # On Windows a copy may stand where a link could not be made; one that matches is current,
+    # and a previous a-mail-managed copy is refreshed in place rather than accumulating .bak files.
+    if [[ "$IS_WINDOWS" -eq 1 ]]; then
+      if cmp -s "$src" "$dst"; then
+        if [[ "$DRY_RUN" -eq 0 && ! -f "$copy_marker" ]]; then
+          printf '%s\n' "$src" > "$copy_marker"
+        fi
+        echo "  [ok] copy is current: $dst"
+        return 0
+      fi
+      if [[ -f "$copy_marker" ]] || { [[ "$dst_base" == "SKILL.md" ]] && awk 'NR<=5 { sub(/\r$/, ""); if ($0 == "name: a-mail") found=1 } END { exit(found ? 0 : 1) }' "$dst"; }; then
+        echo "  [refresh] updating managed copy: $dst"
+      else
+        local backup="${dst}.bak.$(date +%Y%m%d%H%M%S)"
+        echo "  [backup] existing file moved to $backup"
+        run_cmd mv "$dst" "$backup"
+      fi
+    else
+      local backup="${dst}.bak.$(date +%Y%m%d%H%M%S)"
+      echo "  [backup] existing file moved to $backup"
+      run_cmd mv "$dst" "$backup"
     fi
-    local backup="${dst}.bak.$(date +%Y%m%d%H%M%S)"
-    echo "  [backup] existing file moved to $backup"
-    run_cmd mv "$dst" "$backup"
   fi
   if [[ "$IS_WINDOWS" -eq 1 ]]; then
     # Git Bash's ln -s copies unless asked for a native link, and Windows makes one only with Developer Mode
@@ -246,9 +266,11 @@ link_file() {
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "[dry-run] ln -sfn $src $dst (or a copy, if Windows refuses the link)"
     elif MSYS=winsymlinks:nativestrict CYGWIN=winsymlinks:nativestrict ln -sfn "$src" "$dst" 2>/dev/null; then
+      rm -f "$copy_marker"
       echo "  [linked] $dst -> $src"
     else
       cp -f "$src" "$dst"
+      printf '%s\n' "$src" > "$copy_marker"
       echo "  [copied] $dst <- $src (Windows refused a symbolic link: turn on Developer Mode for a link, or re-run install.sh after updating a-mail)"
     fi
     return 0
