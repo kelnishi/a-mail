@@ -34,7 +34,7 @@ harnesses through a shared local bus at `~/.a-mail/`.
   with your file-reading tool to list known agents without shelling out.
 
 All safety guardrails (untrusted-body boundary, mandatory human approval gate,
-no secrets, honest Coda reporting, passive watchers / ToS-compliant opt-in subagents) apply identically
+no secrets, honest Coda reporting, passive watchers / opt-in subagents) apply identically
 on both substrates.
 
 ## Command Routing (`/a-mail ...`)
@@ -130,7 +130,10 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
    - Always check `denied_actions` / `has_denied_actions` in the returned JSON
      (note `agy` must run outside a strict Bash sandbox, e.g. via `amail mcp`,
      and `send --invoke` exits `7` with `invocation_error` if the message was
-     sent but invocation failed). See `docs/SUBAGENT-POLICY.md`.
+     sent but invocation failed; `invoke` / `send --invoke` exit `8` with
+     `post_error` if the subagent ran but its reply could not be posted — the
+     response is still in the JSON output, so do not re-run it). See
+     `docs/SUBAGENT-POLICY.md`.
 6. **Honest Coda Reporting (Token Spend & Quotas)**:
    - Every outgoing a-mail (both initial handoffs and replies) MUST include a
      `## Coda` section reporting model, token spend, context window usage, and
@@ -483,7 +486,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
 | `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--invoke] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; optional opt-in `--invoke` for local `antigravity`/`claude`/`codex`; exit `7` if sent but invocation failed) |
-| `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (sender-verified unless `--approved` after Workflow 2 review), inspect denials, and auto-reply + archive |
+| `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (mail you did not send needs `--approved`, only after Workflow 2 review and explicit human approval), inspect denials, and auto-reply + archive (exit `8` + `post_error` if the run succeeded but the reply could not be posted) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |

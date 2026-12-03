@@ -2,17 +2,21 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [Unreleased]
+
 ## [0.5.0] - 2026-12-03
 
 ### Added / Changed
 - **Opt-in local headless subagent invocation (`amail invoke`, `amail send --invoke`, MCP `amail_invoke` / `amail_send(invoke=true)`)**:
-  - Disabled by default (`subagent.enabled: false`) so `a-mail` remains strictly passive out of the box; passive watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) never spawn harnesses.
-  - Supports the permitted local consumer-subscription subset for all three official CLIs — **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, and **Codex (`codex exec`)** — each independently toggleable via `subagent.allow_antigravity`, `subagent.allow_claude`, and `subagent.allow_codex` (plus `subagent.timeout`, `subagent.*_bin`, and `subagent.*_model`).
+  - Disabled by default (`subagent.enabled: false`) so `a-mail` stays passive out of the box; passive watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) never spawn harnesses.
+  - Runs the official local CLIs — **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, and **Codex (`codex exec`)** — each independently toggleable via `subagent.allow_antigravity`, `subagent.allow_claude`, and `subagent.allow_codex` (plus `subagent.timeout`, `subagent.*_bin`, and `subagent.*_model`).
   - Pipes the full scoped task brief (sender `## Coda` stripped) over UTF-8 `stdin` with clean EOF while keeping `argv` strictly constant ASCII and validated flags (`--model`), preventing Windows `.cmd`/`.bat` newline truncation, BatBadBut (`CVE-2024-24576`) metacharacter injection, and the Windows 32 KiB command-line limit.
-  - Defaults to read-only execution (`codex --sandbox read-only`, `claude --permission-mode plan`, `agy` read-only prompt constraints; never passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`), inspects `denied_actions` / `permission_denials` even on `SUCCESS`, enforces recursion guards (`AMAIL_NO_INVOKE=1`, `AMAIL_SUBAGENT_DEPTH`), refuses remote `@<node>` or gateway `via` mail, restricts `invoke` to unread `inbox/` messages with sender verification / explicit human approval (`--approved` / `human_approved: true`), keeps `--no-reply` messages in `inbox/`, and surfaces sent metadata + `invocation_error` (exit code `7` on CLI) if `send --invoke` writes a message whose invocation then fails.
-  - Added [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) and README explainer with verbatim vendor quotes and primary citations for Google Antigravity, Anthropic Claude Code, and OpenAI Codex CLI.
-
-## [Unreleased]
+  - Defaults to read-only execution (`codex --sandbox read-only`, `claude --permission-mode plan`, `agy` read-only prompt constraints; never passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`), inspects `denied_actions` / `permission_denials` even on `SUCCESS`, enforces recursion guards (`AMAIL_NO_INVOKE=1`, `AMAIL_SUBAGENT_DEPTH`), refuses remote `@<node>` or gateway `via` mail, restricts `invoke` to unread `inbox/` messages and asks the calling agent to confirm human approval (`--approved` / `human_approved: true`) for mail it did not send (a guardrail for cooperating agents, not an authentication boundary: `from` is self-asserted), keeps `--no-reply` messages in `inbox/`, and surfaces sent metadata + `invocation_error` (exit code `7` on CLI) if `send --invoke` writes a message whose invocation then fails.
+  - Added [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) and a README explainer quoting the cited vendor pages for Google Antigravity, Anthropic Claude Code, and OpenAI Codex CLI.
+  - Kills the runner's whole process tree on timeout (own process group; `killpg` on POSIX, `taskkill /T /F` on Windows), so the agent that an npm launcher or `.cmd` shim starts cannot outlive the timeout.
+  - If a run succeeds but its reply cannot be posted (or the original cannot be archived), returns the response with `post_error` and exits `8` rather than losing it.
+  - `--approved` has no `--force` alias, and model IDs may not start with `-`.
+- **Project promise relaxed**: `a-mail` is now "passive by default" rather than "strictly passive"; `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `SKILL.md` describe the opt-in exception.
 
 ### Fixed
 - **`install.sh` and `uninstall.sh` on Windows (Git Bash)**:

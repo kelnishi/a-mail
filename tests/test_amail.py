@@ -3702,5 +3702,110 @@ sys.exit(1)
         self.assertIsNotNone(approved_res["reply"])
 
 
+    def _load_amail_module(self):
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("amail_under_test_subagent", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_subagent_timeout_kills_runner_process_tree(self) -> None:
+        """A timeout must kill the launcher's children too (npm launchers / .cmd shims)."""
+        import time
+
+        amail_mod = self._load_amail_module()
+        marker = Path(self._tmpdir.name) / "grandchild_survived.txt"
+        grandchild = Path(self._tmpdir.name) / "grandchild.py"
+        grandchild.write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "time.sleep(4)\n"
+            f"Path({str(marker)!r}).write_text('alive', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        launcher = Path(self._tmpdir.name) / "launcher.py"
+        launcher.write_text(
+            "import subprocess, sys, time\n"
+            "sys.stdin.read()\n"
+            f"subprocess.Popen([sys.executable, {str(grandchild)!r}])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            amail_mod._run_subagent_process(
+                [sys.executable, str(launcher)],
+                cwd=None,
+                env=os.environ.copy(),
+                input_bytes=b"brief",
+                timeout=1,
+            )
+        self.assertLess(time.monotonic() - started, 30, "timeout must not block on orphaned pipes")
+        time.sleep(6)
+        self.assertFalse(marker.exists(), "grandchild of the runner survived the timeout kill")
+
+    def test_subagent_model_id_cannot_start_with_dash(self) -> None:
+        self.run_amail("init")
+        bad = self.run_amail(
+            "config", "set", "subagent.claude_model", "--", "--dangerously-skip-permissions", expect_ok=False
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must not start with '-'", bad.stderr)
+        self.run_amail("config", "set", "subagent.claude_model", "claude-opus-4-6")
+        amail_mod = self._load_amail_module()
+        with self.assertRaises(amail_mod.AmailError):
+            amail_mod._validate_subagent_model("-x")
+        self.assertEqual(amail_mod._validate_subagent_model("gpt-5.1-codex"), "gpt-5.1-codex")
+
+    def test_invoke_approved_has_no_force_alias(self) -> None:
+        self.run_amail("init")
+        res = self.run_amail("invoke", "nothing", "--force", expect_ok=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unrecognized arguments: --force", res.stderr)
+
+    def test_invoke_keeps_response_when_reply_post_fails(self) -> None:
+        from unittest import mock
+
+        self.run_amail("init")
+        self.run_amail("config", "set", "subagent.enabled", "true")
+        mock_agy = self._write_mock_cli(
+            "agy_post_fail",
+            """import json, sys
+sys.stdin.read()
+print(json.dumps({"status": "SUCCESS", "response": "Valuable findings.", "denied_actions": []}))
+""",
+        )
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy))
+        sent = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "antigravity/my-repo",
+                "--subject",
+                "Post failure",
+                "--body",
+                "Inspect something.",
+                "--json",
+            ).stdout
+        )
+        amail_mod = self._load_amail_module()
+        with mock.patch.dict(os.environ, {"AMAIL_HOME": str(self.home)}):
+            with mock.patch.object(
+                amail_mod, "_send_core", side_effect=amail_mod.AmailError("simulated reply failure")
+            ):
+                result = amail_mod._invoke_core(self.home, sent["id"], caller="cli.claude/my-repo")
+        self.assertEqual(result["response"], "Valuable findings.")
+        self.assertIsNone(result["reply"])
+        self.assertIn("simulated reply failure", result["post_error"])
+        # The original is returned to inbox/, not stranded in processing/.
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertEqual(list((self.home / "processing").rglob("*.md")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

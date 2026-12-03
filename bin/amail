@@ -160,7 +160,8 @@ DEFAULT_SUBAGENT: Dict[str, Any] = {
 }
 
 SUBAGENT_MAX_REPLY_BYTES = 56 * 1024  # Leave headroom under MAX_MESSAGE_BYTES (64 KiB) for headers + Coda
-SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+# Model IDs may contain '-' but never start with one, so a value can never read as a CLI flag.
+SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}$")
 
 # Fixed, safe single-line ASCII instructions passed on argv (-p) while the full scoped
 # a-mail brief is piped over UTF-8 stdin. Keeping untrusted message content off argv
@@ -1965,7 +1966,8 @@ def _validate_subagent_model(model: Optional[str], field: str = "subagent_model"
     if not SUBAGENT_MODEL_RE.match(cleaned):
         raise AmailError(
             f"Invalid {field} {model!r}. "
-            "Must match ^[A-Za-z0-9._:/@-]{1,128}$ (no whitespace, newlines, or shell metacharacters)."
+            "Must be 1-128 characters of A-Z a-z 0-9 . _ : / @ - and must not start with '-' "
+            "(no whitespace, newlines, or shell metacharacters)."
         )
     return cleaned
 
@@ -2397,6 +2399,99 @@ def _truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
     return truncated, True
 
 
+def _kill_process_tree(proc: "subprocess.Popen[bytes]") -> None:
+    """Kill a subagent runner and every process it started.
+
+    npm-installed CLIs (`codex`, `claude`) and Windows `.cmd` shims are launchers that start
+    the real agent as a child process. Killing only the launcher leaves that child running
+    (still spending quota and, with --no-read-only, still able to edit files), and on Windows
+    leaves the output pipes open so reaping blocks. The runner is started in its own process
+    group / session, so the whole group can be killed here.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    import signal
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_subagent_process(
+    cmd: List[str],
+    *,
+    cwd: Optional[str],
+    env: Dict[str, str],
+    input_bytes: bytes,
+    timeout: int,
+) -> Tuple[int, bytes, bytes]:
+    """Run a subagent CLI with stdin input and a timeout that kills the whole process tree.
+
+    Raises subprocess.TimeoutExpired after the tree has been killed.
+    """
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        _reap_after_kill(proc)
+        raise
+    except BaseException:
+        # KeyboardInterrupt etc.: the runner is in its own session, so Ctrl-C does not reach it.
+        _kill_process_tree(proc)
+        _reap_after_kill(proc)
+        raise
+    return proc.returncode, stdout or b"", stderr or b""
+
+
+def _reap_after_kill(proc: "subprocess.Popen[bytes]") -> None:
+    """Collect a killed runner without blocking forever on pipes a stray process still holds."""
+    try:
+        proc.communicate(timeout=10)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     """Validate subagent invocation preconditions BEFORE writing a message on `send --invoke`."""
     _check_subagent_recursion_guard()
@@ -2605,14 +2700,12 @@ def _invoke_core(
     display_name = policy["display_name"]
     hard_timeout = effective_timeout + (30 if harness == "antigravity" else 0)
     try:
-        raw_proc = subprocess.run(
+        returncode, raw_stdout, raw_stderr = _run_subagent_process(
             cmd,
             cwd=run_cwd,
             env=child_env,
-            input=prompt.encode("utf-8"),
-            capture_output=True,
+            input_bytes=prompt.encode("utf-8"),
             timeout=hard_timeout,
-            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         _restore_on_error()
@@ -2622,11 +2715,14 @@ def _invoke_core(
     except OSError as exc:
         _restore_on_error()
         raise AmailError(f"Failed to launch {display_name} CLI ({runner_bin!r}): {exc}") from exc
+    except BaseException:
+        _restore_on_error()
+        raise
 
-    stdout_text = raw_proc.stdout.decode("utf-8", errors="replace")
-    stderr_text = raw_proc.stderr.decode("utf-8", errors="replace").strip()
+    stdout_text = raw_stdout.decode("utf-8", errors="replace")
+    stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
 
-    if raw_proc.returncode != 0:
+    if returncode != 0:
         _restore_on_error()
         sandbox_hint = ""
         stderr_lower = stderr_text.lower()
@@ -2639,7 +2735,7 @@ def _invoke_core(
             )
         detail = stderr_text.splitlines()[-1] if stderr_text else stdout_text.strip()[:240]
         raise AmailError(
-            f"{display_name} subagent ({runner_label!r}) exited with code {raw_proc.returncode}: {detail}{sandbox_hint}"
+            f"{display_name} subagent ({runner_label!r}) exited with code {returncode}: {detail}{sandbox_hint}"
         )
 
     try:
@@ -2681,6 +2777,7 @@ def _invoke_core(
 
     reply_result: Optional[Dict[str, Any]] = None
     archived_result: Optional[Dict[str, Any]] = None
+    post_error: Optional[str] = None
     if not no_reply:
         parent_subject = str(meta.get("subject") or "").strip()
         if parent_subject.lower().startswith("re:"):
@@ -2729,8 +2826,23 @@ def _invoke_core(
             coda=False,
             no_coda=False,
         )
-        reply_result = _send_core(home, send_ns)
-        archived_result = _move_core(home, msg_id, "archive", status="completed")
+        # The run has already happened (and spent quota): never lose its response because
+        # posting the reply or archiving the original failed. Report the error instead.
+        try:
+            reply_result = _send_core(home, send_ns)
+        except AmailError as exc:
+            _restore_on_error()
+            post_error = f"Subagent run succeeded but posting the reply failed: {exc}"
+        else:
+            try:
+                archived_result = _move_core(home, msg_id, "archive", status="completed")
+            except AmailError as exc:
+                post_error = (
+                    f"Subagent reply {reply_result['id']} was posted but archiving {msg_id} failed "
+                    f"(it remains in processing/): {exc}"
+                )
+        if post_error and emit_warnings:
+            print(f"amail warning: {post_error}", file=sys.stderr)
 
     return {
         "target_id": msg_id,
@@ -2752,6 +2864,7 @@ def _invoke_core(
         "response": response_text,
         "reply": reply_result,
         "archived": archived_result,
+        "post_error": post_error,
     }
 
 
@@ -2784,7 +2897,9 @@ def cmd_invoke(args: argparse.Namespace) -> int:
             print(f"Replied {result['reply']['id']} -> {result['reply']['path']}")
         if result["archived"]:
             print(f"Archived {result['archived']['id']} -> {result['archived']['path']}")
-    return 0
+    # Exit 8: the subagent ran, but its reply could not be posted or the original archived
+    # (the response is still in the output).
+    return 8 if result.get("post_error") else 0
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -2810,6 +2925,8 @@ def cmd_send(args: argparse.Namespace) -> int:
                 emit_warnings=True,
             )
             result["invocation"] = invocation
+            if invocation.get("post_error"):
+                exit_code = 8
         except AmailError as exc:
             # Message was already written and restored to inbox/; surface its ID & path so callers
             # can distinguish "sent, not invoked" (exit 7) from "not sent" (exit 1) without retrying a duplicate.
@@ -4928,7 +5045,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_invoke.add_argument(
         "--approved",
-        "--force",
         dest="approved",
         action="store_true",
         help="Confirm explicit human approval (Workflow 2 summary) when invoking an inbox message written by another session.",

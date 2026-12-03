@@ -5,7 +5,7 @@
 <h1 align="center">a-mail</h1>
 
 <p align="center">
-  Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and ToS-safe.
+  Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and passive by default.
 </p>
 
 Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard or Model Context Protocol (MCP).
@@ -263,7 +263,7 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 
 ## Opt-In Subagent Invocation (`agy -p`, `claude -p`, `codex exec`)
 
-By default, `a-mail` is **100% passive** (`subagent.enabled: false`). Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) **never** spawn AI harnesses.
+By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) **never** spawn AI harnesses, even with subagents enabled.
 
 If you explicitly opt in, `a-mail` can invoke the **official local headless CLI** for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, or **Codex (`codex exec`)** on demand for local, human-authorized tasks and post the result back into the bus via `amail reply` (waking any `amail wait` listener automatically):
 
@@ -283,23 +283,25 @@ If you explicitly opt in, `a-mail` can invoke the **official local headless CLI*
 ~/.a-mail/bin/amail config set subagent.allow_claude false
 ```
 
-### Why This Subset Is Safe & ToS-Compliant (With Citations)
+### Vendor Terms & Rationale (With Citations)
 
-Across Google, Anthropic, and OpenAI, consumer-plan Terms of Service distinguish sharply between **running the official unmodified CLI locally for your own individual tasks** (permitted) versus **extracting OAuth tokens, building raw-model proxies, or pooling/reselling subscriptions** (prohibited). `a-mail` restricts subagent invocation strictly to the permitted local subset:
+> **Not legal advice.** This is the project's reading of each vendor's published terms at the time of writing. Terms change; read them yourself before enabling a runner, and turn it off (`subagent.allow_<harness> false`) if they change.
+
+The published terms we found draw a line between **running the official CLI locally for your own individual tasks** and **extracting credentials, proxying the model, or pooling/reselling subscription access**. `a-mail` only does the former, and only when you opt in:
 
 | Harness | Permitted Subset Implemented by `a-mail` | Key Guardrails & Caveats | Primary Citations |
 | :--- | :--- | :--- | :--- |
 | **Antigravity** (`agy -p`) | Invokes unmodified `agy -p` with a scoped task brief on `stdin` and `--output-format json --print-timeout <N>s`; `agy` runs its own agent loop, prompt, tools, and local keyring auth. | Never proxies raw completions or touches `~/.gemini/` auth; inspects `denied_actions` even on `SUCCESS`; run outside strict Bash sandboxes (or via `amail mcp`). | [Antigravity Terms §6 (Dec 1, 2026)](https://antigravity.google/terms), Antigravity FAQ (Dec 1, 2026), [Antigravity Headless CLI Docs](https://antigravity.google/docs/cli/headless/) |
-| **Claude Code** (`claude -p`) | Invokes unmodified `claude -p` with a scoped task brief on `stdin`, `--output-format json`, and `--permission-mode plan` (read-only default); `claude` manages its own local auth. | Never modifies the binary or reads/replays session tokens; inspects `permission_denials`. **Pause caveat:** Anthropic's June 15, 2026 allowance is a *pause* on previously announced Agent SDK billing changes — toggle off anytime via `subagent.allow_claude false`. | [Anthropic Consumer Terms §3 Prohibited Use #7](https://www.anthropic.com/legal), [Claude Help Center (June 15, 2026)](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), [Claude Code Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance) |
+| **Claude Code** (`claude -p`) | Invokes unmodified `claude -p` with a scoped task brief on `stdin`, `--output-format json`, and `--permission-mode plan` (read-only default); `claude` manages its own local auth. | Never modifies the binary or reads/replays session tokens; inspects `permission_denials`. **Pause caveat:** Anthropic's June 15, 2026 allowance is a *pause* on previously announced Agent SDK billing changes — toggle off anytime via `subagent.allow_claude false`. | [Anthropic Consumer Terms §3 Prohibited Use #7](https://www.anthropic.com/legal/consumer-terms), [Claude Help Center (June 15, 2026 update)](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan), [Claude Code Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance) |
 | **Codex** (`codex exec`) | Invokes `codex exec --sandbox read-only --json -` with the scoped brief piped on `stdin` (closed cleanly with EOF) using your local ChatGPT login or API key. | Pins `--sandbox read-only` (`workspace-write` with `--no-read-only`; never `danger-full-access`); shares your ChatGPT 5-hour/weekly quota; use `CODEX_API_KEY` for CI/CD. | [OpenAI Terms of Use](https://openai.com/policies/row-terms-of-use/), [Codex Non-Interactive Mode Docs](https://learn.chatgpt.com/docs/non-interactive-mode), [Codex CLI Discussion #8338](https://github.com/openai/codex/discussions/8338) |
 
-**What `a-mail` always refuses (security & ToS boundaries):**
+**What `a-mail` always refuses:**
 - **Never** spawns from watchers (`amail-notify.sh`), hooks (`amail hook-check`), or remote gateway delivery (`amail receive`).
 - **Never** passes untrusted message text on `argv` (all briefs travel over UTF-8 `stdin`, avoiding Windows `.cmd`/`.bat` truncation and BatBadBut `CVE-2024-24576`), and **never** passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`.
 - **Never** invokes remote `@<node>` targets, gateway-received (`via`) mail, `processing/`/`archive/`/`outbox/` messages, recursive subagents (`AMAIL_NO_INVOKE=1`), or custom unlisted harnesses.
-- **Requires sender ownership or explicit human approval** (`--approved` / `human_approved: true` after Workflow 2 review) when invoking an existing inbox message.
+- **Asks the calling agent to confirm human approval** (`--approved` / `human_approved: true` after Workflow 2 review) before invoking an inbox message it did not send. This is a guardrail for a cooperating agent, not an authentication boundary: the `from` header is self-asserted by whoever wrote the message.
 
-See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for verbatim terms quotes, exit code `7` (`send --invoke` partial-failure reporting), and the full operational guardrail specification.
+See [docs/SUBAGENT-POLICY.md](docs/SUBAGENT-POLICY.md) for the quoted terms, exit codes `7` (sent but not invoked) and `8` (invoked but the reply could not be posted), and the full guardrail list.
 
 ---
 
