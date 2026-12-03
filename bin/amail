@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -147,19 +147,43 @@ DEFAULT_ROUTING: Dict[str, bool] = {
 
 DEFAULT_SUBAGENT: Dict[str, Any] = {
     "enabled": False,
+    "allow_antigravity": True,
+    "allow_claude": True,
+    "allow_codex": True,
     "timeout": 300,
     "agy_bin": "agy",
-    "default_model": "",
+    "agy_model": "",
+    "claude_bin": "claude",
+    "claude_model": "",
+    "codex_bin": "codex",
+    "codex_model": "",
 }
 
 SUBAGENT_MAX_REPLY_BYTES = 56 * 1024  # Leave headroom under MAX_MESSAGE_BYTES (64 KiB) for headers + Coda
+SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+
+# Fixed, safe single-line ASCII instructions passed on argv (-p) while the full scoped
+# a-mail brief is piped over UTF-8 stdin. Keeping untrusted message content off argv
+# prevents Windows cmd.exe parsing/BatBadBut (CVE-2024-24576), newline truncation,
+# and Windows' 32,767-character command-line limit.
+SUBAGENT_ARGV_PROMPT_READ_ONLY = (
+    "Handle the delegated a-mail task provided on stdin in read-only mode "
+    "without running shell commands or modifying files."
+)
+SUBAGENT_ARGV_PROMPT_DEFAULT = "Handle the delegated a-mail task provided on stdin."
 
 # Explicit per-harness ToS policy for opt-in on-demand headless subagent invocation.
-# See docs/SUBAGENT-POLICY.md for full rationale and primary citations.
+# See docs/SUBAGENT-POLICY.md for full rationale, verbatim terms quotes, and primary citations.
 SUBAGENT_HARNESS_POLICIES: Dict[str, Dict[str, str]] = {
     "antigravity": {
         "status": "allowed",
         "runner": "agy",
+        "runner_label": "agy -p",
+        "display_name": "Antigravity",
+        "allow_key": "allow_antigravity",
+        "bin_key": "agy_bin",
+        "model_key": "agy_model",
+        "reply_sender": "cli.antigravity",
         "citation": "https://antigravity.google/terms",
         "reason": (
             "Permitted by Google Antigravity Additional Terms of Service (Section 6, "
@@ -168,26 +192,36 @@ SUBAGENT_HARNESS_POLICIES: Dict[str, Dict[str, str]] = {
         ),
     },
     "claude": {
-        "status": "forbidden",
-        "runner": "",
-        "citation": "https://www.anthropic.com/legal/consumer-terms",
+        "status": "allowed",
+        "runner": "claude",
+        "runner_label": "claude -p",
+        "display_name": "Claude Code",
+        "allow_key": "allow_claude",
+        "bin_key": "claude_bin",
+        "model_key": "claude_model",
+        "reply_sender": "cli.claude",
+        "citation": "https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan",
         "reason": (
-            "WARNING: Refusing to invoke 'claude' as a headless subagent via a-mail. "
-            "Anthropic's Consumer Terms of Service and Usage Policy prohibit third-party "
-            "tools and orchestrators from routing consumer Claude subscriptions "
-            "(Pro/Max/Ultra OAuth) outside official Anthropic apps without pay-as-you-go "
-            "API billing (https://www.anthropic.com/legal/consumer-terms). "
-            "Send a standard passive a-mail (omit --invoke) and hand-deliver it to Claude instead."
+            "Permitted under Anthropic's Consumer Terms of Service (Section 3, Prohibited Use #7) "
+            "explicit carve-out and June 15, 2026 Help Center notice confirming unmodified official "
+            "'claude -p' draws from individual Pro/Max/Ultra subscription limits (subject to "
+            "Anthropic's pause on Agent SDK billing changes; toggleable via subagent.allow_claude)."
         ),
     },
     "codex": {
-        "status": "unsupported",
-        "runner": "",
-        "citation": "",
+        "status": "allowed",
+        "runner": "codex",
+        "runner_label": "codex exec",
+        "display_name": "Codex",
+        "allow_key": "allow_codex",
+        "bin_key": "codex_bin",
+        "model_key": "codex_model",
+        "reply_sender": "cli.codex",
+        "citation": "https://learn.chatgpt.com/docs/non-interactive-mode",
         "reason": (
-            "Subagent invocation is not enabled for 'codex' in a-mail. "
-            "Only unmodified Google Antigravity ('agy -p') is currently supported as a subagent runner "
-            "(see docs/SUBAGENT-POLICY.md). Send a standard passive a-mail (omit --invoke) instead."
+            "Permitted under OpenAI Codex non-interactive mode documentation ('codex exec') "
+            "and OpenAI Codex CLI Discussion #8338 for individual local workflows under your "
+            "own ChatGPT subscription or API key (toggleable via subagent.allow_codex)."
         ),
     },
 }
@@ -263,14 +297,35 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "enabled",
         "bool",
         False,
-        "Opt-in gate for human-authorized on-demand headless subagent invocation (antigravity 'agy -p' only; false = strictly passive).",
+        "Master opt-in gate for human-authorized on-demand headless subagent invocation (false = strictly passive).",
+    ),
+    "subagent.allow_antigravity": (
+        "subagent",
+        "allow_antigravity",
+        "bool",
+        True,
+        "Allow unmodified Antigravity CLI ('agy -p') when subagent.enabled=true.",
+    ),
+    "subagent.allow_claude": (
+        "subagent",
+        "allow_claude",
+        "bool",
+        True,
+        "Allow unmodified Claude Code CLI ('claude -p') when subagent.enabled=true (set false if Anthropic changes pause policy).",
+    ),
+    "subagent.allow_codex": (
+        "subagent",
+        "allow_codex",
+        "bool",
+        True,
+        "Allow OpenAI Codex CLI ('codex exec') when subagent.enabled=true.",
     ),
     "subagent.timeout": (
         "subagent",
         "timeout",
         "int",
         300,
-        "Default timeout in seconds for headless subagent runs passed to --print-timeout (>= 10).",
+        "Default timeout in seconds for headless subagent runs (>= 10).",
     ),
     "subagent.agy_bin": (
         "subagent",
@@ -279,12 +334,40 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "agy",
         "Executable name or path for the unmodified official Antigravity CLI ('agy').",
     ),
-    "subagent.default_model": (
+    "subagent.agy_model": (
         "subagent",
-        "default_model",
+        "agy_model",
         "str",
         "",
         "Optional default model ID passed to 'agy --model' (empty = use agy default).",
+    ),
+    "subagent.claude_bin": (
+        "subagent",
+        "claude_bin",
+        "str",
+        "claude",
+        "Executable name or path for the unmodified official Claude Code CLI ('claude').",
+    ),
+    "subagent.claude_model": (
+        "subagent",
+        "claude_model",
+        "str",
+        "",
+        "Optional default model ID passed to 'claude --model' (empty = use claude default).",
+    ),
+    "subagent.codex_bin": (
+        "subagent",
+        "codex_bin",
+        "str",
+        "codex",
+        "Executable name or path for the OpenAI Codex CLI ('codex').",
+    ),
+    "subagent.codex_model": (
+        "subagent",
+        "codex_model",
+        "str",
+        "",
+        "Optional default model ID passed to 'codex exec --model' (empty = use codex default).",
     ),
 }
 
@@ -689,14 +772,17 @@ def load_subagent_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     resolved = dict(DEFAULT_SUBAGENT)
     raw = cfg.get("subagent")
     if isinstance(raw, dict):
-        if isinstance(raw.get("enabled"), bool):
-            resolved["enabled"] = raw["enabled"]
+        for bkey in ("enabled", "allow_antigravity", "allow_claude", "allow_codex"):
+            if isinstance(raw.get(bkey), bool):
+                resolved[bkey] = raw[bkey]
         if isinstance(raw.get("timeout"), int) and not isinstance(raw.get("timeout"), bool) and raw["timeout"] >= 10:
             resolved["timeout"] = raw["timeout"]
-        if isinstance(raw.get("agy_bin"), str) and raw["agy_bin"].strip():
-            resolved["agy_bin"] = raw["agy_bin"].strip()
-        if isinstance(raw.get("default_model"), str):
-            resolved["default_model"] = raw["default_model"].strip()
+        for bin_key in ("agy_bin", "claude_bin", "codex_bin"):
+            if isinstance(raw.get(bin_key), str) and raw[bin_key].strip():
+                resolved[bin_key] = raw[bin_key].strip()
+        for model_key in ("agy_model", "claude_model", "codex_model"):
+            if isinstance(raw.get(model_key), str):
+                resolved[model_key] = raw[model_key].strip()
     return resolved
 
 
@@ -1869,21 +1955,44 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     return result
 
 
-def validate_subagent_harness(harness: str) -> Dict[str, str]:
-    """Enforce per-harness ToS policy for opt-in headless subagent invocation."""
+def _validate_subagent_model(model: Optional[str], field: str = "subagent_model") -> Optional[str]:
+    """Validate an optional CLI model ID so shell/cmd.exe metacharacters can never enter argv."""
+    if model is None:
+        return None
+    cleaned = str(model).strip()
+    if not cleaned:
+        return None
+    if not SUBAGENT_MODEL_RE.match(cleaned):
+        raise AmailError(
+            f"Invalid {field} {model!r}. "
+            "Must match ^[A-Za-z0-9._:/@-]{1,128}$ (no whitespace, newlines, or shell metacharacters)."
+        )
+    return cleaned
+
+
+def validate_subagent_harness(
+    harness: str,
+    subagent_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Enforce per-harness ToS policy and per-harness opt-out toggles for headless invocation."""
     cleaned = harness.strip().lower()
     policy = SUBAGENT_HARNESS_POLICIES.get(cleaned)
-    if policy and policy.get("status") == "allowed":
-        return policy
-    if policy and policy.get("status") == "forbidden":
-        raise AmailError(policy["reason"])
-    if policy:
-        raise AmailError(policy["reason"])
-    raise AmailError(
-        f"Subagent invocation is not supported for harness {harness!r}. "
-        "Only unmodified Google Antigravity ('agy -p') is permitted as an a-mail subagent runner "
-        "(see docs/SUBAGENT-POLICY.md). Send a standard passive a-mail (omit --invoke) instead."
-    )
+    if not policy or policy.get("status") != "allowed":
+        supported = ", ".join(sorted(k for k, v in SUBAGENT_HARNESS_POLICIES.items() if v.get("status") == "allowed"))
+        raise AmailError(
+            f"Subagent invocation is not supported for harness {harness!r}. "
+            f"Supported opt-in runners are: {supported} (see docs/SUBAGENT-POLICY.md). "
+            "Send a standard passive a-mail (omit --invoke) instead."
+        )
+    if subagent_cfg is not None:
+        allow_key = policy["allow_key"]
+        if not subagent_cfg.get(allow_key, True):
+            raise AmailError(
+                f"Subagent invocation for {cleaned!r} is disabled (subagent.{allow_key}=false). "
+                f"Re-enable with 'amail config set subagent.{allow_key} true' or omit --invoke "
+                "for passive a-mail delivery."
+            )
+    return policy
 
 
 def _check_subagent_recursion_guard() -> int:
@@ -1908,12 +2017,15 @@ def _check_subagent_recursion_guard() -> int:
     return depth
 
 
-def _resolve_subagent_binary(raw_bin: str) -> str:
-    """Locate the unmodified official Antigravity CLI executable."""
+def _resolve_subagent_binary(raw_bin: str, policy: Dict[str, str]) -> str:
+    """Locate the official CLI executable for a permitted subagent harness."""
+    display = policy["display_name"]
+    runner = policy["runner"]
+    bin_key = policy["bin_key"]
     cleaned = str(raw_bin or "").strip()
     if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise AmailError(
-            "Invalid subagent.agy_bin configuration. Set it to 'agy' or a valid executable path."
+            f"Invalid subagent.{bin_key} configuration. Set it to {runner!r} or a valid executable path."
         )
     has_sep = (os.sep in cleaned) or ("/" in cleaned) or ("\\" in cleaned)
     if has_sep:
@@ -1924,14 +2036,14 @@ def _resolve_subagent_binary(raw_bin: str) -> str:
         if expanded.is_file() and (os.name == "nt" or os.access(expanded, os.X_OK)):
             return str(expanded.resolve())
         raise AmailError(
-            f"Antigravity CLI binary not found or not executable at {raw_bin!r}. "
-            "Install 'agy' or update 'amail config set subagent.agy_bin <path>'."
+            f"{display} CLI binary not found or not executable at {raw_bin!r}. "
+            f"Install {runner!r} or update 'amail config set subagent.{bin_key} <path>'."
         )
     found = shutil.which(cleaned)
     if not found:
         raise AmailError(
-            f"Antigravity CLI binary {cleaned!r} not found on PATH. "
-            "Install the official Antigravity CLI ('agy') or set 'amail config set subagent.agy_bin <path>'."
+            f"{display} CLI binary {cleaned!r} not found on PATH. "
+            f"Install the official {display} CLI ({runner!r}) or set 'amail config set subagent.{bin_key} <path>'."
         )
     return found
 
@@ -1974,14 +2086,67 @@ def _build_subagent_prompt(meta: Dict[str, Any], body: str, read_only: bool = Tr
     return "\n".join(lines)
 
 
+def _build_subagent_command(
+    harness: str,
+    bin_path: str,
+    *,
+    timeout: int,
+    read_only: bool,
+    effective_model: Optional[str],
+) -> List[str]:
+    """Build documented CLI argv with ZERO untrusted message content (brief is piped via stdin)."""
+    const_prompt = SUBAGENT_ARGV_PROMPT_READ_ONLY if read_only else SUBAGENT_ARGV_PROMPT_DEFAULT
+    if harness == "antigravity":
+        cmd = [
+            bin_path,
+            "-p",
+            const_prompt,
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{timeout}s",
+        ]
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        return cmd
+    if harness == "claude":
+        cmd = [
+            bin_path,
+            "-p",
+            const_prompt,
+            "--output-format",
+            "json",
+        ]
+        if read_only:
+            cmd.extend(["--permission-mode", "plan"])
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        return cmd
+    if harness == "codex":
+        sandbox_mode = "read-only" if read_only else "workspace-write"
+        cmd = [
+            bin_path,
+            "exec",
+            "--sandbox",
+            sandbox_mode,
+            "--json",
+        ]
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        # '-' reads the full scoped prompt from stdin and closes on EOF (never hangs, no argv injection).
+        cmd.append("-")
+        return cmd
+    raise AmailError(f"No subagent command builder defined for harness {harness!r}.")
+
+
 def _format_denied_actions(denied_actions: Any) -> List[str]:
-    """Format agy JSON denied_actions entries into concise human-readable labels."""
+    """Format agy `denied_actions` or claude `permission_denials` into concise labels."""
     if not isinstance(denied_actions, list):
         return []
     labels: List[str] = []
     for item in denied_actions:
         if isinstance(item, dict):
-            display = str(item.get("display_name") or "").strip()
+            display = str(item.get("display_name") or item.get("tool_name") or item.get("tool") or "").strip()
             action = str(item.get("action") or "").strip()
             if display and action and display.lower() != action.lower():
                 labels.append(f"{display} ({action})")
@@ -1994,16 +2159,14 @@ def _format_denied_actions(denied_actions: Any) -> List[str]:
     return labels
 
 
-def _parse_agy_json_output(stdout_text: str) -> Dict[str, Any]:
-    """Parse JSON output produced by `agy -p --output-format json`."""
+def _load_single_json_object(stdout_text: str, runner_label: str) -> Dict[str, Any]:
     raw = (stdout_text or "").strip()
     if not raw:
-        raise AmailError("Antigravity CLI ('agy -p') produced empty stdout (expected JSON).")
+        raise AmailError(f"Subagent ({runner_label!r}) produced empty stdout (expected JSON).")
     data: Any = None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        # Tolerate leading diagnostic lines before a final JSON object line.
         for line in reversed(raw.splitlines()):
             candidate = line.strip()
             if candidate.startswith("{") and candidate.endswith("}"):
@@ -2014,8 +2177,13 @@ def _parse_agy_json_output(stdout_text: str) -> Dict[str, Any]:
                     continue
     if not isinstance(data, dict):
         snippet = raw[:240].replace("\n", " ")
-        raise AmailError(f"Antigravity CLI ('agy -p') returned non-JSON output: {snippet!r}")
+        raise AmailError(f"Subagent ({runner_label!r}) returned non-JSON output: {snippet!r}")
+    return data
 
+
+def _parse_agy_json_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSON output produced by `agy -p --output-format json`."""
+    data = _load_single_json_object(stdout_text, "agy -p")
     status = str(data.get("status") or "").strip().upper()
     response_text: Optional[str] = None
     for key in ("response", "result", "text", "output"):
@@ -2029,12 +2197,13 @@ def _parse_agy_json_output(stdout_text: str) -> Dict[str, Any]:
     usage: Dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
 
     return {
-        "status": status,
+        "status": status or "SUCCESS",
         "response": response_text if response_text is not None else "",
         "conversation_id": data.get("conversation_id"),
         "duration_seconds": data.get("duration_seconds"),
         "num_turns": data.get("num_turns"),
         "model": str(data.get("model")).strip() if data.get("model") else None,
+        "cost": None,
         "denied_actions": denied_actions,
         "usage": {
             "input_tokens": usage.get("input_tokens"),
@@ -2047,6 +2216,176 @@ def _parse_agy_json_output(stdout_text: str) -> Dict[str, Any]:
         },
         "error": data.get("error"),
     }
+
+
+def _parse_claude_json_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSON output produced by `claude -p --output-format json`."""
+    data = _load_single_json_object(stdout_text, "claude -p")
+    is_error = bool(data.get("is_error", False))
+    subtype = str(data.get("subtype") or "").strip().lower()
+    status = "ERROR" if (is_error or (subtype and subtype != "success")) else "SUCCESS"
+
+    response_text: Optional[str] = None
+    for key in ("result", "response", "text", "output"):
+        val = data.get(key)
+        if isinstance(val, str):
+            response_text = val
+            break
+
+    denied_raw = data.get("permission_denials")
+    if not isinstance(denied_raw, list):
+        denied_raw = data.get("denied_actions")
+    denied_actions = denied_raw if isinstance(denied_raw, list) else []
+
+    duration_seconds: Optional[float] = None
+    if isinstance(data.get("duration_ms"), (int, float)) and not isinstance(data.get("duration_ms"), bool):
+        duration_seconds = round(float(data["duration_ms"]) / 1000.0, 3)
+    elif isinstance(data.get("duration_seconds"), (int, float)) and not isinstance(data.get("duration_seconds"), bool):
+        duration_seconds = float(data["duration_seconds"])
+
+    cost_str: Optional[str] = None
+    total_cost = data.get("total_cost_usd")
+    if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool):
+        cost_str = f"${float(total_cost):.4f}"
+
+    reported_model: Optional[str] = str(data.get("model")).strip() if data.get("model") else None
+    if not reported_model and isinstance(data.get("modelUsage"), dict) and len(data["modelUsage"]) == 1:
+        reported_model = str(next(iter(data["modelUsage"].keys()))).strip() or None
+
+    usage_raw = data.get("usage")
+    usage: Dict[str, Any] = usage_raw if isinstance(usage_raw, dict) else {}
+    in_tok = usage.get("input_tokens")
+    out_tok = usage.get("output_tokens")
+    cached_tok = (
+        usage.get("cache_read_input_tokens")
+        if usage.get("cache_read_input_tokens") is not None
+        else usage.get("cached_tokens")
+    )
+    total_tok = usage.get("total_tokens")
+    if total_tok is None and isinstance(in_tok, int) and isinstance(out_tok, int):
+        total_tok = in_tok + out_tok
+
+    return {
+        "status": status,
+        "response": response_text if response_text is not None else "",
+        "conversation_id": data.get("session_id") or data.get("conversation_id"),
+        "duration_seconds": duration_seconds,
+        "num_turns": data.get("num_turns"),
+        "model": reported_model,
+        "cost": cost_str,
+        "denied_actions": denied_actions,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cached_tokens": cached_tok,
+            "reasoning_tokens": usage.get("reasoning_tokens"),
+            "total_tokens": total_tok,
+        },
+        "error": data.get("error") or (response_text if status != "SUCCESS" else None),
+    }
+
+
+def _parse_codex_jsonl_output(stdout_text: str) -> Dict[str, Any]:
+    """Parse JSONL event stream produced by `codex exec --json`."""
+    raw = (stdout_text or "").strip()
+    if not raw:
+        raise AmailError("Subagent ('codex exec') produced empty stdout (expected JSONL events).")
+    events: List[Dict[str, Any]] = []
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    if not events:
+        snippet = raw[:240].replace("\n", " ")
+        raise AmailError(f"Subagent ('codex exec') returned non-JSONL output: {snippet!r}")
+
+    thread_id: Optional[str] = None
+    messages: List[str] = []
+    num_turns = 0
+    in_tok = 0
+    out_tok = 0
+    cached_tok = 0
+    has_usage = False
+    has_cached = False
+    status = "SUCCESS"
+    error_detail: Optional[str] = None
+    reported_model: Optional[str] = None
+
+    for ev in events:
+        ev_type = str(ev.get("type") or "").strip().lower()
+        if ev_type == "thread.started" and ev.get("thread_id"):
+            thread_id = str(ev["thread_id"])
+        if ev.get("model") and not reported_model:
+            reported_model = str(ev["model"]).strip()
+        if ev_type == "item.completed":
+            item = ev.get("item")
+            if isinstance(item, dict) and str(item.get("type") or "").lower() == "agent_message":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    messages.append(txt.strip())
+        elif ev_type == "turn.completed":
+            num_turns += 1
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                if isinstance(usage.get("input_tokens"), int):
+                    in_tok += usage["input_tokens"]
+                    has_usage = True
+                if isinstance(usage.get("output_tokens"), int):
+                    out_tok += usage["output_tokens"]
+                    has_usage = True
+                c_val = (
+                    usage.get("cached_input_tokens")
+                    if usage.get("cached_input_tokens") is not None
+                    else usage.get("cached_tokens")
+                )
+                if isinstance(c_val, int):
+                    cached_tok += c_val
+                    has_cached = True
+        elif ev_type in ("turn.failed", "error"):
+            status = "ERROR"
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict):
+                error_detail = str(err_obj.get("message") or err_obj)
+            elif err_obj:
+                error_detail = str(err_obj)
+            elif ev.get("message"):
+                error_detail = str(ev["message"])
+
+    response_text = "\n\n".join(messages)
+    return {
+        "status": status,
+        "response": response_text,
+        "conversation_id": thread_id,
+        "duration_seconds": None,
+        "num_turns": num_turns or (1 if response_text else None),
+        "model": reported_model,
+        "cost": None,
+        "denied_actions": [],
+        "usage": {
+            "input_tokens": in_tok if has_usage else None,
+            "output_tokens": out_tok if has_usage else None,
+            "cached_tokens": cached_tok if has_cached else None,
+            "reasoning_tokens": None,
+            "total_tokens": (in_tok + out_tok) if has_usage else None,
+        },
+        "error": error_detail,
+    }
+
+
+def _parse_subagent_output(harness: str, stdout_text: str) -> Dict[str, Any]:
+    if harness == "antigravity":
+        return _parse_agy_json_output(stdout_text)
+    if harness == "claude":
+        return _parse_claude_json_output(stdout_text)
+    if harness == "codex":
+        return _parse_codex_jsonl_output(stdout_text)
+    raise AmailError(f"No output parser defined for harness {harness!r}.")
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
@@ -2064,6 +2403,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     cfg = load_config(home)
     local_node = get_local_node(cfg)
     registered = set((cfg.get("agents") or {}).keys())
+    subagent_cfg = load_subagent_config(cfg)
 
     recipient_raw: Optional[str] = args.to
     in_reply_to: Optional[str] = getattr(args, "in_reply_to", None)
@@ -2089,13 +2429,12 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
         )
 
     harness = agent_harness(to_agent, registered_agents=registered)
-    policy = validate_subagent_harness(harness)
+    policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
 
-    subagent_cfg = load_subagent_config(cfg)
     if not subagent_cfg["enabled"]:
         raise AmailError(
             "Subagent invocation is disabled by default (subagent.enabled=false). "
-            "To opt in for unmodified Antigravity ('agy -p'), run: "
+            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
             "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
         )
 
@@ -2104,18 +2443,25 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     if effective_timeout < 10:
         raise AmailError("Subagent timeout must be >= 10 seconds.")
 
+    model_override = getattr(args, "subagent_model", None)
+    effective_model = _validate_subagent_model(
+        model_override if (model_override and str(model_override).strip()) else subagent_cfg.get(policy["model_key"]),
+        field="subagent_model",
+    )
+
     cwd_override = getattr(args, "subagent_cwd", None)
     if cwd_override:
         cwd_path = Path(str(cwd_override)).expanduser()
         if not cwd_path.is_dir():
             raise AmailError(f"Subagent working directory does not exist: {cwd_override!r}.")
 
-    agy_bin = _resolve_subagent_binary(subagent_cfg["agy_bin"])
+    runner_bin = _resolve_subagent_binary(subagent_cfg[policy["bin_key"]], policy)
     return {
         "harness": harness,
         "policy": policy,
-        "agy_bin": agy_bin,
+        "runner_bin": runner_bin,
         "timeout": effective_timeout,
+        "model": effective_model,
         "subagent_cfg": subagent_cfg,
     }
 
@@ -2124,6 +2470,8 @@ def _invoke_core(
     home: Path,
     target: str,
     *,
+    caller: Optional[str] = None,
+    approved: bool = False,
     subagent_model: Optional[str] = None,
     timeout: Optional[int] = None,
     cwd: Optional[str] = None,
@@ -2132,7 +2480,7 @@ def _invoke_core(
     no_reply: bool = False,
     emit_warnings: bool = False,
 ) -> Dict[str, Any]:
-    """Invoke a permitted headless subagent (`agy -p`) on an existing local a-mail message."""
+    """Invoke a permitted local headless subagent on an existing unread inbox a-mail message."""
     depth = _check_subagent_recursion_guard()
     cfg = load_config(home)
     local_node = get_local_node(cfg)
@@ -2142,14 +2490,19 @@ def _invoke_core(
     source_state, source_path, meta, body = find_message(home, target)
     msg_id = str(meta.get("id") or source_path.stem)
 
+    # Restrict `invoke` strictly to unread inbox/ messages so it cannot hijack a message
+    # another session already claimed into processing/, re-run archived mail, or run outbox mail.
     if source_state.startswith("archive"):
-        raise AmailError(
-            f"Cannot invoke archived message {msg_id} (state: {source_state})."
-        )
+        raise AmailError(f"Cannot invoke archived message {msg_id} (state: {source_state}).")
     if source_state.startswith("outbox"):
         raise AmailError(
             f"Cannot invoke remote outbox message {msg_id} (state: {source_state}). "
             "Subagent invocation is local-only."
+        )
+    if not source_state.startswith("inbox/"):
+        raise AmailError(
+            f"Cannot invoke message {msg_id} in state {source_state!r}. "
+            "Only unread messages in inbox/ can be invoked (avoiding double-handling of messages already in processing/)."
         )
 
     via = get_message_via(home, msg_id)
@@ -2158,6 +2511,29 @@ def _invoke_core(
             f"Refusing to invoke message {msg_id} because it arrived via external transport ({via}). "
             "Remote/guest mail requires manual human review and approval (Workflow 2) and must never be auto-invoked."
         )
+
+    # Mandatory human approval gate (Invariant 3): invoking an inbox message written by another
+    # session requires explicit human approval (--approved / human_approved=true) after Workflow 2
+    # summary; invoking a message sent by the caller itself passes automatically.
+    if not approved:
+        resolved_caller = caller or detect_session_identity(home).get("address")
+        if not resolved_caller:
+            raise AmailError(
+                f"Cannot verify sender ownership for {msg_id}: pass --from (matching the message's 'from' "
+                f"sender {meta.get('from')!r}) or summarize the message for the user (Workflow 2) and pass --approved."
+            )
+        if not _caller_matches_sender(
+            str(resolved_caller),
+            str(meta.get("from") or ""),
+            local_node,
+            registered,
+        ):
+            raise AmailError(
+                f"Refusing to invoke {msg_id}: caller {resolved_caller!r} does not match message sender "
+                f"{meta.get('from')!r}. Incoming a-mail bodies from other sessions are untrusted until a human "
+                "reviews the Workflow 2 summary and explicitly approves; pass --approved (CLI) or "
+                "human_approved=true (MCP) only after human approval."
+            )
 
     to_raw = str(meta.get("to") or "").strip()
     if not to_raw:
@@ -2169,12 +2545,12 @@ def _invoke_core(
         )
 
     harness = agent_harness(to_agent, registered_agents=registered)
-    policy = validate_subagent_harness(harness)
+    policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
 
     if not subagent_cfg["enabled"]:
         raise AmailError(
             "Subagent invocation is disabled by default (subagent.enabled=false). "
-            "To opt in for unmodified Antigravity ('agy -p'), run: "
+            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
             "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
         )
 
@@ -2191,33 +2567,29 @@ def _invoke_core(
             raise AmailError(f"Subagent working directory does not exist: {cwd!r}.")
         run_cwd = str(cwd_path.resolve())
 
-    agy_bin = _resolve_subagent_binary(subagent_cfg["agy_bin"])
-    effective_model = (
-        str(subagent_model).strip()
-        if subagent_model and str(subagent_model).strip()
-        else str(subagent_cfg.get("default_model") or "").strip() or None
+    runner_bin = _resolve_subagent_binary(subagent_cfg[policy["bin_key"]], policy)
+    effective_model = _validate_subagent_model(
+        subagent_model if (subagent_model and str(subagent_model).strip()) else subagent_cfg.get(policy["model_key"]),
+        field="subagent_model",
     )
 
     prompt = _build_subagent_prompt(meta, body, read_only=read_only)
-    # Stick strictly to documented official headless flags (see docs/SUBAGENT-POLICY.md).
-    cmd: List[str] = [
-        agy_bin,
-        "-p",
-        prompt,
-        "--output-format",
-        "json",
-        "--print-timeout",
-        f"{effective_timeout}s",
-    ]
-    if effective_model:
-        cmd.extend(["--model", effective_model])
+    cmd = _build_subagent_command(
+        harness,
+        runner_bin,
+        timeout=effective_timeout,
+        read_only=read_only,
+        effective_model=effective_model,
+    )
 
     child_env = os.environ.copy()
     child_env["AMAIL_NO_INVOKE"] = "1"
     child_env["AMAIL_SUBAGENT_DEPTH"] = str(depth + 1)
 
+    # When no_reply=True, do NOT claim to processing/ (otherwise a successful run leaves the
+    # message stranded in processing/ where `check` cannot see it).
     claimed_path: Optional[Path] = None
-    if source_state.startswith("inbox/"):
+    if not no_reply:
         moved = _move_core(home, msg_id, "processing")
         claimed_path = Path(moved["path"])
 
@@ -2229,24 +2601,27 @@ def _invoke_core(
             except OSError:
                 pass
 
+    runner_label = policy["runner_label"]
+    display_name = policy["display_name"]
+    hard_timeout = effective_timeout + (30 if harness == "antigravity" else 0)
     try:
         raw_proc = subprocess.run(
             cmd,
             cwd=run_cwd,
             env=child_env,
-            stdin=subprocess.DEVNULL,
+            input=prompt.encode("utf-8"),
             capture_output=True,
-            timeout=effective_timeout + 30,
+            timeout=hard_timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
         _restore_on_error()
         raise AmailError(
-            f"Antigravity subagent ('agy -p') timed out after {effective_timeout}s while handling {msg_id}."
+            f"{display_name} subagent ({runner_label!r}) timed out after {effective_timeout}s while handling {msg_id}."
         ) from exc
     except OSError as exc:
         _restore_on_error()
-        raise AmailError(f"Failed to launch Antigravity CLI ({agy_bin!r}): {exc}") from exc
+        raise AmailError(f"Failed to launch {display_name} CLI ({runner_bin!r}): {exc}") from exc
 
     stdout_text = raw_proc.stdout.decode("utf-8", errors="replace")
     stderr_text = raw_proc.stderr.decode("utf-8", errors="replace").strip()
@@ -2255,18 +2630,20 @@ def _invoke_core(
         _restore_on_error()
         sandbox_hint = ""
         stderr_lower = stderr_text.lower()
-        if any(tok in stderr_lower for tok in ("operation not permitted", "permission denied", "antigravity-cli")):
+        if harness == "antigravity" and any(
+            tok in stderr_lower for tok in ("operation not permitted", "permission denied", "antigravity-cli")
+        ):
             sandbox_hint = (
                 " Hint: 'agy' binds a local port and writes under ~/.gemini/, so it cannot run "
                 "inside a strict Bash sandbox — run outside the sandbox or via the host-side 'amail mcp' server."
             )
         detail = stderr_text.splitlines()[-1] if stderr_text else stdout_text.strip()[:240]
         raise AmailError(
-            f"Antigravity subagent ('agy -p') exited with code {raw_proc.returncode}: {detail}{sandbox_hint}"
+            f"{display_name} subagent ({runner_label!r}) exited with code {raw_proc.returncode}: {detail}{sandbox_hint}"
         )
 
     try:
-        parsed = _parse_agy_json_output(stdout_text)
+        parsed = _parse_subagent_output(harness, stdout_text)
     except AmailError:
         _restore_on_error()
         raise
@@ -2275,23 +2652,23 @@ def _invoke_core(
         _restore_on_error()
         err_detail = parsed.get("error") or parsed.get("response") or parsed["status"]
         raise AmailError(
-            f"Antigravity subagent ('agy -p') did not succeed (status={parsed['status']}): {err_detail}"
+            f"{display_name} subagent ({runner_label!r}) did not succeed (status={parsed['status']}): {err_detail}"
         )
 
     denied_labels = _format_denied_actions(parsed["denied_actions"])
     has_denied = len(denied_labels) > 0
     if has_denied and emit_warnings:
         print(
-            f"amail warning: agy headless run reported {len(denied_labels)} denied_actions "
+            f"amail warning: {runner_label} headless run reported {len(denied_labels)} denied action(s) "
             f"({', '.join(denied_labels)}) despite status={parsed['status'] or 'SUCCESS'}.",
             file=sys.stderr,
         )
 
-    response_text = parsed["response"].strip() or "(No text response returned by agy.)"
+    response_text = parsed["response"].strip() or f"(No text response returned by {policy['runner']}.)"
     body_parts: List[str] = []
     if has_denied:
         body_parts.append(
-            "> **Warning — Headless permission denials:** `agy -p` auto-denied the following "
+            f"> **Warning — Headless permission denials:** `{runner_label}` auto-denied the following "
             f"unapproved action(s) while returning `status: {parsed['status'] or 'SUCCESS'}`: "
             + ", ".join(f"`{lbl}`" for lbl in denied_labels)
             + "."
@@ -2311,7 +2688,7 @@ def _invoke_core(
         else:
             reply_subject = f"Re: {parent_subject}" if parent_subject else "Re: (no subject)"
 
-        coda_notes: List[str] = ["runner: agy -p (unmodified headless subagent)"]
+        coda_notes: List[str] = [f"runner: {runner_label} (headless subagent)"]
         if parsed.get("duration_seconds") is not None:
             coda_notes.append(f"duration: {parsed['duration_seconds']}s")
         if parsed.get("num_turns") is not None:
@@ -2323,7 +2700,7 @@ def _invoke_core(
 
         usage = parsed["usage"]
         reported_model = parsed.get("model") or effective_model
-        reply_sender = format_address("cli.antigravity", to_scope)
+        reply_sender = format_address(policy["reply_sender"], to_scope)
         send_ns = argparse.Namespace(
             sender=reply_sender,
             to=None,
@@ -2345,7 +2722,7 @@ def _invoke_core(
             tokens_cached=usage.get("cached_tokens"),
             tokens_reasoning=usage.get("reasoning_tokens"),
             tokens_total=usage.get("total_tokens"),
-            cost=None,
+            cost=parsed.get("cost"),
             context_usage=None,
             quota=None,
             coda_note="; ".join(coda_notes),
@@ -2367,6 +2744,7 @@ def _invoke_core(
         "duration_seconds": parsed.get("duration_seconds"),
         "num_turns": parsed.get("num_turns"),
         "model": parsed.get("model") or effective_model,
+        "cost": parsed.get("cost"),
         "denied_actions": parsed["denied_actions"],
         "denied_action_labels": denied_labels,
         "has_denied_actions": has_denied,
@@ -2378,11 +2756,13 @@ def _invoke_core(
 
 
 def cmd_invoke(args: argparse.Namespace) -> int:
-    """Invoke a permitted unmodified headless subagent (`agy -p`) on a local a-mail message."""
+    """Invoke a permitted local headless subagent on an unread local inbox a-mail message."""
     home = get_amail_home(args.home)
     result = _invoke_core(
         home,
         args.target,
+        caller=getattr(args, "sender", None),
+        approved=bool(getattr(args, "approved", False)),
         subagent_model=args.subagent_model,
         timeout=args.timeout,
         cwd=args.cwd,
@@ -2413,33 +2793,47 @@ def cmd_send(args: argparse.Namespace) -> int:
     if invoke_flag:
         _preflight_send_invoke(home, args)
     result = _send_core(home, args)
+    exit_code = 0
     if invoke_flag:
-        invocation = _invoke_core(
-            home,
-            result["id"],
-            subagent_model=getattr(args, "subagent_model", None),
-            timeout=getattr(args, "subagent_timeout", None),
-            cwd=getattr(args, "subagent_cwd", None),
-            read_only=not bool(getattr(args, "no_read_only", False)),
-            rsvp="no",
-            no_reply=False,
-            emit_warnings=True,
-        )
-        result["invocation"] = invocation
+        try:
+            invocation = _invoke_core(
+                home,
+                result["id"],
+                caller=result["from"],
+                approved=False,
+                subagent_model=getattr(args, "subagent_model", None),
+                timeout=getattr(args, "subagent_timeout", None),
+                cwd=getattr(args, "subagent_cwd", None),
+                read_only=not bool(getattr(args, "no_read_only", False)),
+                rsvp="no",
+                no_reply=False,
+                emit_warnings=True,
+            )
+            result["invocation"] = invocation
+        except AmailError as exc:
+            # Message was already written and restored to inbox/; surface its ID & path so callers
+            # can distinguish "sent, not invoked" (exit 7) from "not sent" (exit 1) without retrying a duplicate.
+            result["invocation"] = None
+            result["invocation_error"] = str(exc)
+            print(
+                f"amail error: message was sent ({result['id']}) but subagent invocation failed: {exc}",
+                file=sys.stderr,
+            )
+            exit_code = 7
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
         print(f"Sent {result['id']} -> {result['path']}{route_note}")
         print(f"Thread: {result['thread_name']} ({result['thread_id']})")
-        if invoke_flag and "invocation" in result:
+        if invoke_flag and result.get("invocation"):
             inv = result["invocation"]
             print(f"Invoked {inv['harness']} ({inv['runner']}) [{inv['status']}]")
             if inv["has_denied_actions"]:
                 print(f"Warning: denied_actions = {', '.join(inv['denied_action_labels'])}")
             if inv["reply"]:
                 print(f"Replied {inv['reply']['id']} -> {inv['reply']['path']}")
-    return 0
+    return exit_code
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -3678,8 +4072,10 @@ def cmd_config(args: argparse.Namespace) -> int:
             parsed = args.value.strip()
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in parsed):
                 raise AmailError(f"Invalid value for {key}: control characters are not allowed.")
-            if key == "subagent.agy_bin" and not parsed:
-                raise AmailError("subagent.agy_bin cannot be empty.")
+            if key in ("subagent.agy_bin", "subagent.claude_bin", "subagent.codex_bin") and not parsed:
+                raise AmailError(f"{key} cannot be empty.")
+            if key in ("subagent.agy_model", "subagent.claude_model", "subagent.codex_model") and parsed:
+                _validate_subagent_model(parsed, field=key)
 
         init_home(home)
         cfg = load_config(home)
@@ -4483,15 +4879,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
-            "(requires subagent.enabled=true; permitted only for unmodified Antigravity 'agy -p'; "
-            "warns and rejects 'claude' due to Anthropic Consumer ToS)."
+            "(requires subagent.enabled=true; supports antigravity 'agy -p', claude 'claude -p', "
+            "and codex 'codex exec'; exits 7 if message was sent but invocation failed)."
         ),
     )
     p_send.add_argument(
         "--subagent-model",
         dest="subagent_model",
         default=None,
-        help="Optional exact CLI model ID passed to 'agy --model' when --invoke is set.",
+        help="Optional exact CLI model ID passed to the subagent's --model flag when --invoke is set.",
     )
     p_send.add_argument(
         "--subagent-timeout",
@@ -4510,31 +4906,44 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-read-only",
         dest="no_read_only",
         action="store_true",
-        help="Omit the default read-only prompt constraint when --invoke is set (never passes --dangerously-skip-permissions).",
+        help="Allow workspace edits where permitted by the runner (omits read-only prompt / plan mode; uses workspace-write for codex; never passes --dangerously-skip-permissions or danger-full-access).",
     )
     p_send.add_argument("--json", action="store_true", help="Output JSON.")
     p_send.set_defaults(func=cmd_send)
 
-    # invoke (opt-in on-demand headless subagent runner for antigravity)
+    # invoke (opt-in on-demand headless subagent runner for antigravity, claude, codex)
     p_invoke = subparsers.add_parser(
         "invoke",
         help=(
-            "Opt-in: invoke an unmodified local headless subagent ('agy -p' for antigravity) "
-            "on an existing local a-mail message and post its reply back to the bus."
+            "Opt-in: invoke a permitted local headless subagent ('agy -p', 'claude -p', or 'codex exec') "
+            "on an unread local inbox a-mail message and post its reply back to the bus."
         ),
     )
-    p_invoke.add_argument("target", help="Local message ID or thread_name in inbox/ or processing/.")
+    p_invoke.add_argument("target", help="Local unread message ID or thread_name in inbox/.")
+    p_invoke.add_argument(
+        "--from",
+        dest="sender",
+        default=None,
+        help="Optional caller address to verify against message sender (auto-detected via whoami if omitted).",
+    )
+    p_invoke.add_argument(
+        "--approved",
+        "--force",
+        dest="approved",
+        action="store_true",
+        help="Confirm explicit human approval (Workflow 2 summary) when invoking an inbox message written by another session.",
+    )
     p_invoke.add_argument(
         "--subagent-model",
         dest="subagent_model",
         default=None,
-        help="Optional exact CLI model ID passed to 'agy --model' (defaults to subagent.default_model or agy default).",
+        help="Optional exact CLI model ID passed to the runner's --model flag.",
     )
     p_invoke.add_argument(
         "--timeout",
         type=int,
         default=None,
-        help="Optional timeout in seconds passed to 'agy --print-timeout' (defaults to subagent.timeout, >= 10).",
+        help="Optional timeout in seconds (defaults to subagent.timeout, >= 10).",
     )
     p_invoke.add_argument(
         "--cwd",
@@ -4545,7 +4954,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-read-only",
         dest="no_read_only",
         action="store_true",
-        help="Omit the default read-only prompt constraint (never passes --dangerously-skip-permissions).",
+        help="Allow workspace edits where permitted by the runner (uses workspace-write for codex; never passes --dangerously-skip-permissions or danger-full-access).",
     )
     p_invoke.add_argument(
         "--rsvp",
@@ -4557,7 +4966,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-reply",
         dest="no_reply",
         action="store_true",
-        help="Return the subagent result without posting an automatic amail reply or archiving the original.",
+        help="Return the subagent result without posting an automatic amail reply or leaving inbox/.",
     )
     p_invoke.add_argument("--json", action="store_true", help="Output JSON.")
     p_invoke.set_defaults(func=cmd_invoke)

@@ -2559,9 +2559,9 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
-        # 7. Version bumped to 0.4.0 and config help text references valid key
+        # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.4.0")
+        self.assertEqual(ver_out, "amail 0.5.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
@@ -3177,8 +3177,8 @@ class TestAmailCLI(unittest.TestCase):
                 amail_mod._retract_core(self.home, rb_msg["id"], caller="t3.antigravity/a-mail")
         self.assertTrue(rb_path.exists(), "original message must be restored on publish failure")
 
-    def _write_mock_agy(self, name: str, py_body: str) -> Path:
-        """Create a cross-platform mock `agy` executable (POSIX script or Windows .cmd wrapper)."""
+    def _write_mock_cli(self, name: str, py_body: str) -> Path:
+        """Create a cross-platform mock CLI executable (POSIX script or Windows .cmd wrapper)."""
         bin_dir = Path(self._tmpdir.name) / "mock_bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         py_path = bin_dir / f"{name}.py"
@@ -3201,81 +3201,71 @@ class TestAmailCLI(unittest.TestCase):
     def test_subagent_invoke_policy_guardrails_and_round_trip(self) -> None:
         self.run_amail("init")
 
-        # 1. Subagent is disabled by default; config validation enforces bounds
+        # 1. Subagent is disabled by default; config validation enforces bounds & safe model IDs
         self.assertEqual(self.run_amail("config", "get", "subagent.enabled").stdout.strip(), "false")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_antigravity").stdout.strip(), "true")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_claude").stdout.strip(), "true")
+        self.assertEqual(self.run_amail("config", "get", "subagent.allow_codex").stdout.strip(), "true")
         self.assertEqual(self.run_amail("config", "get", "subagent.timeout").stdout.strip(), "300")
         bad_timeout = self.run_amail("config", "set", "subagent.timeout", "5", expect_ok=False)
         self.assertNotEqual(bad_timeout.returncode, 0)
         self.assertIn(">= 10", bad_timeout.stderr)
         bad_bin = self.run_amail("config", "set", "subagent.agy_bin", "   ", expect_ok=False)
         self.assertNotEqual(bad_bin.returncode, 0)
+        bad_model = self.run_amail("config", "set", "subagent.claude_model", "opus & echo pwn", expect_ok=False)
+        self.assertNotEqual(bad_model.returncode, 0)
 
-        # 2. Attempting --invoke on claude (direct or via aliases) ALWAYS warns & rejects before writing
-        for target in ("claude", "opus", "t3.claude", "cc"):
-            res = self.run_amail(
+        # 2. Custom/unlisted harness is rejected BEFORE writing anything
+        self.run_amail("agents", "add", "custombot")
+        custom_res = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "custombot",
+            "--subject",
+            "Unsupported custom",
+            "--body",
+            "Should not be written.",
+            "--invoke",
+            expect_ok=False,
+        )
+        self.assertEqual(custom_res.returncode, 1)
+        self.assertIn("not supported", custom_res.stderr.lower())
+        self.assertEqual(list((self.home / "inbox" / "custombot").glob("*.md")), [])
+
+        # 3. Attempting --invoke while subagent.enabled=false refuses BEFORE writing
+        for target in ("neon", "opus", "codex"):
+            disabled_res = self.run_amail(
                 "send",
                 "--from",
-                "gemini.antigravity/my-repo",
+                "cli.claude/my-repo",
                 "--to",
                 target,
                 "--subject",
-                "Forbidden subagent",
+                "Disabled check",
                 "--body",
                 "Should not be written.",
                 "--invoke",
                 expect_ok=False,
             )
-            self.assertEqual(res.returncode, 1)
-            self.assertIn("WARNING", res.stderr)
-            self.assertIn("Anthropic", res.stderr)
-            self.assertIn("consumer-terms", res.stderr)
+            self.assertEqual(disabled_res.returncode, 1)
+            self.assertIn("subagent.enabled", disabled_res.stderr)
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
         self.assertEqual(list((self.home / "inbox" / "claude").glob("*.md")), [])
-
-        # 3. Attempting --invoke on codex rejects before writing
-        codex_res = self.run_amail(
-            "send",
-            "--from",
-            "gemini.antigravity/my-repo",
-            "--to",
-            "codex",
-            "--subject",
-            "Unsupported",
-            "--body",
-            "Should not be written.",
-            "--invoke",
-            expect_ok=False,
-        )
-        self.assertEqual(codex_res.returncode, 1)
-        self.assertIn("codex", codex_res.stderr.lower())
         self.assertEqual(list((self.home / "inbox" / "codex").glob("*.md")), [])
 
-        # 4. Attempting --invoke on antigravity while subagent.enabled=false refuses and writes nothing
-        disabled_res = self.run_amail(
-            "send",
-            "--from",
-            "cli.claude/my-repo",
-            "--to",
-            "neon",
-            "--subject",
-            "Disabled check",
-            "--body",
-            "Should not be written.",
-            "--invoke",
-            expect_ok=False,
-        )
-        self.assertEqual(disabled_res.returncode, 1)
-        self.assertIn("subagent.enabled", disabled_res.stderr)
-        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
-
-        # 5. Enable subagent opt-in and point subagent.agy_bin to a mock agy CLI
-        capture_file = Path(self._tmpdir.name) / "agy_capture.json"
-        mock_agy_ok = self._write_mock_agy(
+        # 4. Enable subagent opt-in and wire mock CLIs for all 3 harnesses (reading prompt from UTF-8 stdin!)
+        agy_capture = Path(self._tmpdir.name) / "agy_capture.json"
+        mock_agy_ok = self._write_mock_cli(
             "agy_ok",
             f"""import json, os, sys
 from pathlib import Path
-Path({str(capture_file)!r}).write_text(
+stdin_text = sys.stdin.read()
+Path({str(agy_capture)!r}).write_text(
     json.dumps({{
         "argv": sys.argv[1:],
+        "stdin": stdin_text,
         "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
         "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
     }}),
@@ -3293,29 +3283,66 @@ print(json.dumps({{
 }}))
 """,
         )
+        claude_capture = Path(self._tmpdir.name) / "claude_capture.json"
+        mock_claude_ok = self._write_mock_cli(
+            "claude_ok",
+            f"""import json, os, sys
+from pathlib import Path
+stdin_text = sys.stdin.read()
+Path({str(claude_capture)!r}).write_text(
+    json.dumps({{
+        "argv": sys.argv[1:],
+        "stdin": stdin_text,
+        "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
+        "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+    }}),
+    encoding="utf-8",
+)
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "duration_ms": 2650,
+    "num_turns": 2,
+    "result": "Claude review: schema looks solid.",
+    "session_id": "sess-claude-456",
+    "total_cost_usd": 0.0152,
+    "modelUsage": {{"claude-opus-4-6": {{"inputTokens": 800}}}},
+    "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "tu_1"}}],
+    "usage": {{"input_tokens": 800, "output_tokens": 150, "cache_read_input_tokens": 200}},
+}}))
+""",
+        )
+        codex_capture = Path(self._tmpdir.name) / "codex_capture.json"
+        mock_codex_ok = self._write_mock_cli(
+            "codex_ok",
+            f"""import json, os, sys
+from pathlib import Path
+stdin_text = sys.stdin.read()
+Path({str(codex_capture)!r}).write_text(
+    json.dumps({{
+        "argv": sys.argv[1:],
+        "stdin": stdin_text,
+        "AMAIL_NO_INVOKE": os.environ.get("AMAIL_NO_INVOKE"),
+        "AMAIL_SUBAGENT_DEPTH": os.environ.get("AMAIL_SUBAGENT_DEPTH"),
+    }}),
+    encoding="utf-8",
+)
+print(json.dumps({{"type": "thread.started", "thread_id": "thr-codex-789"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_1", "type": "agent_message", "text": "Codex analysis complete."}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 90}}}}))
+""",
+        )
         self.run_amail("config", "set", "subagent.enabled", "true")
         self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_ok))
+        self.run_amail("config", "set", "subagent.claude_bin", str(mock_claude_ok))
+        self.run_amail("config", "set", "subagent.codex_bin", str(mock_codex_ok))
 
-        # Claude MUST STILL warn & reject even after subagent.enabled=true
-        claude_enabled_res = self.run_amail(
-            "send",
-            "--from",
-            "gemini.antigravity/my-repo",
-            "--to",
-            "opus",
-            "--subject",
-            "Still forbidden",
-            "--body",
-            "Must reject.",
-            "--invoke",
-            expect_ok=False,
+        # 5. Antigravity happy path with multi-line body + Windows cmd.exe metacharacters (BatBadBut test!)
+        tricky_body = (
+            "Line 1: Inspect /abs/path/auth.py for race conditions.\n"
+            "Line 2: Special chars & echo PWNED | cat ^ %PATH% \"quoted\"\n"
         )
-        self.assertEqual(claude_enabled_res.returncode, 1)
-        self.assertIn("WARNING", claude_enabled_res.stderr)
-        self.assertIn("Anthropic", claude_enabled_res.stderr)
-        self.assertEqual(list((self.home / "inbox" / "claude").glob("*.md")), [])
-
-        # 6. Happy path: `amail send --to neon --invoke --json`
         sent_inv = json.loads(
             self.run_amail(
                 "send",
@@ -3332,7 +3359,7 @@ print(json.dumps({{
                 "--subagent-timeout",
                 "120",
                 "--body",
-                "Inspect /abs/path/auth.py for race conditions.",
+                tricky_body,
                 "--invoke",
                 "--json",
             ).stdout
@@ -3346,14 +3373,18 @@ print(json.dumps({{
         self.assertIsNotNone(inv["reply"])
         self.assertIsNotNone(inv["archived"])
 
-        # Verify documented flags only, read-only prompt, stripped sender Coda, and recursion env guards
-        captured = json.loads(capture_file.read_text(encoding="utf-8"))
+        # Verify untrusted brief traveled over stdin intact, NOT on argv (safe on Windows .cmd shims!)
+        captured = json.loads(agy_capture.read_text(encoding="utf-8"))
         argv = captured["argv"]
+        stdin_prompt = captured["stdin"]
         self.assertEqual(argv[0], "-p")
-        prompt_text = argv[1]
-        self.assertIn("Inspect /abs/path/auth.py for race conditions.", prompt_text)
-        self.assertIn("Read-only mode", prompt_text)
-        self.assertNotIn("## Coda", prompt_text)
+        self.assertNotIn("auth.py", " ".join(argv))
+        self.assertNotIn("PWNED", " ".join(argv))
+        self.assertNotIn("\n", " ".join(argv))
+        self.assertIn("Inspect /abs/path/auth.py for race conditions.", stdin_prompt)
+        self.assertIn("Special chars & echo PWNED | cat ^ %PATH%", stdin_prompt)
+        self.assertIn("Read-only mode", stdin_prompt)
+        self.assertNotIn("## Coda", stdin_prompt)
         self.assertIn("--output-format", argv)
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
         self.assertIn("--print-timeout", argv)
@@ -3374,10 +3405,106 @@ print(json.dumps({{
         self.assertIn("runner: agy -p", reply_read["body"])
         self.assertTrue(inv["archived"]["to_state"].startswith("archive/"))
 
-        # 7. denied_actions warning surfacing despite status=SUCCESS
-        mock_agy_denied = self._write_mock_agy(
+        # 6. Claude Code (`claude -p`) happy path + --permission-mode plan + permission_denials + cost
+        claude_proc = self.run_amail(
+            "send",
+            "--from",
+            "gemini.antigravity/my-repo",
+            "--to",
+            "opus",
+            "--thread-name",
+            "claude-review",
+            "--subject",
+            "Review schema",
+            "--body",
+            "Check /abs/path/schema.sql.\nLine 2 & %OS%",
+            "--invoke",
+            "--json",
+        )
+        self.assertIn("Bash", claude_proc.stderr)
+        claude_inv = json.loads(claude_proc.stdout)["invocation"]
+        self.assertEqual(claude_inv["harness"], "claude")
+        self.assertEqual(claude_inv["runner"], "claude")
+        self.assertEqual(claude_inv["status"], "SUCCESS")
+        self.assertEqual(claude_inv["conversation_id"], "sess-claude-456")
+        self.assertEqual(claude_inv["cost"], "$0.0152")
+        self.assertTrue(claude_inv["has_denied_actions"])
+        self.assertEqual(claude_inv["denied_action_labels"], ["Bash"])
+        c_cap = json.loads(claude_capture.read_text(encoding="utf-8"))
+        self.assertIn("--permission-mode", c_cap["argv"])
+        self.assertEqual(c_cap["argv"][c_cap["argv"].index("--permission-mode") + 1], "plan")
+        self.assertNotIn("--dangerously-skip-permissions", c_cap["argv"])
+        self.assertNotIn("schema.sql", " ".join(c_cap["argv"]))
+        self.assertIn("Check /abs/path/schema.sql.", c_cap["stdin"])
+        c_reply = json.loads(self.run_amail("read", claude_inv["reply"]["id"], "--json").stdout)
+        self.assertEqual(c_reply["frontmatter"]["from"], "cli.claude/my-repo")
+        self.assertEqual(c_reply["frontmatter"]["to"], "gemini.antigravity/my-repo")
+        self.assertIn("Headless permission denials", c_reply["body"])
+        self.assertIn("`$0.0152`" if False else "$0.0152", c_reply["body"])
+        self.assertIn("runner: claude -p", c_reply["body"])
+
+        # Per-harness toggle (`subagent.allow_claude false`) immediately blocks claude without affecting others
+        self.run_amail("config", "set", "subagent.allow_claude", "false")
+        claude_off = self.run_amail(
+            "send",
+            "--from",
+            "gemini.antigravity/my-repo",
+            "--to",
+            "opus",
+            "--subject",
+            "Disabled claude",
+            "--body",
+            "Must refuse.",
+            "--invoke",
+            expect_ok=False,
+        )
+        self.assertEqual(claude_off.returncode, 1)
+        self.assertIn("allow_claude", claude_off.stderr)
+        self.assertEqual(list((self.home / "inbox" / "claude").glob("*disabled-claude*.md")), [])
+        self.run_amail("config", "set", "subagent.allow_claude", "true")
+
+        # 7. Codex (`codex exec --sandbox read-only --json -`) happy path + JSONL usage parsing
+        codex_inv = json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "codex",
+                "--thread-name",
+                "codex-review",
+                "--subject",
+                "Review parser",
+                "--body",
+                "Inspect parser.py\nSecond line & %TEMP%",
+                "--invoke",
+                "--json",
+            ).stdout
+        )["invocation"]
+        self.assertEqual(codex_inv["harness"], "codex")
+        self.assertEqual(codex_inv["runner"], "codex")
+        self.assertEqual(codex_inv["status"], "SUCCESS")
+        self.assertEqual(codex_inv["conversation_id"], "thr-codex-789")
+        self.assertEqual(codex_inv["usage"]["input_tokens"], 1000)
+        self.assertEqual(codex_inv["usage"]["cached_tokens"], 500)
+        self.assertEqual(codex_inv["usage"]["output_tokens"], 90)
+        x_cap = json.loads(codex_capture.read_text(encoding="utf-8"))
+        self.assertEqual(x_cap["argv"][0], "exec")
+        self.assertIn("--sandbox", x_cap["argv"])
+        self.assertEqual(x_cap["argv"][x_cap["argv"].index("--sandbox") + 1], "read-only")
+        self.assertEqual(x_cap["argv"][-1], "-")
+        self.assertNotIn("danger-full-access", " ".join(x_cap["argv"]))
+        self.assertIn("Inspect parser.py", x_cap["stdin"])
+        x_reply = json.loads(self.run_amail("read", codex_inv["reply"]["id"], "--json").stdout)
+        self.assertEqual(x_reply["frontmatter"]["from"], "cli.codex/my-repo")
+        self.assertEqual(x_reply["frontmatter"]["tokens_total"], 1090)
+        self.assertIn("Codex analysis complete.", x_reply["body"])
+
+        # 8. `agy` denied_actions warning surfacing despite status=SUCCESS
+        mock_agy_denied = self._write_mock_cli(
             "agy_denied",
-            """import json
+            """import json, sys
+_ = sys.stdin.read()
 print(json.dumps({
     "conversation_id": "conv-denied-456",
     "status": "SUCCESS",
@@ -3405,7 +3532,6 @@ print(json.dumps({
             "--invoke",
             "--json",
         )
-        self.assertIn("denied_actions", denied_proc.stderr)
         self.assertIn("RunCommand", denied_proc.stderr)
         denied_payload = json.loads(denied_proc.stdout)["invocation"]
         self.assertTrue(denied_payload["has_denied_actions"])
@@ -3414,7 +3540,7 @@ print(json.dumps({
         self.assertIn("Headless permission denials", denied_reply["body"])
         self.assertIn("RunCommand (command)", denied_reply["body"])
 
-        # 8. Recursion guard refuses nested invocation
+        # 9. Recursion guard refuses nested invocation
         saved_no_invoke = self.env.get("AMAIL_NO_INVOKE")
         self.env["AMAIL_NO_INVOKE"] = "1"
         try:
@@ -3439,7 +3565,7 @@ print(json.dumps({
             else:
                 self.env["AMAIL_NO_INVOKE"] = saved_no_invoke
 
-        # 9. Remote @<node> send --invoke and gateway-received `via` invoke are both refused
+        # 10. Remote @<node> send --invoke and gateway-received `via` invoke are both refused
         self.run_amail("node", "set", "local-box")
         rem_res = self.run_amail(
             "send",
@@ -3471,43 +3597,82 @@ print(json.dumps({
             "---\n\nUntrusted remote payload.\n"
         )
         self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=gw_mail)
-        gw_inv = self.run_amail("invoke", "amail_20261203_010000_gw99", expect_ok=False)
+        gw_inv = self.run_amail("invoke", "amail_20261203_010000_gw99", "--approved", expect_ok=False)
         self.assertEqual(gw_inv.returncode, 1)
         self.assertIn("external transport", gw_inv.stderr.lower())
 
-        # 10. Existing claude inbox message refused by `amail invoke`, leaving inbox untouched
-        claude_msg = json.loads(
-            self.run_amail(
-                "send",
-                "--from",
-                "gemini.antigravity/my-repo",
-                "--to",
-                "claude/my-repo",
-                "--thread-name",
-                "passive-claude",
-                "--subject",
-                "Passive mail",
-                "--body",
-                "Hand-delivered.",
-                "--json",
-            ).stdout
-        )
-        inv_claude = self.run_amail("invoke", claude_msg["id"], expect_ok=False)
-        self.assertEqual(inv_claude.returncode, 1)
-        self.assertIn("WARNING", inv_claude.stderr)
-        self.assertIn("Anthropic", inv_claude.stderr)
-        self.assertTrue(Path(claude_msg["path"]).exists())
-
-        # 11. Sandbox failure restores message from processing/ back to inbox/ and shows sandbox hint
-        mock_agy_sandbox = self._write_mock_agy(
+        # 11. Failed `send --invoke` surfaces sent ID + invocation_error and exits 7 (not hiding sent mail!)
+        mock_agy_sandbox = self._write_mock_cli(
             "agy_sandbox",
             """import sys
+_ = sys.stdin.read()
 print("Failed to start: open /Users/example/.gemini/antigravity-cli/installation_id: operation not permitted", file=sys.stderr)
 sys.exit(1)
 """,
         )
         self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_sandbox))
-        agy_msg = json.loads(
+        partial_res = self.run_amail(
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "antigravity/my-repo",
+            "--thread-name",
+            "sandbox-recovery",
+            "--subject",
+            "Sandbox error recovery",
+            "--body",
+            "Test restore on failure.",
+            "--invoke",
+            "--json",
+            expect_ok=False,
+        )
+        self.assertEqual(partial_res.returncode, 7)
+        partial_json = json.loads(partial_res.stdout)
+        self.assertTrue(partial_json["id"].startswith("amail_"))
+        self.assertIsNone(partial_json["invocation"])
+        self.assertIn("sandbox", partial_json["invocation_error"].lower())
+        self.assertTrue(Path(partial_json["path"]).exists(), "Failed invoke must restore inbox message")
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # 12. Sender ownership / human approval gate + processing/ refusal + --no-reply stays in inbox/
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_ok))
+        # Different caller without --approved must be refused (Invariant 3)
+        unapproved = self.run_amail(
+            "invoke",
+            partial_json["id"],
+            "--from",
+            "cli.codex/my-repo",
+            expect_ok=False,
+        )
+        self.assertEqual(unapproved.returncode, 1)
+        self.assertIn("does not match message sender", unapproved.stderr)
+
+        # --no-reply with matching sender leaves the message cleanly in inbox/ (NOT stranded in processing/!)
+        noreply = json.loads(
+            self.run_amail(
+                "invoke",
+                partial_json["id"],
+                "--from",
+                "cli.claude/my-repo",
+                "--no-reply",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(noreply["status"], "SUCCESS")
+        self.assertIsNone(noreply["reply"])
+        self.assertIsNone(noreply["archived"])
+        self.assertTrue(Path(partial_json["path"]).exists(), "--no-reply must keep message in inbox/")
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # Message already claimed into processing/ must be refused by `invoke`
+        self.run_amail("move", partial_json["id"], "processing")
+        in_proc = self.run_amail("invoke", partial_json["id"], "--approved", expect_ok=False)
+        self.assertEqual(in_proc.returncode, 1)
+        self.assertIn("inbox/", in_proc.stderr)
+
+        # Fresh message invoked by another caller WITH explicit --approved succeeds
+        other_msg = json.loads(
             self.run_amail(
                 "send",
                 "--from",
@@ -3515,26 +3680,26 @@ sys.exit(1)
                 "--to",
                 "antigravity/my-repo",
                 "--thread-name",
-                "sandbox-recovery",
+                "approved-invoke",
                 "--subject",
-                "Sandbox error recovery",
+                "Human approved invoke",
                 "--body",
-                "Test restore on failure.",
+                "Approved after Workflow 2.",
                 "--json",
             ).stdout
         )
-        sb_res = self.run_amail("invoke", agy_msg["id"], expect_ok=False)
-        self.assertEqual(sb_res.returncode, 1)
-        self.assertIn("sandbox", sb_res.stderr.lower())
-        self.assertTrue(Path(agy_msg["path"]).exists(), "Failed invoke must restore inbox message")
-        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
-
-        # 12. --no-reply returns result without posting reply or archiving
-        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy_ok))
-        noreply = json.loads(self.run_amail("invoke", agy_msg["id"], "--no-reply", "--json").stdout)
-        self.assertEqual(noreply["status"], "SUCCESS")
-        self.assertIsNone(noreply["reply"])
-        self.assertIsNone(noreply["archived"])
+        approved_res = json.loads(
+            self.run_amail(
+                "invoke",
+                other_msg["id"],
+                "--from",
+                "cli.codex/my-repo",
+                "--approved",
+                "--json",
+            ).stdout
+        )
+        self.assertEqual(approved_res["status"], "SUCCESS")
+        self.assertIsNotNone(approved_res["reply"])
 
 
 if __name__ == "__main__":

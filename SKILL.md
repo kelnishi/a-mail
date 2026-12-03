@@ -113,25 +113,24 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
    - Always use `~/.a-mail/bin/amail` for listing, reading, sending, and moving
      messages so timestamps, IDs, YAML frontmatter, and atomic writes remain
      consistent. Do not hand-craft `.md` files directly in `~/.a-mail/inbox/`.
-5. **No Automatic Harness Spawning (Opt-In `agy -p` Only)**:
+5. **No Automatic Harness Spawning (Opt-In Local Headless Runners Only)**:
    - Never auto-spawn another AI harness in response to incoming mail, hooks,
      or watchers. Communication is asynchronous via `~/.a-mail/` by default.
    - Explicit, user-authorized headless subagent invocation (`amail invoke` /
      `amail send --invoke` / MCP `amail_invoke` / `amail_send(..., invoke=true)`)
-     is **opt-in** (`subagent.enabled: true`) and permitted **only** for
-     unmodified Google Antigravity (`agy -p`, per Google Antigravity Additional
-     Terms of Service Section 6, effective Dec 1, 2026;
-     `https://antigravity.google/terms`).
-   - **Never attempt to invoke `claude`** (or Claude aliases such as `opus`,
-     `sonnet`, `haiku`, `fable`, `cc`) as a subagent: `a-mail` warns and rejects
-     it because Anthropic's Consumer Terms of Service (`https://www.anthropic.com/legal/consumer-terms`)
-     prohibit routing consumer Claude subscriptions through third-party
-     orchestrators without pay-as-you-go API billing. Send standard passive
-     a-mail to Claude instead.
-   - Only pass `--invoke` / call `amail_invoke` when the user explicitly asks to
-     run Antigravity headlessly right now (and note `agy` must run outside a
-     strict Bash sandbox, e.g. via `amail mcp` or unsandboxed shell). Always
-     check `denied_actions` in the returned JSON. See `docs/SUBAGENT-POLICY.md`.
+     is **opt-in** (`subagent.enabled: true`) and supports the permitted local
+     subset of official CLIs: **Antigravity (`agy -p`)**, **Claude Code
+     (`claude -p`, subject to Anthropic's June 15, 2026 pause notice; toggleable
+     via `subagent.allow_claude`)**, and **Codex (`codex exec`)**.
+   - **Mandatory approval gate for `amail invoke` / `amail_invoke`**: Only pass
+     `--invoke` on `send` when the user asks to delegate right now, and **NEVER**
+     call `amail invoke` / `amail_invoke` with `--approved` / `human_approved: true`
+     on an inbox message written by another local session until you have first
+     summarized it and obtained explicit human approval via **Workflow 2**.
+   - Always check `denied_actions` / `has_denied_actions` in the returned JSON
+     (note `agy` must run outside a strict Bash sandbox, e.g. via `amail mcp`,
+     and `send --invoke` exits `7` with `invocation_error` if the message was
+     sent but invocation failed). See `docs/SUBAGENT-POLICY.md`.
 6. **Honest Coda Reporting (Token Spend & Quotas)**:
    - Every outgoing a-mail (both initial handoffs and replies) MUST include a
      `## Coda` section reporting model, token spend, context window usage, and
@@ -447,10 +446,11 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
    | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
-   | `subagent.enabled` | `false` | Opt-in gate for human-authorized on-demand headless subagent invocation (`antigravity` unmodified `agy -p` only; warns & rejects `claude`). |
-   | `subagent.timeout` | `300` | Default timeout in seconds passed to `agy --print-timeout` (`>= 10`). |
-   | `subagent.agy_bin` | `agy` | Executable name or path for the unmodified official Antigravity CLI. |
-   | `subagent.default_model` | `""` | Optional default model ID passed to `agy --model` (empty = `agy` default). |
+   | `subagent.enabled` | `false` | Master opt-in gate for human-authorized on-demand headless subagent invocation (`agy -p`, `claude -p`, `codex exec`). |
+   | `subagent.allow_antigravity` / `allow_claude` / `allow_codex` | `true` | Per-harness toggles when `subagent.enabled=true` (e.g. set `subagent.allow_claude false` if Anthropic ends the June 15, 2026 pause). |
+   | `subagent.timeout` | `300` | Default timeout in seconds for headless subagent runs (`>= 10`). |
+   | `subagent.agy_bin` / `claude_bin` / `codex_bin` | `agy` / `claude` / `codex` | Executable names or paths for the official local CLIs. |
+   | `subagent.agy_model` / `claude_model` / `codex_model` | `""` | Optional default model IDs passed to `--model` (empty = runner default). |
 
 3. **Apply changes via CLI** (never hand-edit `~/.a-mail/config.json` directly):
    ```bash
@@ -482,8 +482,8 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
 | `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
-| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--invoke] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; optional opt-in `--invoke` for local `antigravity` via `agy -p`) |
-| `~/.a-mail/bin/amail invoke <id\|thread_name> [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--json]` | Opt-in: invoke unmodified local `agy -p` on an existing local Antigravity message, check `denied_actions`, and auto-reply + archive (warns & rejects `claude`) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--invoke] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; optional opt-in `--invoke` for local `antigravity`/`claude`/`codex`; exit `7` if sent but invocation failed) |
+| `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (sender-verified unless `--approved` after Workflow 2 review), inspect denials, and auto-reply + archive |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |

@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -277,13 +277,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": (
                         "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
-                        "(requires subagent.enabled=true; permitted only for unmodified Antigravity 'agy -p'; "
-                        "warns and rejects 'claude' due to Anthropic Consumer ToS)."
+                        "(requires subagent.enabled=true; supports antigravity 'agy -p', claude 'claude -p', "
+                        "and codex 'codex exec'). If sending succeeds but invocation fails, returns the sent "
+                        "message metadata alongside 'invocation_error' so callers never duplicate the send."
                     ),
                 },
                 "subagent_model": {
                     "type": "string",
-                    "description": "Optional exact CLI model ID passed to 'agy --model' when invoke=true.",
+                    "description": "Optional exact CLI model ID passed to the runner's --model flag when invoke=true.",
                 },
                 "subagent_timeout": {
                     "type": "integer",
@@ -292,7 +293,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "read_only": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Include read-only prompt constraints when invoke=true (default: true; never passes --dangerously-skip-permissions).",
+                    "description": "Run in read-only mode by default (claude --permission-mode plan, codex --sandbox read-only, agy read-only prompt + denied_actions check; never passes --dangerously-skip-permissions or danger-full-access).",
                 },
                 **CODA_SCHEMA_PROPS,
             },
@@ -302,26 +303,36 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "amail_invoke",
         "description": (
-            "Opt-in: invoke an unmodified local headless subagent ('agy -p' for antigravity) on an "
-            "existing local a-mail message (in inbox/ or processing/) and post its response back as "
-            "an amail reply. Requires subagent.enabled=true, refuses remote/gateway-delivered mail "
-            "and recursive invocations, inspects denied_actions, and warns & rejects 'claude' due "
-            "to Anthropic Consumer Terms of Service."
+            "Opt-in: invoke a permitted local headless subagent ('agy -p' for antigravity, 'claude -p' "
+            "for claude, or 'codex exec' for codex) on an unread local inbox a-mail message and post "
+            "its response back as an amail reply. Requires subagent.enabled=true, restricts to inbox/ "
+            "only, refuses remote/gateway-delivered mail and recursive invocations, and verifies caller "
+            "matches 'from' unless human_approved=true (you MUST summarize any other session's message "
+            "and obtain explicit human approval via Workflow 2 before setting human_approved=true)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "description": "Local message ID or thread_name in inbox/ or processing/.",
+                    "description": "Local unread message ID or thread_name in inbox/.",
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Optional caller address to verify sender ownership (defaults to auto-identified self).",
+                },
+                "human_approved": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true ONLY after presenting the Workflow 2 summary and obtaining explicit human approval to invoke an inbox message written by another session.",
                 },
                 "subagent_model": {
                     "type": "string",
-                    "description": "Optional exact CLI model ID passed to 'agy --model'.",
+                    "description": "Optional exact CLI model ID passed to the runner's --model flag.",
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Optional timeout in seconds passed to 'agy --print-timeout' (>= 10; defaults to subagent.timeout).",
+                    "description": "Optional timeout in seconds (>= 10; defaults to subagent.timeout).",
                 },
                 "cwd": {
                     "type": "string",
@@ -330,7 +341,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "read_only": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Include explicit read-only constraints in the subagent prompt (default: true).",
+                    "description": "Run in read-only mode by default (default: true; never passes --dangerously-skip-permissions or danger-full-access).",
                 },
                 "rsvp": {
                     "type": "string",
@@ -341,7 +352,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "no_reply": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Return the subagent result without auto-posting a reply or archiving the original.",
+                    "description": "Return the subagent result without posting a reply or moving the message out of inbox/.",
                 },
             },
             "required": ["target"],
@@ -827,25 +838,36 @@ def _dispatch_tool(
             core._preflight_send_invoke(home, send_ns)
         sent = core._send_core(home, send_ns)
         if invoke_flag:
-            sent["invocation"] = core._invoke_core(
-                home,
-                sent["id"],
-                subagent_model=subagent_model,
-                timeout=subagent_timeout,
-                cwd=cwd_arg,
-                read_only=read_only,
-                rsvp="no",
-                no_reply=False,
-                emit_warnings=False,
-            )
+            try:
+                sent["invocation"] = core._invoke_core(
+                    home,
+                    sent["id"],
+                    caller=sent["from"],
+                    approved=False,
+                    subagent_model=subagent_model,
+                    timeout=subagent_timeout,
+                    cwd=cwd_arg,
+                    read_only=read_only,
+                    rsvp="no",
+                    no_reply=False,
+                    emit_warnings=False,
+                )
+            except core.AmailError as exc:
+                sent["invocation"] = None
+                sent["invocation_error"] = str(exc)
         return sent
 
     if name == "amail_invoke":
         if arguments.get("target") is None:
             raise core.AmailError("Missing required argument: 'target'.")
+        caller_raw = arguments.get("from")
+        if not caller_raw:
+            caller_raw = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
         return core._invoke_core(
             home,
             str(arguments["target"]),
+            caller=_str_or_none(caller_raw),
+            approved=bool(arguments.get("human_approved", False)),
             subagent_model=_str_or_none(arguments.get("subagent_model")),
             timeout=_int_or_none(core, arguments.get("timeout"), "timeout"),
             cwd=cwd_arg,
