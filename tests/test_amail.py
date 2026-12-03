@@ -3821,6 +3821,25 @@ sys.exit(1)
             {"event": "user", "message": {"role": "user", "content": "line one\nline two & ^ %PATH%"}},
         )
 
+    def test_claude_json_parsing_matches_real_cli_output(self) -> None:
+        """Fields from a real `claude -p --output-format json` run (Claude Code 2.1.335)."""
+        amail_mod = self._load_amail_module()
+        parsed = amail_mod._parse_claude_json_output(json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+            "result": "PINEAPPLE", "stop_reason": "end_turn", "permission_denials": [],
+            "total_cost_usd": 0.411604,
+            "usage": {
+                "input_tokens": 2, "cache_creation_input_tokens": 51242, "cache_read_input_tokens": 0,
+                "output_tokens": 83, "output_tokens_details": {"thinking_tokens": 73},
+            },
+        }))
+        self.assertEqual(parsed["status"], "SUCCESS")
+        self.assertEqual(parsed["response"], "PINEAPPLE")
+        self.assertEqual(parsed["cost"], "$0.4116")
+        self.assertEqual(parsed["usage"]["reasoning_tokens"], 73)
+        self.assertEqual(parsed["usage"]["cached_tokens"], 0)
+        self.assertEqual(parsed["usage"]["total_tokens"], 2 + 51242 + 0 + 83)
+
     def test_invoke_approved_has_no_force_alias(self) -> None:
         self.run_amail("init")
         res = self.run_amail("invoke", "nothing", "--force", expect_ok=False)
