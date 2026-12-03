@@ -15,6 +15,25 @@ Historically, `a-mail` prohibited all harness spawning for **two distinct reason
 
 Each vendor documents a headless mode for its official CLI (`agy -p`, `claude -p`, `codex exec`), and the published terms cited below draw a line between running that CLI locally for your own individual tasks and extracting credentials, proxying the model, or pooling/reselling subscription access. `a-mail` only does the former: it runs the official CLI on your machine, on your explicit request, and lets the CLI manage its own authentication, system prompt, and tools. How explicitly each vendor addresses this differs; the per-harness sections below say what each source does and does not say.
 
+
+### What the terms ask, and why we agree with them
+
+Read together, the three vendors' terms come down to three rules. The terms state the rules but mostly not their reasons; the reasons below are the project's reading (OpenAI's terms come closest to stating one). We agree with them, which is why `a-mail` keeps all three constraints even where a vendor's wording leaves room.
+
+| Rule | Why it exists | How `a-mail` keeps it |
+| :--- | :--- | :--- |
+| **1. Work runs through the vendor's own harness.** | The vendor's system prompt, tools and permission model carry its safety guardrails. A model driven by someone else's agent loop runs without them. | Runs the unmodified official CLI, which keeps its own agent loop, system prompt, tools and permission rules. `a-mail` sends a scoped task brief, never raw chat history or tool schemas. |
+| **2. A subscription buys the product, not direct model inference.** | Raw model access from a consumer plan would allow distillation and bulk extraction of model output and context. API keys exist for direct access, under API terms. | Never calls a model API with subscription credentials. Each run is one brief in and one reply out, for the user's own task. |
+| **3. Subscription credentials stay inside the vendor's client, used by their owner.** | A token copied into another tool can leak, and once it is shared, the owner can no longer see or answer for what is done with it. | Never reads, copies or stores tokens; each CLI manages its own login. Runs only on the user's machine at their request, and refuses to invoke remote or gateway mail, so other people cannot spend the user's plan through it. |
+
+How explicitly each vendor states the rules differs:
+
+* **Antigravity** states all three: no raw model proxy or runtime modification, a Gemini API key for direct model access, and no OAuth tokens or other credentials outside the official runtime.
+* **Anthropic** states rules 2 and 3. Automated access needs an API key or explicit permission, which the Help Center gives for `claude -p`, and Claude.ai credentials and session tokens may not be collected or intermediated. Its pages do not require Claude Code's own system prompt; `a-mail` keeps rule 1 anyway.
+* **OpenAI** forbids sharing account credentials, programmatically extracting output, bypassing safety mitigations, and using output to build competing models. Its Codex docs do not address harness or plan scope directly.
+
+Section 2 quotes each source.
+
 > **Not legal advice.** This is the project's reading of the cited pages at the time of writing. Terms change; check them before enabling a runner, and disable it with `subagent.allow_<harness> false` if they change.
 
 Reason #2 (the **human approval gate**) remains unchanged. Accordingly, `a-mail` enforces a strict split:
