@@ -2496,34 +2496,72 @@ def cmd_retract(args: argparse.Namespace) -> int:
     return 0
 
 
-def _find_wait_target(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]]:
-    """Locate a message for `amail wait` by message ID, thread_name, or thread_id."""
-    try:
-        state, path, meta, _ = find_message(home, identifier)
-        return state, path, meta
-    except AmailError:
-        pass
+def _wait_state_rank(state_label: str) -> int:
+    """Rank bus states from least to most terminal for deduplicating in-transit copies."""
+    if state_label.startswith("archive"):
+        return 3
+    if state_label.startswith("processing"):
+        return 2
+    if state_label.startswith("outbox"):
+        return 1
+    return 0
 
-    # Fallback: match by thread_id or thread_name (pick newest message in that thread)
+
+def _find_wait_target(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]]:
+    """Locate a message for `amail wait` by message ID, thread_name, or thread_id.
+
+    Tolerates concurrent state transitions (e.g. `amail close` writing `archive/`
+    before unlinking `inbox/`) by deduplicating same-ID in-transit copies and
+    retrying briefly if a file moved between directory listing and read.
+    """
     key = identifier.strip()
+    if not key or "/" in key or "\\" in key or ".." in key:
+        raise AmailError(f"Invalid message identifier {identifier!r}.")
     key_lower = key.lower()
-    matches: List[Tuple[float, str, Path, Dict[str, Any]]] = []
-    for state_label, path in iter_state_files(home, state="all", agent=None):
+
+    for attempt in range(3):
         try:
-            meta, _ = parse_message_file(path)
+            state, path, meta, _ = find_message(home, identifier)
+            return state, path, meta
         except AmailError:
-            continue
-        if (
-            str(meta.get("thread_id") or "") == key
-            or str(meta.get("thread_name") or "").strip().lower() == key_lower
-        ):
-            created_dt = parse_created_at(meta, path)
-            matches.append((created_dt.timestamp(), state_label, path, meta))
-    if not matches:
-        raise AmailError(f"Message or thread not found: {identifier!r}.")
-    matches.sort(key=lambda item: item[0])
-    _, state_label, path, meta = matches[-1]
-    return state_label, path, meta
+            pass
+
+        exact_matches: List[Tuple[int, str, Path, Dict[str, Any]]] = []
+        thread_matches: List[Tuple[float, int, str, Path, Dict[str, Any]]] = []
+        for state_label, path in iter_state_files(home, state="all", agent=None):
+            try:
+                meta, _ = parse_message_file(path)
+            except AmailError:
+                continue
+            mid = str(meta.get("id") or "")
+            if mid == key or path.name == key or path.stem == key:
+                exact_matches.append((_wait_state_rank(state_label), state_label, path, meta))
+                continue
+            if (
+                str(meta.get("thread_id") or "") == key
+                or str(meta.get("thread_name") or "").strip().lower() == key_lower
+            ):
+                created_dt = parse_created_at(meta, path)
+                thread_matches.append((created_dt.timestamp(), _wait_state_rank(state_label), state_label, path, meta))
+
+        if exact_matches:
+            unique_ids = {str(m[3].get("id") or m[2].stem) for m in exact_matches}
+            if len(unique_ids) > 1:
+                paths = ", ".join(str(m[2]) for m in exact_matches)
+                raise AmailError(f"Ambiguous identifier {identifier!r}; matched multiple files: {paths}")
+            exact_matches.sort(key=lambda item: item[0])
+            _, state_label, path, meta = exact_matches[-1]
+            return state_label, path, meta
+
+        if thread_matches:
+            thread_matches.sort(key=lambda item: (item[0], item[1]))
+            _, _, state_label, path, meta = thread_matches[-1]
+            return state_label, path, meta
+
+        if attempt < 2:
+            time.sleep(0.02)
+
+    raise AmailError(f"Message or thread not found: {identifier!r}.")
 
 
 def _file_mtime_ns(path: Path) -> int:
@@ -2560,9 +2598,10 @@ def _check_wait_state(
             continue
         mid = str(meta.get("id") or path.stem)
         if mid == target_id:
-            target_state = state_label
-            target_path = path
-            target_meta = meta
+            if target_state is None or _wait_state_rank(state_label) >= _wait_state_rank(target_state):
+                target_state = state_label
+                target_path = path
+                target_meta = meta
             continue
         m_from = str(meta.get("from") or "").strip().lower()
         # Ignore messages sent by the waiting sender themselves (unless self-addressed),
