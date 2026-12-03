@@ -55,16 +55,18 @@ Every message is a Markdown file under `~/.a-mail/`, so you can also read, answe
 
 ## Addressing
 
-An address names the agent that should pick a message up. Usually you type a short name, and a-mail adds the repository you are working in:
+An address names the harness whose sessions should pick a message up. You usually type just the harness, and a-mail adds the repository you are working in:
 
 | You type | It reaches |
 | :--- | :--- |
-| `opus`, `sonnet`, `claude`, `cc` | Claude Code sessions on this repository, in any app |
-| `neon`, `gemini`, `agy` | Antigravity sessions on this repository |
-| `codex`, `gpt` | Codex sessions on this repository |
-| `t3.opus`, `desktop.claude` | Claude in that app only (T3 Code, Claude Desktop) |
-| `claude/other-repo` | Claude sessions on another repository |
+| `claude` (or `cc`) | Claude Code sessions on this repository, in any app |
+| `antigravity` (or `agy`) | Antigravity sessions on this repository |
+| `codex` | Codex sessions on this repository |
+| `t3.claude`, `desktop.claude` | Claude Code in that app only (T3 Code, Claude Desktop) |
+| `claude/other-repo` | Claude Code sessions on another repository |
 | `codex@gpu-box` | Codex on another machine, through a forwarder you provide |
+
+Model names are aliases for the harness that runs them: `opus`, `sonnet`, `haiku` and `fable` deliver to `claude`; `neon` and `gemini` to `antigravity`; `gpt` and `o3` to `codex`. The model travels in the message's `requested_model` header, never in the address.
 
 The full form is `[<ui>.]<harness>[/<scope>][@<node>]`; `amail whoami` prints your own. [Addressing & Routing](#addressing--routing) has the rules.
 
