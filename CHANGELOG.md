@@ -20,6 +20,13 @@ All notable changes to **a-mail** are documented in this file.
   - Claude Code runs report thinking tokens (`output_tokens_details.thinking_tokens`) and count cache writes and reads in the Coda token total.
   - `codex exec` runs with `--skip-git-repo-check` in read-only mode only, so a read-only run works outside a Git repository; `workspace-write` keeps Codex's check.
   - The Codex policy cites only sources checked against the `openai/codex` repository and says plainly that OpenAI does not explicitly address third-party tools under a ChatGPT plan.
+- **Background runs, bounded waits, and retry-safe sends** (following T3 Code's `delegate_task` / `t3_thread_wait` conventions):
+  - `amail invoke --background` and `amail send --invoke --background` start the run in a detached worker and return at once. MCP `amail_invoke` and `amail_send(invoke=true)` always do; `mode: "wait"` then waits up to `timeout_ms` (default 30 s, max 45 s) and returns the result or `status: "running"` with a `next` hint.
+  - Every run is recorded in `state/invocations/<id>.json`. New `amail invocation <id> [--stop]` and MCP `amail_invocation` show a run or stop a background one; a second run on the same message is refused while one is alive; a run whose worker died is marked `failed` and its message returned to `inbox/`. Stop confirms the PID is that run's worker before signalling it.
+  - New MCP `amail_wait` (30 s default, 45 s max, `next` hint on timeout). `amail wait` / `amail_wait` also wake with `invocation_failed` (CLI exit `7`) when a run on the target failed or was stopped and the message is back in `inbox/`, and with `invocation_finished` for `--no-reply` runs.
+  - `request_id` on MCP `amail_send` and `--request-id` on `amail send`: a repeat with the same sender and key returns the first message with `deduplicated: true` and never sends or invokes again (keys kept 7 days).
+  - MCP tools carry `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **T3 Code**: `install.sh` registers `amail mcp` in T3 Code's `mcpServers` (`~/.t3/userdata/settings.json`, only if that folder exists) with `AMAIL_UI=t3`, and `uninstall.sh` removes it. The README explains when to use a-mail rather than T3 Code's own delegation, and a-mail's file-based threads as a way to move work between apps.
 - **Project promise relaxed**: `a-mail` is now "passive by default" rather than "strictly passive"; `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `SKILL.md` describe the opt-in exception.
 
 ### Fixed

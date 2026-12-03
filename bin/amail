@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 
+# Absolute path of this script, for starting background workers (`_invoke-worker`).
+AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
+
 VERSION = "0.5.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
@@ -1692,6 +1695,128 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+REQUEST_ID_TTL_SECONDS = 7 * 24 * 3600
+# A marker whose message never appeared after this long is a crashed send, not one in flight.
+REQUEST_ID_STALE_SECONDS = 30.0
+
+
+def validate_request_id(raw: Any) -> str:
+    value = str(raw or "").strip()
+    if not REQUEST_ID_RE.match(value):
+        raise AmailError(
+            f"Invalid request_id {raw!r}: use 1-128 characters from letters, digits, '.', '_', ':' and '-'."
+        )
+    return value
+
+
+def _request_marker_path(home: Path, sender: str, request_id: str) -> Path:
+    digest = hashlib.sha256(f"{sender.strip().lower()}\n{request_id}".encode("utf-8")).hexdigest()[:40]
+    return home / "state" / "requests" / f"{digest}.json"
+
+
+def _prune_request_markers(req_dir: Path) -> None:
+    cutoff = time.time() - REQUEST_ID_TTL_SECONDS
+    try:
+        entries = list(req_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.suffix == ".json" and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            continue
+
+
+def _read_request_marker(marker: Path) -> Optional[Dict[str, Any]]:
+    for _ in range(20):
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("message_id"):
+                return data
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)  # The first sender is still writing it.
+    return None
+
+
+def _claim_request_id(
+    home: Path, sender: str, request_id: str, msg_id: str, timestamp: str
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Reserve (sender, request_id) for msg_id. Returns (marker, None) or (None, prior message ID)."""
+    marker = _request_marker_path(home, sender, request_id)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    _prune_request_markers(marker.parent)
+    record = json.dumps(
+        {"request_id": request_id, "from": sender, "message_id": msg_id, "created_at": timestamp}
+    ).encode("utf-8")
+    for _ in range(2):
+        try:
+            fd = os.open(
+                str(marker), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
+            )
+        except FileExistsError:
+            prior = _read_request_marker(marker)
+            prior_id = str((prior or {}).get("message_id") or "")
+            if prior_id and find_messages_by_id(home, prior_id):
+                return None, prior_id
+            try:
+                age = time.time() - marker.stat().st_mtime
+            except OSError:
+                age = REQUEST_ID_STALE_SECONDS + 1
+            if age <= REQUEST_ID_STALE_SECONDS:
+                raise AmailTemporaryError(
+                    f"A send with request_id {request_id!r} is still in progress; retry in a moment."
+                )
+            try:
+                marker.unlink()  # Left by a send that crashed before writing its message.
+            except OSError:
+                pass
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(record)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return marker, None
+    raise AmailTemporaryError(f"Could not reserve request_id {request_id!r}; retry in a moment.")
+
+
+def _deduplicated_send_result(home: Path, prior_id: str, request_id: str, local_node: str) -> Dict[str, Any]:
+    state, path, meta, _ = find_message(home, prior_id)
+    to_raw = str(meta.get("to") or "")
+    to_node: Optional[str] = None
+    if to_raw:
+        try:
+            to_node = parse_address(to_raw, field="to")[2]
+        except AmailError:
+            to_node = None
+    is_remote = bool(to_node and to_node != local_node)
+    result: Dict[str, Any] = {
+        "id": str(meta.get("id") or prior_id),
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "in_reply_to": meta.get("in_reply_to"),
+        "from": meta.get("from"),
+        "to": meta.get("to"),
+        "reply_to": meta.get("reply_to"),
+        "subject": meta.get("subject"),
+        "priority": meta.get("priority") or "normal",
+        "created_at": meta.get("created_at"),
+        "delivery": "outbox" if is_remote else "local",
+        "target_node": to_node if is_remote else local_node,
+        "path": str(path),
+        "state": state,
+        "request_id": request_id,
+        "deduplicated": True,
+    }
+    if meta.get("rsvp"):
+        result["rsvp"] = meta.get("rsvp")
+    return result
+
+
 def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     cfg = load_config(home)
     local_node = get_local_node(cfg)
@@ -1929,7 +2054,24 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         raise AmailTooLargeError(
             f"Message size ({content_bytes} bytes) exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
         )
-    atomic_write_text(target, content)
+    # Idempotent retries: a send that repeats (sender, request_id) returns the first message
+    # instead of delivering a duplicate (an MCP client retrying after a timeout, for example).
+    request_id = getattr(args, "request_id", None)
+    request_marker: Optional[Path] = None
+    if request_id is not None:
+        request_id = validate_request_id(request_id)
+        request_marker, prior_id = _claim_request_id(home, sender, request_id, msg_id, timestamp)
+        if prior_id is not None:
+            return _deduplicated_send_result(home, prior_id, request_id, local_node)
+    try:
+        atomic_write_text(target, content)
+    except BaseException:
+        if request_marker is not None:
+            try:
+                request_marker.unlink()
+            except OSError:
+                pass
+        raise
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -1955,6 +2097,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     if resolved_tokens_total is not None:
         result["tokens_total"] = resolved_tokens_total
     result["coda_appended"] = should_append_coda
+    if request_id is not None:
+        result["request_id"] = request_id
     return result
 
 
@@ -2524,6 +2668,7 @@ def _run_subagent_process(
     env: Dict[str, str],
     input_bytes: bytes,
     timeout: int,
+    on_start: Optional[Any] = None,
 ) -> Tuple[int, bytes, bytes]:
     """Run a subagent CLI with stdin input and a timeout that stops the whole process tree.
 
@@ -2567,6 +2712,8 @@ def _run_subagent_process(
             **popen_kwargs,
         )
         try:
+            if on_start is not None:
+                on_start(proc.pid)
             stdout, stderr = proc.communicate(input=input_bytes, timeout=timeout)
         except BaseException:
             # Timeout, Ctrl-C (the runner's own session never sees it), or SIGTERM/SIGHUP.
@@ -2677,7 +2824,237 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     }
 
 
-def _invoke_core(
+SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# A background job whose worker has not recorded its PID after this many seconds is dead.
+SUBAGENT_WORKER_START_GRACE = 30.0
+# A job still marked running this long after its hard timeout is treated as dead, even if
+# its recorded PID is alive (the PID may have been reused after a crash or reboot).
+SUBAGENT_JOB_DEADLINE_GRACE = 300.0
+SUBAGENT_STOP_WAIT_SECONDS = 10.0
+
+# Returned with every background start and every wait that times out. It follows T3 Code's
+# delegate_task guidance: do not poll; let the reply arrive, or wait in bounded steps.
+SUBAGENT_NEXT_HINT = (
+    "The subagent runs in the background and posts its reply to this thread as a-mail. "
+    "Do not poll in a loop. Carry on or end your turn and read the reply later (amail check), "
+    "or call amail_wait / `amail wait` (MCP waits are capped at 45 s per call) if you have nothing "
+    "else to do. The thread is plain files, so a person can also pick it up in any app that reads "
+    "a-mail; if the run fails or is stopped, the message goes back to the inbox."
+)
+
+
+def _invocation_job_path(home: Path, msg_id: str) -> Path:
+    if not SUBAGENT_JOB_ID_RE.match(msg_id):
+        raise AmailError(f"Message ID {msg_id!r} cannot be used for a subagent job record.")
+    return home / "state" / "invocations" / f"{msg_id}.json"
+
+
+def _load_invocation_job(home: Path, msg_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        path = _invocation_job_path(home, msg_id)
+    except AmailError:
+        return None
+    for attempt in range(3):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            # Replaced mid-read on Windows, or unreadable: retry briefly, then give up.
+            if attempt < 2:
+                time.sleep(0.02)
+                continue
+            return None
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _write_invocation_job(home: Path, job: Dict[str, Any]) -> None:
+    job["updated_at"] = format_iso_timestamp(now_local())
+    atomic_write_text(_invocation_job_path(home, str(job["target_id"])), json.dumps(job, indent=2) + "\n")
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Best-effort check that a process exists. Never signals the process."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill on Windows terminates the target, so use the Win32 API instead.
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, not ours
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except (AttributeError, OSError):
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _process_command_line(pid: int) -> Optional[str]:
+    """Return a process's command line, or None if it cannot be read."""
+    proc_file = Path(f"/proc/{pid}/cmdline")
+    if proc_file.exists():
+        try:
+            return proc_file.read_bytes().replace(b"\0", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            return None
+    if os.name == "nt":
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+        ]
+    else:
+        cmd = ["ps", "-ww", "-o", "command=", "-p", str(int(pid))]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    text = out.stdout.decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+def _is_invoke_worker(pid: int, msg_id: str) -> bool:
+    """True only if `pid` is the background worker for msg_id (guards against PID reuse)."""
+    cmdline = _process_command_line(pid)
+    return bool(cmdline and "_invoke-worker" in cmdline and msg_id in cmdline)
+
+
+def _restore_claimed_message(job: Dict[str, Any]) -> None:
+    """Put a claimed message back where it was (inbox/) after a failed or stopped run."""
+    claimed = job.get("claimed_path")
+    source = job.get("source_path")
+    if not claimed or not source:
+        return
+    claimed_path, source_path = Path(str(claimed)), Path(str(source))
+    if claimed_path.exists() and not source_path.exists():
+        try:
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(claimed_path, source_path)
+        except OSError:
+            pass
+
+
+def _job_result_summary(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The invoke result as stored in a job record (response capped like a reply body)."""
+    summary = dict(result)
+    response = str(summary.get("response") or "")
+    trimmed, was_truncated = _truncate_utf8(response, SUBAGENT_MAX_REPLY_BYTES)
+    summary["response"] = trimmed
+    if was_truncated:
+        summary["response_truncated"] = True
+    return summary
+
+
+def _finish_invocation_job(
+    home: Path,
+    job: Dict[str, Any],
+    status: str,
+    *,
+    error: Optional[str] = None,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    job["status"] = status
+    job["finished_at"] = format_iso_timestamp(now_local())
+    job["finished_ts"] = time.time()
+    job.pop("prompt", None)  # The brief is only needed while the run is pending.
+    if error:
+        job["error"] = error
+    if result is not None:
+        job["result"] = _job_result_summary(result)
+        reply = result.get("reply") or {}
+        job["reply_id"] = reply.get("id")
+        job["post_error"] = result.get("post_error")
+    try:
+        _write_invocation_job(home, job)
+    except (OSError, AmailError):
+        # Never let bookkeeping mask the outcome of a run that already happened.
+        pass
+
+
+def _refresh_invocation_job(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
+    """Mark a 'running' job whose worker is gone as failed and return its message to inbox/."""
+    if job.get("status") != "running":
+        return job
+    pid = job.get("worker_pid")
+    age = time.time() - float(job.get("started_ts") or 0)
+    if isinstance(pid, int) and pid > 0:
+        overdue = age > float(job.get("hard_timeout") or 0) + SUBAGENT_JOB_DEADLINE_GRACE
+        dead = overdue or not _pid_alive(pid)
+    else:
+        dead = age > SUBAGENT_WORKER_START_GRACE
+    if not dead:
+        return job
+    latest = _load_invocation_job(home, str(job["target_id"])) or job
+    if latest.get("status") != "running" or latest.get("worker_pid") != pid:
+        return latest  # The worker finished (or a new run started) since we read the record.
+    _restore_claimed_message(latest)
+    _finish_invocation_job(
+        home,
+        latest,
+        "failed",
+        error=(
+            "The subagent worker exited before finishing (it was killed, crashed, or the machine "
+            "restarted). The message was returned to inbox/."
+        ),
+    )
+    return latest
+
+
+def _invocation_status_view(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
+    keys = (
+        "target_id",
+        "thread_id",
+        "thread_name",
+        "harness",
+        "runner",
+        "mode",
+        "status",
+        "started_at",
+        "finished_at",
+        "timeout",
+        "read_only",
+        "no_reply",
+        "model",
+        "worker_pid",
+        "runner_pid",
+        "reply_id",
+        "error",
+        "post_error",
+    )
+    view: Dict[str, Any] = {key: job.get(key) for key in keys}
+    if job.get("result") is not None:
+        view["result"] = job["result"]
+    try:
+        view["job_path"] = str(_invocation_job_path(home, str(job["target_id"])))
+    except AmailError:
+        pass
+    return view
+
+
+def _prepare_invocation(
     home: Path,
     target: str,
     *,
@@ -2689,9 +3066,8 @@ def _invoke_core(
     read_only: bool = True,
     rsvp: Optional[str] = "no",
     no_reply: bool = False,
-    emit_warnings: bool = False,
 ) -> Dict[str, Any]:
-    """Invoke a permitted local headless subagent on an existing unread inbox a-mail message."""
+    """Run every invoke check and build the job (command, brief, reply metadata) without claiming."""
     depth = _check_subagent_recursion_guard()
     cfg = load_config(home)
     local_node = get_local_node(cfg)
@@ -2784,6 +3160,16 @@ def _invoke_core(
         field="subagent_model",
     )
 
+    _invocation_job_path(home, msg_id)  # Validate the ID before any side effect.
+    existing = _load_invocation_job(home, msg_id)
+    if existing is not None:
+        existing = _refresh_invocation_job(home, existing)
+        if existing.get("status") == "running":
+            raise AmailError(
+                f"A subagent is already running on {msg_id} (started {existing.get('started_at')}). "
+                f"Check it with `amail invocation {msg_id}` or stop it with `amail invocation {msg_id} --stop`."
+            )
+
     prompt = _build_subagent_prompt(meta, body, read_only=read_only)
     cmd = _build_subagent_command(
         harness,
@@ -2793,53 +3179,113 @@ def _invoke_core(
         effective_model=effective_model,
     )
 
+    parent_subject = str(meta.get("subject") or "").strip()
+    if parent_subject.lower().startswith("re:"):
+        reply_subject = parent_subject
+    else:
+        reply_subject = f"Re: {parent_subject}" if parent_subject else "Re: (no subject)"
+
+    return {
+        "version": 1,
+        "target_id": msg_id,
+        "thread_id": meta.get("thread_id"),
+        "thread_name": meta.get("thread_name"),
+        "priority": str(meta.get("priority") or "normal"),
+        "reply_subject": reply_subject,
+        "reply_sender": format_address(policy["reply_sender"], to_scope),
+        "harness": harness,
+        "runner": policy["runner"],
+        "runner_label": policy["runner_label"],
+        "display_name": policy["display_name"],
+        "runner_bin": runner_bin,
+        "cmd": cmd,
+        "prompt": prompt,
+        "cwd": run_cwd,
+        "timeout": effective_timeout,
+        "hard_timeout": effective_timeout + (30 if harness == "antigravity" else 0),
+        "read_only": read_only,
+        "rsvp": resolved_rsvp,
+        "no_reply": no_reply,
+        "model": effective_model,
+        "depth": depth,
+        "source_path": str(source_path),
+        "claimed_path": None,
+        "status": "pending",
+        "mode": None,
+        "worker_pid": None,
+        "runner_pid": None,
+    }
+
+
+def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[str, Any]:
+    """Claim the message into processing/ (unless no_reply) and record the job as running."""
+    msg_id = str(job["target_id"])
+    # With no_reply the message stays in inbox/ (otherwise a successful run would strand it in
+    # processing/ where `check` cannot see it).
+    if not job["no_reply"]:
+        moved = _move_core(home, msg_id, "processing")
+        job["claimed_path"] = str(moved["path"])
+    job["mode"] = mode
+    job["status"] = "running"
+    job["started_at"] = format_iso_timestamp(now_local())
+    job["started_ts"] = time.time()
+    job["worker_pid"] = os.getpid() if mode == "foreground" else None
+    for key in ("finished_at", "finished_ts", "error", "result", "reply_id", "post_error"):
+        job.pop(key, None)
+    try:
+        _write_invocation_job(home, job)
+    except BaseException:
+        _restore_claimed_message(job)
+        raise
+    return job
+
+
+def _execute_invocation(home: Path, job: Dict[str, Any], *, emit_warnings: bool = False) -> Dict[str, Any]:
+    """Run a prepared, started job: run the CLI, parse its output, post the reply, archive."""
+    msg_id = str(job["target_id"])
+    harness = str(job["harness"])
+    runner_label = str(job["runner_label"])
+    display_name = str(job["display_name"])
+    effective_timeout = int(job["timeout"])
+    no_reply = bool(job["no_reply"])
+
     child_env = os.environ.copy()
     child_env["AMAIL_NO_INVOKE"] = "1"
-    child_env["AMAIL_SUBAGENT_DEPTH"] = str(depth + 1)
+    child_env["AMAIL_SUBAGENT_DEPTH"] = str(int(job.get("depth") or 0) + 1)
 
-    # When no_reply=True, do NOT claim to processing/ (otherwise a successful run leaves the
-    # message stranded in processing/ where `check` cannot see it).
-    claimed_path: Optional[Path] = None
-    if not no_reply:
-        moved = _move_core(home, msg_id, "processing")
-        claimed_path = Path(moved["path"])
+    def _record_runner_pid(pid: int) -> None:
+        job["runner_pid"] = pid
+        try:
+            _write_invocation_job(home, job)
+        except (OSError, AmailError):
+            pass
 
-    def _restore_on_error() -> None:
-        if claimed_path is not None and claimed_path.exists() and not source_path.exists():
-            try:
-                source_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(claimed_path, source_path)
-            except OSError:
-                pass
-
-    runner_label = policy["runner_label"]
-    display_name = policy["display_name"]
-    hard_timeout = effective_timeout + (30 if harness == "antigravity" else 0)
     try:
         returncode, raw_stdout, raw_stderr = _run_subagent_process(
-            cmd,
-            cwd=run_cwd,
+            list(job["cmd"]),
+            cwd=job.get("cwd"),
             env=child_env,
-            input_bytes=_build_subagent_stdin(harness, prompt),
-            timeout=hard_timeout,
+            input_bytes=_build_subagent_stdin(harness, str(job.get("prompt") or "")),
+            timeout=int(job["hard_timeout"]),
+            on_start=_record_runner_pid,
         )
     except subprocess.TimeoutExpired as exc:
-        _restore_on_error()
+        _restore_claimed_message(job)
         raise AmailError(
             f"{display_name} subagent ({runner_label!r}) timed out after {effective_timeout}s while handling {msg_id}."
         ) from exc
     except OSError as exc:
-        _restore_on_error()
-        raise AmailError(f"Failed to launch {display_name} CLI ({runner_bin!r}): {exc}") from exc
+        _restore_claimed_message(job)
+        raise AmailError(f"Failed to launch {display_name} CLI ({job['runner_bin']!r}): {exc}") from exc
     except BaseException:
-        _restore_on_error()
+        _restore_claimed_message(job)
         raise
 
     stdout_text = raw_stdout.decode("utf-8", errors="replace")
     stderr_text = raw_stderr.decode("utf-8", errors="replace").strip()
 
     if returncode != 0:
-        _restore_on_error()
+        _restore_claimed_message(job)
         sandbox_hint = ""
         stderr_lower = stderr_text.lower()
         if harness == "antigravity" and any(
@@ -2857,11 +3303,11 @@ def _invoke_core(
     try:
         parsed = _parse_subagent_output(harness, stdout_text)
     except AmailError:
-        _restore_on_error()
+        _restore_claimed_message(job)
         raise
 
     if parsed["status"] and parsed["status"] != "SUCCESS":
-        _restore_on_error()
+        _restore_claimed_message(job)
         err_detail = parsed.get("error") or parsed.get("response") or parsed["status"]
         raise AmailError(
             f"{display_name} subagent ({runner_label!r}) did not succeed (status={parsed['status']}): {err_detail}"
@@ -2876,7 +3322,8 @@ def _invoke_core(
             file=sys.stderr,
         )
 
-    response_text = parsed["response"].strip() or f"(No text response returned by {policy['runner']}.)"
+    effective_model = job.get("model")
+    response_text = parsed["response"].strip() or f"(No text response returned by {job['runner']}.)"
     body_parts: List[str] = []
     if has_denied:
         body_parts.append(
@@ -2895,12 +3342,6 @@ def _invoke_core(
     archived_result: Optional[Dict[str, Any]] = None
     post_error: Optional[str] = None
     if not no_reply:
-        parent_subject = str(meta.get("subject") or "").strip()
-        if parent_subject.lower().startswith("re:"):
-            reply_subject = parent_subject
-        else:
-            reply_subject = f"Re: {parent_subject}" if parent_subject else "Re: (no subject)"
-
         coda_notes: List[str] = [f"runner: {runner_label} (headless subagent)"]
         if parsed.get("duration_seconds") is not None:
             coda_notes.append(f"duration: {parsed['duration_seconds']}s")
@@ -2913,22 +3354,21 @@ def _invoke_core(
 
         usage = parsed["usage"]
         reported_model = parsed.get("model") or effective_model
-        reply_sender = format_address(policy["reply_sender"], to_scope)
         send_ns = argparse.Namespace(
-            sender=reply_sender,
+            sender=str(job["reply_sender"]),
             to=None,
             reply_to=None,
             requested_model=None,
             broadcast=True,
             any_ui=True,
-            subject=reply_subject,
+            subject=str(job["reply_subject"]),
             body_file=None,
             body=reply_body,
             in_reply_to=msg_id,
-            thread_id=meta.get("thread_id"),
-            thread_name=meta.get("thread_name"),
-            priority=str(meta.get("priority") or "normal"),
-            rsvp=resolved_rsvp,
+            thread_id=job.get("thread_id"),
+            thread_name=job.get("thread_name"),
+            priority=str(job.get("priority") or "normal"),
+            rsvp=job.get("rsvp"),
             model=reported_model,
             tokens_in=usage.get("input_tokens"),
             tokens_out=usage.get("output_tokens"),
@@ -2947,7 +3387,7 @@ def _invoke_core(
         try:
             reply_result = _send_core(home, send_ns)
         except AmailError as exc:
-            _restore_on_error()
+            _restore_claimed_message(job)
             post_error = f"Subagent run succeeded but posting the reply failed: {exc}"
         else:
             try:
@@ -2962,12 +3402,12 @@ def _invoke_core(
 
     return {
         "target_id": msg_id,
-        "thread_id": meta.get("thread_id"),
-        "thread_name": meta.get("thread_name"),
+        "thread_id": job.get("thread_id"),
+        "thread_name": job.get("thread_name"),
         "harness": harness,
-        "runner": policy["runner"],
+        "runner": job["runner"],
         "status": parsed["status"] or "SUCCESS",
-        "read_only": read_only,
+        "read_only": bool(job["read_only"]),
         "conversation_id": parsed.get("conversation_id"),
         "duration_seconds": parsed.get("duration_seconds"),
         "num_turns": parsed.get("num_turns"),
@@ -2984,12 +3424,316 @@ def _invoke_core(
     }
 
 
+def _run_invocation_job(home: Path, job: Dict[str, Any], *, emit_warnings: bool = False) -> Dict[str, Any]:
+    """Execute a started job and record how it ended in its job record."""
+    try:
+        result = _execute_invocation(home, job, emit_warnings=emit_warnings)
+    except AmailError as exc:
+        _finish_invocation_job(home, job, "failed", error=str(exc))
+        raise
+    except _SubagentTerminated as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(
+            home, job, "stopped", error=f"Stopped by signal {exc.signum}; the message was returned to inbox/."
+        )
+        raise
+    except KeyboardInterrupt:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "stopped", error="Interrupted; the message was returned to inbox/.")
+        raise
+    except BaseException as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "failed", error=f"{type(exc).__name__}: {exc}")
+        raise
+    _finish_invocation_job(home, job, "succeeded", result=result)
+    return result
+
+
+def _invoke_core(
+    home: Path,
+    target: str,
+    *,
+    caller: Optional[str] = None,
+    approved: bool = False,
+    subagent_model: Optional[str] = None,
+    timeout: Optional[int] = None,
+    cwd: Optional[str] = None,
+    read_only: bool = True,
+    rsvp: Optional[str] = "no",
+    no_reply: bool = False,
+    emit_warnings: bool = False,
+) -> Dict[str, Any]:
+    """Invoke a permitted local headless subagent on an unread inbox message and wait for it."""
+    job = _prepare_invocation(
+        home,
+        target,
+        caller=caller,
+        approved=approved,
+        subagent_model=subagent_model,
+        timeout=timeout,
+        cwd=cwd,
+        read_only=read_only,
+        rsvp=rsvp,
+        no_reply=no_reply,
+    )
+    _start_invocation_job(home, job, "foreground")
+    return _run_invocation_job(home, job, emit_warnings=emit_warnings)
+
+
+def _launch_invocation_worker(home: Path, job: Dict[str, Any]) -> None:
+    """Start the detached `_invoke-worker` process for a background job."""
+    msg_id = str(job["target_id"])
+    log_path = _invocation_job_path(home, msg_id).with_suffix(".log")
+    cmd = [sys.executable, AMAIL_SCRIPT_PATH, "--home", str(home), "_invoke-worker", msg_id]
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "nt":
+        # DETACHED_PROCESS: no console; CREATE_NEW_PROCESS_GROUP: Ctrl-C in the caller's console
+        # does not reach it.
+        popen_kwargs["creationflags"] = 0x00000008 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fd,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                **popen_kwargs,
+            )
+        finally:
+            os.close(log_fd)
+    except OSError as exc:
+        _restore_claimed_message(job)
+        _finish_invocation_job(home, job, "failed", error=f"Could not start the background worker: {exc}")
+        raise AmailError(f"Could not start the background subagent worker: {exc}") from exc
+    if os.name != "nt":
+        # On POSIX the worker forks once and its first process exits at once, so the real
+        # worker is re-parented to init and never left as a zombie of a long-lived caller
+        # (such as `amail mcp`). Reap that first process here.
+        try:
+            first_rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            first_rc = None
+        if first_rc not in (0, None):
+            latest = _load_invocation_job(home, msg_id) or job
+            if latest.get("status") == "running":
+                _restore_claimed_message(latest)
+                _finish_invocation_job(
+                    home, latest, "failed", error=f"The background worker exited with code {first_rc} before starting."
+                )
+            raise AmailError(
+                f"The background subagent worker failed to start (exit {first_rc}): "
+                f"{latest.get('error') or 'see ' + str(log_path)}"
+            )
+
+
+def _invoke_background(
+    home: Path,
+    target: str,
+    *,
+    caller: Optional[str] = None,
+    approved: bool = False,
+    subagent_model: Optional[str] = None,
+    timeout: Optional[int] = None,
+    cwd: Optional[str] = None,
+    read_only: bool = True,
+    rsvp: Optional[str] = "no",
+    no_reply: bool = False,
+) -> Dict[str, Any]:
+    """Start a subagent on an unread inbox message in a detached worker and return at once."""
+    job = _prepare_invocation(
+        home,
+        target,
+        caller=caller,
+        approved=approved,
+        subagent_model=subagent_model,
+        timeout=timeout,
+        cwd=cwd,
+        read_only=read_only,
+        rsvp=rsvp,
+        no_reply=no_reply,
+    )
+    _start_invocation_job(home, job, "background")
+    _launch_invocation_worker(home, job)
+    view = _invocation_status_view(home, _load_invocation_job(home, str(job["target_id"])) or job)
+    view["background"] = True
+    view["next"] = SUBAGENT_NEXT_HINT
+    return view
+
+
+def _wait_for_invocation_job(home: Path, msg_id: str, timeout_s: float, interval_s: float = 0.25) -> Dict[str, Any]:
+    """Poll a job record until it leaves 'running' or `timeout_s` passes; return the latest record."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        job = _load_invocation_job(home, msg_id)
+        if job is None:
+            raise AmailError(f"No subagent job recorded for {msg_id}.")
+        job = _refresh_invocation_job(home, job)
+        if job.get("status") != "running":
+            return job
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return job
+        time.sleep(min(interval_s, remaining))
+
+
+def _resolve_job_target(home: Path, target: str) -> str:
+    try:
+        _, path, meta, _ = find_message(home, target)
+        return str(meta.get("id") or path.stem)
+    except AmailError:
+        if _load_invocation_job(home, target.strip()) is not None:
+            return target.strip()
+        raise
+
+
+def _invocation_status_core(home: Path, target: str) -> Dict[str, Any]:
+    msg_id = _resolve_job_target(home, target)
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        raise AmailError(f"No subagent job recorded for {msg_id}.")
+    return _invocation_status_view(home, _refresh_invocation_job(home, job))
+
+
+def _stop_invocation_core(home: Path, target: str) -> Dict[str, Any]:
+    """Stop a background subagent run; its message goes back to inbox/."""
+    msg_id = _resolve_job_target(home, target)
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        raise AmailError(f"No subagent job recorded for {msg_id}.")
+    job = _refresh_invocation_job(home, job)
+    if job.get("status") != "running":
+        raise AmailError(f"The subagent run on {msg_id} is not running (status: {job.get('status')}).")
+    if job.get("mode") != "background":
+        raise AmailError(
+            f"The subagent run on {msg_id} is a foreground run; stop it from its own terminal (Ctrl-C) "
+            "or by stopping the process that started it."
+        )
+    pid = job.get("worker_pid")
+    if not isinstance(pid, int) or pid <= 0:
+        raise AmailError(f"The background worker for {msg_id} has not started yet; try again in a moment.")
+    if not _is_invoke_worker(pid, msg_id):
+        # Never signal a process we cannot confirm is ours: the PID may have been reused.
+        raise AmailError(
+            f"Process {pid} recorded for {msg_id} is not (or can no longer be confirmed as) its a-mail "
+            "background worker, so it was not signalled. If the run is gone, `amail invocation` will mark "
+            "it failed once its deadline passes."
+        )
+
+    if os.name == "nt":
+        # taskkill /T stops the worker and the runner tree under it. The worker cannot record
+        # anything after a forced kill, so record the stop here.
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AmailError(f"Could not stop the background worker (pid {pid}): {exc}") from exc
+        latest = _load_invocation_job(home, msg_id) or job
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error="Stopped on request; the message was returned to inbox/.")
+        return _invocation_status_view(home, _load_invocation_job(home, msg_id) or latest)
+
+    import signal
+
+    # The worker turns SIGTERM into a clean stop: it stops the runner's process group,
+    # returns the message to inbox/, and records status 'stopped'.
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        raise AmailError(f"Could not stop the background worker (pid {pid}): {exc}") from exc
+    latest = _wait_for_invocation_job(home, msg_id, SUBAGENT_STOP_WAIT_SECONDS, interval_s=0.1)
+    if latest.get("status") == "running" and _is_invoke_worker(pid, msg_id):
+        # The worker did not stop in time: force the runner group it started (a group ID stays
+        # reserved while any member lives, and the worker is still alive), then the worker.
+        runner_pid = latest.get("runner_pid")
+        if isinstance(runner_pid, int) and runner_pid > 0:
+            try:
+                os.killpg(runner_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        latest = _load_invocation_job(home, msg_id) or latest
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error="Stopped on request (forced); the message was returned to inbox/.")
+    return _invocation_status_view(home, _load_invocation_job(home, msg_id) or latest)
+
+
+def run_invoke_worker(home: Path, msg_id: str) -> int:
+    """Body of the hidden `_invoke-worker` command that runs one background job."""
+    job = _load_invocation_job(home, msg_id)
+    if job is None:
+        print(f"amail error: no subagent job recorded for {msg_id}", file=sys.stderr)
+        return 1
+    if job.get("status") != "running" or job.get("mode") != "background" or job.get("worker_pid"):
+        print(f"amail error: {msg_id} is not a pending background job", file=sys.stderr)
+        return 1
+    if os.name != "nt" and hasattr(os, "fork"):
+        try:
+            child = os.fork()
+        except OSError as exc:
+            _restore_claimed_message(job)
+            _finish_invocation_job(home, job, "failed", error=f"Could not start the background worker: {exc}")
+            return 1
+        if child > 0:
+            os._exit(0)
+    import signal
+    import threading
+
+    def _on_terminate(signum: int, _frame: Any) -> None:
+        raise _SubagentTerminated(signum)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, sig_name, None)
+            if signum is not None:
+                try:
+                    signal.signal(signum, _on_terminate)
+                except (OSError, ValueError):
+                    pass
+
+    try:
+        job["worker_pid"] = os.getpid()
+        _write_invocation_job(home, job)
+        _run_invocation_job(home, job, emit_warnings=True)
+    except _SubagentTerminated as exc:
+        latest = _load_invocation_job(home, msg_id) or job
+        if latest.get("status") == "running":
+            _restore_claimed_message(latest)
+            _finish_invocation_job(home, latest, "stopped", error=f"Stopped by signal {exc.signum}; the message was returned to inbox/.")
+        return 128 + exc.signum
+    except AmailError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _print_background_start(view: Dict[str, Any]) -> None:
+    print(
+        f"Started {view['harness']} ({view['runner']}) on {view['target_id']} in the background."
+    )
+    print(f"Wait for the reply with: amail wait {view['target_id']}")
+    print(f"Check or stop the run with: amail invocation {view['target_id']} [--stop]")
+
+
 def cmd_invoke(args: argparse.Namespace) -> int:
     """Invoke a permitted local headless subagent on an unread local inbox a-mail message."""
     home = get_amail_home(args.home)
-    result = _invoke_core(
-        home,
-        args.target,
+    invoke_kwargs: Dict[str, Any] = dict(
         caller=getattr(args, "sender", None),
         approved=bool(getattr(args, "approved", False)),
         subagent_model=args.subagent_model,
@@ -2998,8 +3742,15 @@ def cmd_invoke(args: argparse.Namespace) -> int:
         read_only=not args.no_read_only,
         rsvp=args.rsvp,
         no_reply=args.no_reply,
-        emit_warnings=True,
     )
+    if getattr(args, "background", False):
+        view = _invoke_background(home, args.target, **invoke_kwargs)
+        if args.json:
+            print(json.dumps(view, indent=2))
+        else:
+            _print_background_start(view)
+        return 0
+    result = _invoke_core(home, args.target, emit_warnings=True, **invoke_kwargs)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -3018,28 +3769,63 @@ def cmd_invoke(args: argparse.Namespace) -> int:
     return 8 if result.get("post_error") else 0
 
 
+def cmd_invocation(args: argparse.Namespace) -> int:
+    """Show (or stop) the subagent run recorded for a message."""
+    home = get_amail_home(args.home)
+    if args.stop:
+        view = _stop_invocation_core(home, args.target)
+    else:
+        view = _invocation_status_core(home, args.target)
+    if args.json:
+        print(json.dumps(view, indent=2))
+    else:
+        print(f"{view['target_id']}: {view['status']} ({view.get('mode')}, {view.get('harness')}/{view.get('runner')})")
+        if view.get("started_at"):
+            print(f"Started: {view['started_at']}")
+        if view.get("finished_at"):
+            print(f"Finished: {view['finished_at']}")
+        if view.get("reply_id"):
+            print(f"Reply: {view['reply_id']}")
+        if view.get("error"):
+            print(f"Error: {view['error']}")
+        if view.get("post_error"):
+            print(f"Post error: {view['post_error']}")
+    if args.stop:
+        return 0 if view.get("status") == "stopped" else 1
+    return 0
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     invoke_flag = bool(getattr(args, "invoke", False))
+    background = bool(getattr(args, "background", False))
+    if background and not invoke_flag:
+        raise AmailError("--background only applies with --invoke.")
     if invoke_flag:
         _preflight_send_invoke(home, args)
     result = _send_core(home, args)
     exit_code = 0
-    if invoke_flag:
+    if result.get("deduplicated"):
+        # A retry of a send that already happened: report it, never send or invoke twice.
+        job = _load_invocation_job(home, str(result["id"]))
+        if job is not None:
+            result["invocation_job"] = _invocation_status_view(home, _refresh_invocation_job(home, job))
+    elif invoke_flag:
+        invoke_kwargs: Dict[str, Any] = dict(
+            caller=result["from"],
+            approved=False,
+            subagent_model=getattr(args, "subagent_model", None),
+            timeout=getattr(args, "subagent_timeout", None),
+            cwd=getattr(args, "subagent_cwd", None),
+            read_only=not bool(getattr(args, "no_read_only", False)),
+            rsvp="no",
+            no_reply=False,
+        )
         try:
-            invocation = _invoke_core(
-                home,
-                result["id"],
-                caller=result["from"],
-                approved=False,
-                subagent_model=getattr(args, "subagent_model", None),
-                timeout=getattr(args, "subagent_timeout", None),
-                cwd=getattr(args, "subagent_cwd", None),
-                read_only=not bool(getattr(args, "no_read_only", False)),
-                rsvp="no",
-                no_reply=False,
-                emit_warnings=True,
-            )
+            if background:
+                invocation = _invoke_background(home, result["id"], **invoke_kwargs)
+            else:
+                invocation = _invoke_core(home, result["id"], emit_warnings=True, **invoke_kwargs)
             result["invocation"] = invocation
             if invocation.get("post_error"):
                 exit_code = 8
@@ -3056,16 +3842,22 @@ def cmd_send(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
-        print(f"Sent {result['id']} -> {result['path']}{route_note}")
-        print(f"Thread: {result['thread_name']} ({result['thread_id']})")
+        if result.get("deduplicated"):
+            print(f"Already sent {result['id']} for request {result['request_id']} (not sent again).")
+        else:
+            route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
+            print(f"Sent {result['id']} -> {result['path']}{route_note}")
+        print(f"Thread: {result.get('thread_name')} ({result.get('thread_id')})")
         if invoke_flag and result.get("invocation"):
             inv = result["invocation"]
-            print(f"Invoked {inv['harness']} ({inv['runner']}) [{inv['status']}]")
-            if inv["has_denied_actions"]:
-                print(f"Warning: denied_actions = {', '.join(inv['denied_action_labels'])}")
-            if inv["reply"]:
-                print(f"Replied {inv['reply']['id']} -> {inv['reply']['path']}")
+            if inv.get("background"):
+                _print_background_start(inv)
+            else:
+                print(f"Invoked {inv['harness']} ({inv['runner']}) [{inv['status']}]")
+                if inv["has_denied_actions"]:
+                    print(f"Warning: denied_actions = {', '.join(inv['denied_action_labels'])}")
+                if inv["reply"]:
+                    print(f"Replied {inv['reply']['id']} -> {inv['reply']['path']}")
     return exit_code
 
 
@@ -4038,18 +4830,67 @@ def _check_wait_state(
     return None
 
 
-def cmd_wait(args: argparse.Namespace) -> int:
-    """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
-    home = get_amail_home(args.home)
-    timeout_s = float(args.timeout)
-    interval_s = max(0.05, float(args.interval))
-    until = str(args.until or "done").strip().lower()
+def _invocation_wait_event(
+    home: Path, target_id: str, thread_id: Optional[str], thread_name: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Wake a waiter when a subagent run on the target ended without a reply on the bus."""
+    job = _load_invocation_job(home, target_id)
+    if job is None:
+        return None
+    job = _refresh_invocation_job(home, job)
+    status = job.get("status")
+    if status == "running":
+        return None
+    base = {"target_id": target_id, "thread_id": thread_id, "thread_name": thread_name, "status": status}
+    if job.get("no_reply"):
+        # A no-reply run posts nothing to the bus: report the run itself.
+        payload = dict(base)
+        payload["event"] = "invocation_finished" if status == "succeeded" else "invocation_failed"
+        if job.get("error"):
+            payload["error"] = job["error"]
+        payload["invocation"] = _invocation_status_view(home, job)
+        return payload
+    failed = status in ("failed", "stopped") or (
+        status == "succeeded" and job.get("post_error") and not job.get("reply_id")
+    )
+    if not failed:
+        return None
+    # Only while the message sits back in inbox/: once a person or another session picks it
+    # up (processing/) or answers it, the normal events apply.
+    try:
+        state, _, _, _ = find_message(home, target_id)
+    except AmailError:
+        return None
+    if not state.startswith("inbox"):
+        return None
+    payload = dict(base)
+    payload["event"] = "invocation_failed"
+    payload["error"] = job.get("error") or job.get("post_error")
+    payload["invocation"] = _invocation_status_view(home, job)
+    return payload
+
+
+def _wait_core(
+    home: Path,
+    target: str,
+    *,
+    until: str = "done",
+    timeout_s: float = 7200.0,
+    interval_s: float = 2.0,
+) -> Tuple[Dict[str, Any], int]:
+    """Wait for a sent message/thread to be replied to, closed, or retracted.
+
+    Returns (header-only payload, exit code): 0 replied/closed/invocation_finished,
+    5 timeout, 6 retracted, 7 a subagent run on the target failed or was stopped.
+    """
+    interval_s = max(0.05, float(interval_s))
+    until = str(until or "done").strip().lower()
     if until not in ("done", "closed", "reply"):
         raise AmailError(f"Invalid --until value {until!r}. Must be one of: done, closed, reply.")
     if timeout_s < 0:
         raise AmailError("--timeout must be >= 0.")
 
-    target_initial_state, target_path, target_meta = _find_wait_target(home, args.target)
+    target_initial_state, target_path, target_meta = _find_wait_target(home, target)
     target_id = str(target_meta.get("id") or target_path.stem)
     thread_id = str(target_meta.get("thread_id") or "") or None
     thread_name = str(target_meta.get("thread_name") or "") or None
@@ -4085,37 +4926,16 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 missing_strikes = 1
                 time.sleep(min(0.1, interval_s))
                 continue
-            if args.json:
-                print(json.dumps(hit, indent=2))
-            else:
-                tlabel = thread_name or target_id
-                if hit["event"] == "retracted":
-                    reason = hit.get("retraction_reason")
-                    reason_part = f" — {reason}" if reason else ""
-                    print(f"Cancelled wait for {tlabel} ({target_id}): retracted{reason_part}", file=sys.stderr)
-                elif hit["event"] == "replied":
-                    rep = hit["reply"]
-                    rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
-                    print(
-                        f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
-                        f"\"{rep['subject']}\" (run `amail check` before reading body)"
-                    )
-                else:
-                    note = (
-                        hit.get("close_note")
-                        or hit.get("rejection_reason")
-                        or hit.get("undeliverable_reason")
-                    )
-                    if not note and hit.get("missing"):
-                        note = "message removed from bus"
-                    note_part = f" — {note}" if note else ""
-                    print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
-            return 6 if hit["event"] == "retracted" else 0
+            return hit, (6 if hit["event"] == "retracted" else 0)
         missing_strikes = 0
+
+        inv_hit = _invocation_wait_event(home, target_id, thread_id, thread_name)
+        if inv_hit is not None:
+            return inv_hit, (0 if inv_hit["event"] == "invocation_finished" else 7)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            timeout_payload = {
+            timeout_payload: Dict[str, Any] = {
                 "event": "timeout",
                 "target_id": target_id,
                 "thread_id": thread_id,
@@ -4123,13 +4943,68 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 "until": until,
                 "timeout_seconds": timeout_s,
             }
-            if args.json:
-                print(json.dumps(timeout_payload, indent=2))
-            else:
-                tlabel = thread_name or target_id
-                print(f"Timed out waiting for {tlabel} ({target_id}) after {timeout_s:g}s.", file=sys.stderr)
-            return 5
+            job = _load_invocation_job(home, target_id)
+            if job is not None:
+                job = _refresh_invocation_job(home, job)
+                timeout_payload["invocation"] = {
+                    "status": job.get("status"),
+                    "harness": job.get("harness"),
+                    "mode": job.get("mode"),
+                    "started_at": job.get("started_at"),
+                }
+            return timeout_payload, 5
         time.sleep(min(interval_s, remaining))
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
+    home = get_amail_home(args.home)
+    hit, code = _wait_core(
+        home,
+        args.target,
+        until=str(args.until or "done"),
+        timeout_s=float(args.timeout),
+        interval_s=float(args.interval),
+    )
+    if args.json:
+        print(json.dumps(hit, indent=2))
+        return code
+    target_id = hit["target_id"]
+    tlabel = hit.get("thread_name") or target_id
+    event = hit["event"]
+    if event == "retracted":
+        reason = hit.get("retraction_reason")
+        reason_part = f" — {reason}" if reason else ""
+        print(f"Cancelled wait for {tlabel} ({target_id}): retracted{reason_part}", file=sys.stderr)
+    elif event == "replied":
+        rep = hit["reply"]
+        rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
+        print(
+            f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
+            f"\"{rep['subject']}\" (run `amail check` before reading body)"
+        )
+    elif event == "invocation_failed":
+        print(
+            f"Subagent run on {tlabel} ({target_id}) ended without a reply (status={hit.get('status')}): "
+            f"{hit.get('error') or 'no details'}",
+            file=sys.stderr,
+        )
+    elif event == "invocation_finished":
+        print(f"Subagent run on {tlabel} ({target_id}) finished (no reply posted; see `amail invocation {target_id}`).")
+    elif event == "timeout":
+        running = (hit.get("invocation") or {}).get("status") == "running"
+        running_part = " (the subagent is still running)" if running else ""
+        print(
+            f"Timed out waiting for {tlabel} ({target_id}) after {hit['timeout_seconds']:g}s{running_part}.",
+            file=sys.stderr,
+        )
+    else:
+        note = hit.get("close_note") or hit.get("rejection_reason") or hit.get("undeliverable_reason")
+        if not note and hit.get("missing"):
+            note = "message removed from bus"
+        note_part = f" — {note}" if note else ""
+        print(f"Closed {tlabel} ({target_id}, status={hit.get('status')}){note_part}")
+    return code
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
@@ -5141,6 +6016,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow workspace edits where permitted by the runner (omits read-only prompt / plan mode; uses workspace-write for codex; never passes --dangerously-skip-permissions or danger-full-access).",
     )
+    p_send.add_argument(
+        "--background",
+        action="store_true",
+        help=(
+            "With --invoke: start the subagent in a detached background process and return at once "
+            "(follow it with `amail wait <id>`; check or stop it with `amail invocation <id>`)."
+        ),
+    )
+    p_send.add_argument(
+        "--request-id",
+        dest="request_id",
+        default=None,
+        help=(
+            "Idempotency key (1-128 of [A-Za-z0-9._:-]): repeating a send with the same sender and "
+            "request ID returns the first message instead of delivering (or invoking) it again."
+        ),
+    )
     p_send.add_argument("--json", action="store_true", help="Output JSON.")
     p_send.set_defaults(func=cmd_send)
 
@@ -5200,8 +6092,30 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Return the subagent result without posting an automatic amail reply or leaving inbox/.",
     )
+    p_invoke.add_argument(
+        "--background",
+        action="store_true",
+        help=(
+            "Start the subagent in a detached background process and return at once "
+            "(follow it with `amail wait <id>`; check or stop it with `amail invocation <id>`)."
+        ),
+    )
     p_invoke.add_argument("--json", action="store_true", help="Output JSON.")
     p_invoke.set_defaults(func=cmd_invoke)
+
+    # invocation (status / stop for a subagent run)
+    p_invocation = subparsers.add_parser(
+        "invocation",
+        help="Show the subagent run recorded for a message, or stop a background run (--stop).",
+    )
+    p_invocation.add_argument("target", help="Message ID or thread_name that was invoked.")
+    p_invocation.add_argument(
+        "--stop",
+        action="store_true",
+        help="Stop a background run; its message goes back to inbox/ (exit 0 once stopped).",
+    )
+    p_invocation.add_argument("--json", action="store_true", help="Output JSON.")
+    p_invocation.set_defaults(func=cmd_invocation)
 
     # check (compound list + read)
     p_check = subparsers.add_parser(
@@ -5341,7 +6255,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Passively wait for a sent message/thread to be closed locally or replied to "
             "(header-only wakeup; cross-node closes without a reply are not observed; "
-            "exit 0 on close/reply, 5 on timeout, 6 if retracted)."
+            "exit 0 on close/reply, 5 on timeout, 6 if retracted, 7 if a subagent run on it "
+            "failed or was stopped and the message is back in inbox/)."
         ),
     )
     p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
@@ -5512,6 +6427,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _worker_argv(argv: List[str]) -> Optional[Tuple[Optional[str], str]]:
+    """Match the hidden `[--home H] _invoke-worker <id>` form used for background runs."""
+    if len(argv) == 2 and argv[0] == "_invoke-worker":
+        return None, argv[1]
+    if len(argv) == 4 and argv[0] == "--home" and argv[2] == "_invoke-worker":
+        return argv[1], argv[3]
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -5519,6 +6443,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except OSError:
                 pass
+    worker = _worker_argv(list(sys.argv[1:] if argv is None else argv))
+    if worker is not None:
+        # Kept out of the parser so it does not appear in --help.
+        return run_invoke_worker(get_amail_home(worker[0]), worker[1])
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

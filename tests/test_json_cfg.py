@@ -40,6 +40,14 @@ class SetMcpTests(unittest.TestCase):
         self.assertEqual(entry["args"], ["C:/src/a-mail/bin/amail", "mcp"])
         self.assertEqual(entry["env"], {"AMAIL_DEFAULT_AGENT": "claude"})
 
+    def test_t3_code_pins_the_ui_and_leaves_the_harness_to_detection(self):
+        # T3 Code runs Claude, Codex, and Antigravity sessions, so no default harness is set.
+        amail_json_cfg.main(["set-mcp", str(self.path), "/home/u/.a-mail/bin/amail", "-", "--ui", "t3"])
+        self.assertEqual(
+            self.servers()["a-mail"],
+            {"command": "/home/u/.a-mail/bin/amail", "args": ["mcp"], "env": {"AMAIL_UI": "t3"}},
+        )
+
     def test_a_second_install_changes_nothing(self):
         argv = ["set-mcp", str(self.path), "C:/Python312/python.exe", "claude", "--script", "C:/src/a-mail/bin/amail"]
         amail_json_cfg.main(argv)

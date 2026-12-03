@@ -403,6 +403,19 @@ if [[ "$INSTALL_MCP" -eq 1 ]]; then
       echo "  [configured] Claude Code MCP server in $CLAUDE_JSON"
     fi
   fi
+
+  # T3 Code reads MCP servers for its agent sessions from <t3-home>/userdata/settings.json.
+  # It runs several harnesses, so pin the UI (AMAIL_UI=t3) and let a-mail detect the harness.
+  T3_HOME_DIR="${T3CODE_HOME:-$HOME/.t3}"
+  if [[ -d "$T3_HOME_DIR/userdata" ]]; then
+    T3_SETTINGS="$T3_HOME_DIR/userdata/settings.json"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] merge a-mail MCP server into $T3_SETTINGS"
+    else
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-mcp "$T3_SETTINGS" "$AMAIL_CMD" - --ui t3 ${MCP_SCRIPT_ARGS[@]+"${MCP_SCRIPT_ARGS[@]}"}
+      echo "  [configured] T3 Code MCP server in $T3_SETTINGS (agent sessions pick it up when they next start)"
+    fi
+  fi
 fi
 
 # 5. Install passive macOS LaunchAgent notifier

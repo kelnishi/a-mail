@@ -74,7 +74,7 @@ As an `a-mail` project policy, harnesses outside the three explicitly documented
 
 ## 3. Enforced Operational & Security Guardrails
 
-Every invocation in `bin/amail` (`_preflight_send_invoke` and `_invoke_core`) enforces these guardrails in code:
+Every invocation in `bin/amail` (`_preflight_send_invoke` and `_prepare_invocation`, which both foreground and background runs go through) enforces these guardrails in code:
 
 1. **Master opt-in + per-harness toggles (`subagent.enabled: false`):** Nothing executes unless the user enables `subagent.enabled=true` and passes `--invoke` / calls `amail invoke` / MCP `amail_invoke`. Each runner can be independently disabled (`subagent.allow_antigravity`, `subagent.allow_claude`, `subagent.allow_codex`).
 2. **Untrusted brief piped over UTF-8 `stdin` (never on `argv`):** All three runners receive the scoped a-mail task brief via UTF-8 `stdin`, closed with EOF after it, in the form each CLI reads: `codex exec ... -` reads plain text, `claude -p` gets plain text alongside a constant instruction, and `agy` gets one stream-json line, `{"event":"user","message":{"role":"user","content":"<brief>"}}` (`agy` print mode ignores plain stdin and takes its prompt only from `-p`; checked on agy 1.5.23). `argv` carries only constant ASCII and validated flags (`--model`: 1–128 of `A-Z a-z 0-9 . _ : / @ -`, not starting with `-`). This eliminates Windows `.cmd`/`.bat` newline truncation, BatBadBut (`CVE-2024-24576`) `cmd.exe` injection, and the Windows 32,767-character command-line ceiling.
@@ -92,6 +92,12 @@ Every invocation in `bin/amail` (`_preflight_send_invoke` and `_invoke_core`) en
    * With `--no-reply` / `no_reply: true`, `a-mail` never moves the message out of `inbox/`.
    * If `amail send --invoke` succeeds in writing the message but the subsequent invocation fails, `amail` outputs the sent message metadata plus `invocation_error` and exits with code **`7`** (and MCP `amail_send` returns the sent payload with `invocation_error`), so callers can tell *"sent, not invoked"* apart from *"not sent"* without retrying a duplicate.
    * If the subagent run succeeds but posting its reply fails, the response is still returned with `post_error`, the original goes back to `inbox/`, and the CLI exits **`8`**. If the reply posts but archiving the original fails, the original stays in `processing/` and `post_error` says so. Do not re-run on exit `8`: the run already happened.
+9. **Background runs and job records:** `--background` (CLI) and MCP `amail_invoke` / `amail_send(invoke=true)` (always) run the same checks, claim the message, then hand the run to a detached `amail _invoke-worker` process and return at once. Each run, foreground or background, is recorded in `state/invocations/<id>.json` (`0600`): status, worker and runner PIDs, timestamps, error, reply ID, and the result (response capped at 56 KiB). The brief is kept there only until the run ends.
+   * Only one run per message: a second invoke is refused while a recorded run's worker is alive.
+   * A run whose worker died (killed, crashed, machine restarted) is marked `failed` the next time anything reads the record, and its message goes back to `inbox/`. A worker that never recorded its PID is treated as dead after 30 s, and any run still `running` 300 s past its hard timeout is treated as dead even if its PID is alive (the PID may have been reused).
+   * `amail invocation <id> --stop` / `amail_invocation(stop=true)` stops a background run: SIGTERM to the worker, which stops the runner's process group, returns the message to `inbox/`, and records `stopped` (SIGKILL to the runner group and worker after 10 s; `taskkill /T /F` on Windows). It first checks the PID's command line is that run's `_invoke-worker`, and refuses to signal a process it cannot confirm.
+   * On POSIX the worker forks once and its first process exits, so the real worker belongs to init and never lingers as a zombie of a long-lived caller such as `amail mcp`.
+   * MCP calls never block longer than `timeout_ms` (default 30 s, max 45 s, the bound T3 Code's orchestration tools use because MCP clients time out long calls), and `amail_wait` follows the same bound.
 
 ---
 
@@ -123,6 +129,11 @@ Every invocation in `bin/amail` (`_preflight_send_invoke` and `_invoke_core`) en
 
 # 3. Invoke an existing unread local inbox message you sent (or pass --approved after Workflow 2 review)
 ~/.a-mail/bin/amail invoke auth-review --json
+
+# 4. Or run it in the background, wait for the reply, and check or stop the run
+~/.a-mail/bin/amail invoke auth-review --background --json
+~/.a-mail/bin/amail wait auth-review --json          # 0 replied, 5 timeout, 7 run failed/stopped
+~/.a-mail/bin/amail invocation auth-review --json    # add --stop to stop it
 ```
 
 > **Sandbox note (`agy`):** `agy` requires binding a local port and writing state/logs under `~/.gemini/`. If your calling harness runs shell commands inside a strict Bash sandbox, run `amail invoke` / `amail send --invoke` outside the sandbox or call the host-side MCP server (`amail_invoke` / `amail_send(..., invoke=true)`).

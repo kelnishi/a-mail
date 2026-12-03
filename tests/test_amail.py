@@ -3937,5 +3937,224 @@ emit({"status": "SUCCESS", "response": "Valuable findings." if "Inspect somethin
         self.assertEqual(list((self.home / "processing").rglob("*.md")), [])
 
 
+    # --- Background invocation, job records, and request IDs -------------------------------
+
+    def _enable_agy_mock(self, name: str, body: str) -> None:
+        self.run_amail("init")
+        self.run_amail("config", "set", "subagent.enabled", "true")
+        mock_agy = self._write_mock_cli(name, AGY_MOCK_PRELUDE + body)
+        self.run_amail("config", "set", "subagent.agy_bin", str(mock_agy))
+
+    def _send_to_agy(self, subject: str, *extra: str) -> dict:
+        return json.loads(
+            self.run_amail(
+                "send",
+                "--from",
+                "cli.claude/my-repo",
+                "--to",
+                "antigravity/my-repo",
+                "--subject",
+                subject,
+                "--body",
+                "Inspect something.",
+                *extra,
+                "--json",
+            ).stdout
+        )
+
+    def _wait_for(self, predicate, timeout: float = 30.0) -> bool:
+        import time
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.1)
+        return bool(predicate())
+
+    def test_background_invoke_round_trip_and_wait(self) -> None:
+        self._enable_agy_mock(
+            "agy_bg",
+            """
+brief = read_brief()
+emit({"status": "SUCCESS", "response": "Background findings." if "Inspect something." in brief else "No task."})
+""",
+        )
+        sent = self._send_to_agy("Background review", "--invoke", "--background")
+        inv = sent["invocation"]
+        self.assertTrue(inv["background"])
+        self.assertEqual(inv["mode"], "background")
+        self.assertIn(inv["status"], ("running", "succeeded"))
+        self.assertIn("amail wait", inv["next"])
+
+        woke = json.loads(self.run_amail("wait", sent["id"], "--timeout", "60", "--interval", "0.2", "--json").stdout)
+        self.assertEqual(woke["event"], "replied")
+        self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
+
+        status = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        self.assertEqual(status["status"], "succeeded")
+        self.assertEqual(status["reply_id"], woke["reply"]["id"])
+        self.assertEqual(status["result"]["response"], "Background findings.")
+        record = json.loads(Path(status["job_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("prompt", record, "the brief must not linger in the job record after the run")
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+        self.assertEqual(list((self.home / "processing").rglob("*.md")), [])
+
+    def test_background_invoke_failure_returns_message_and_wakes_waiter(self) -> None:
+        self._enable_agy_mock(
+            "agy_bg_fail",
+            """
+read_brief()
+print("kaput", file=sys.stderr)
+sys.exit(1)
+""",
+        )
+        sent = self._send_to_agy("Background failure", "--invoke", "--background")
+        woke = self.run_amail(
+            "wait", sent["id"], "--timeout", "60", "--interval", "0.2", "--json", expect_ok=False
+        )
+        self.assertEqual(woke.returncode, 7, woke.stderr)
+        hit = json.loads(woke.stdout)
+        self.assertEqual(hit["event"], "invocation_failed")
+        self.assertEqual(hit["status"], "failed")
+        self.assertIn("kaput", hit["error"])
+        self.assertTrue(Path(sent["path"]).exists(), "a failed background run must return the message to inbox/")
+        # Once the message is picked up again, the failed run no longer wakes the waiter.
+        self.run_amail("move", sent["id"], "processing")
+        quiet = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(quiet.returncode, 5)
+        self.assertEqual(json.loads(quiet.stdout)["invocation"]["status"], "failed")
+
+    def test_background_invoke_can_be_stopped(self) -> None:
+        ready = Path(self._tmpdir.name) / "bg_ready.txt"
+        self._enable_agy_mock(
+            "agy_bg_slow",
+            """
+import time
+from pathlib import Path
+read_brief()
+Path(READY).write_text("1", encoding="utf-8")
+time.sleep(120)
+emit({"status": "SUCCESS", "response": "too late"})
+""".replace("READY", repr(str(ready))),
+        )
+        sent = self._send_to_agy("Background stop")
+        started = json.loads(
+            self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", "--background", "--json").stdout
+        )
+        self.assertEqual(started["status"], "running")
+        self.assertTrue(self._wait_for(ready.exists), "background runner never started")
+        job_path = Path(started["job_path"])
+        self.assertTrue(
+            self._wait_for(lambda: json.loads(job_path.read_text(encoding="utf-8")).get("runner_pid")),
+            "runner PID was not recorded",
+        )
+        runner_pid = json.loads(job_path.read_text(encoding="utf-8"))["runner_pid"]
+
+        # The message is claimed while it runs, so a second invoke cannot double-handle it.
+        again = self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertEqual(again.returncode, 1)
+
+        stopped = json.loads(self.run_amail("invocation", sent["id"], "--stop", "--json").stdout)
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertTrue(Path(sent["path"]).exists(), "a stopped run must return the message to inbox/")
+        woke = self.run_amail("wait", sent["id"], "--timeout", "0", "--json", expect_ok=False)
+        self.assertEqual(woke.returncode, 7)
+        self.assertEqual(json.loads(woke.stdout)["status"], "stopped")
+        if os.name != "nt":
+            amail_mod = self._load_amail_module()
+            self.assertTrue(
+                self._wait_for(lambda: not amail_mod._pid_alive(runner_pid), timeout=10),
+                "the runner kept running after stop",
+            )
+        not_running = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(not_running.returncode, 1)
+        self.assertIn("not running", not_running.stderr)
+
+    def test_dead_background_worker_is_detected_and_message_restored(self) -> None:
+        import time
+
+        self._enable_agy_mock("agy_unused", 'emit({"status": "SUCCESS", "response": "unused"})\n')
+        sent = self._send_to_agy("Crashed worker")
+        moved = json.loads(self.run_amail("move", sent["id"], "processing", "--json").stdout)
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        job = {
+            "version": 1,
+            "target_id": sent["id"],
+            "status": "running",
+            "mode": "background",
+            "worker_pid": gone.pid,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "started_ts": time.time(),
+            "hard_timeout": 600,
+            "harness": "antigravity",
+            "runner": "agy",
+            "source_path": sent["path"],
+            "claimed_path": moved["path"],
+            "no_reply": False,
+            "prompt": "brief text",
+        }
+        job_path = self.home / "state" / "invocations" / f"{sent['id']}.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps(job), encoding="utf-8")
+
+        view = json.loads(self.run_amail("invocation", sent["id"], "--json").stdout)
+        self.assertEqual(view["status"], "failed")
+        self.assertIn("exited before finishing", view["error"])
+        self.assertTrue(Path(sent["path"]).exists())
+        self.assertNotIn("prompt", json.loads(job_path.read_text(encoding="utf-8")))
+
+        # A job whose worker is alive blocks a second run on the same message.
+        live = dict(job, mode="foreground", worker_pid=os.getpid(), claimed_path=None, no_reply=True)
+        job_path.write_text(json.dumps(live), encoding="utf-8")
+        refused = self.run_amail("invoke", sent["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("already running", refused.stderr)
+        foreground_stop = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(foreground_stop.returncode, 1)
+        self.assertIn("foreground run", foreground_stop.stderr)
+
+        # A recorded PID that is alive but is not the a-mail worker (PID reuse) is never
+        # signalled. Here it is this test process itself.
+        job_path.write_text(json.dumps(dict(live, mode="background")), encoding="utf-8")
+        reused = self.run_amail("invocation", sent["id"], "--stop", expect_ok=False)
+        self.assertEqual(reused.returncode, 1)
+        self.assertIn("was not signalled", reused.stderr)
+
+    def test_send_request_id_is_idempotent(self) -> None:
+        self.run_amail("init")
+        base = [
+            "send",
+            "--from",
+            "cli.claude/my-repo",
+            "--to",
+            "codex/my-repo",
+            "--subject",
+            "Once only",
+            "--body",
+            "Hello.",
+        ]
+        first = json.loads(self.run_amail(*base, "--request-id", "retry-1", "--json").stdout)
+        second_proc = self.run_amail(*base, "--request-id", "retry-1")
+        self.assertIn("not sent again", second_proc.stdout)
+        second = json.loads(self.run_amail(*base, "--request-id", "retry-1", "--json").stdout)
+        self.assertNotIn("deduplicated", first)
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(second["path"], first["path"])
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 1)
+        fresh = json.loads(self.run_amail(*base, "--request-id", "retry-2", "--json").stdout)
+        self.assertNotEqual(fresh["id"], first["id"])
+
+        bad = self.run_amail(*base, "--request-id", "has space", expect_ok=False)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("Invalid request_id", bad.stderr)
+        no_invoke = self.run_amail(*base, "--background", expect_ok=False)
+        self.assertEqual(no_invoke.returncode, 1)
+        self.assertIn("--background only applies with --invoke", no_invoke.stderr)
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

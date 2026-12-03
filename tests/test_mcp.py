@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict
@@ -891,10 +892,15 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
                 "subject": "Review via MCP agy",
                 "body": "Inspect module.\nLine 2 & %OS%",
                 "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
             },
         )
         self.assertEqual(sent_agy["invocation"]["harness"], "antigravity")
-        self.assertEqual(sent_agy["invocation"]["status"], "SUCCESS")
+        self.assertEqual(sent_agy["invocation"]["status"], "succeeded")
+        self.assertEqual(sent_agy["invocation"]["mode"], "background")
+        self.assertEqual(sent_agy["invocation"]["result"]["status"], "SUCCESS")
+        self.assertNotIn("next", sent_agy["invocation"])
 
         sent_claude = self.call_tool(
             "amail_send",
@@ -905,10 +911,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
                 "subject": "Review via MCP claude",
                 "body": "Inspect schema.",
                 "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
             },
         )
         self.assertEqual(sent_claude["invocation"]["harness"], "claude")
-        self.assertEqual(sent_claude["invocation"]["cost"], "$0.0085")
+        self.assertEqual(sent_claude["invocation"]["result"]["cost"], "$0.0085")
 
         sent_codex = self.call_tool(
             "amail_send",
@@ -919,10 +927,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
                 "subject": "Review via MCP codex",
                 "body": "Inspect parser.",
                 "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
             },
         )
         self.assertEqual(sent_codex["invocation"]["harness"], "codex")
-        self.assertEqual(sent_codex["invocation"]["conversation_id"], "thr-mcp-202")
+        self.assertEqual(sent_codex["invocation"]["result"]["conversation_id"], "thr-mcp-202")
 
         checked = self.call_tool("amail_check", {"agent": "cli.claude/my-repo"})
         self.assertEqual(checked["total_unread"], 2)
@@ -948,12 +958,22 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
         self.assertTrue(unapproved_err["result"].get("isError"))
         self.assertIn("does not match message sender", unapproved_err["result"]["content"][0]["text"])
 
+        # Default mode is async: the call returns at once (the fast mock may already be done).
         invoked = self.call_tool(
             "amail_invoke",
             {"target": passive_agy["id"], "from": "cli.codex/my-repo", "human_approved": True},
         )
-        self.assertEqual(invoked["status"], "SUCCESS")
-        self.assertIsNotNone(invoked["reply"])
+        self.assertTrue(invoked["background"])
+        self.assertIn(invoked["status"], ("running", "succeeded"))
+        if invoked["status"] == "running":
+            self.assertIn("amail_wait", invoked["next"])
+        woke = self.call_tool("amail_wait", {"target": passive_agy["id"], "timeout_ms": 45000})
+        self.assertEqual(woke["event"], "replied")
+        self.assertEqual(woke["reply"]["from"], "cli.antigravity/my-repo")
+        run = self.call_tool("amail_invocation", {"target": passive_agy["id"]})
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(run["reply_id"], woke["reply"]["id"])
+        self.assertEqual(run["result"]["response"], "MCP headless agy reply.")
 
         # 5. Failed MCP amail_send(invoke=True) returns sent metadata + invocation_error (not hidden!)
         mock_fail = self._write_mock_cli(
@@ -979,12 +999,79 @@ sys.exit(1)
                 "subject": "Partial failure test",
                 "body": "Must surface sent ID.",
                 "invoke": True,
+                "mode": "wait",
+                "timeout_ms": 45000,
             },
         )
         self.assertTrue(partial_mcp["id"].startswith("amail_"))
-        self.assertIsNone(partial_mcp["invocation"])
-        self.assertIn("boom", partial_mcp["invocation_error"])
-        self.assertTrue(Path(partial_mcp["path"]).exists())
+        self.assertEqual(partial_mcp["invocation"]["status"], "failed")
+        self.assertIn("boom", partial_mcp["invocation"]["error"])
+        self.assertTrue(Path(partial_mcp["path"]).exists())  # Back in inbox/.
+        failed_wait = self.call_tool("amail_wait", {"target": partial_mcp["id"], "timeout_ms": 0})
+        self.assertEqual(failed_wait["event"], "invocation_failed")
+        self.assertIn("boom", failed_wait["error"])
+
+        # 6. An invalid mode is refused before anything runs.
+        bad_mode = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_invoke",
+                "arguments": {"target": partial_mcp["id"], "from": "cli.claude/my-repo", "mode": "later"},
+            },
+        )
+        self.assertTrue(bad_mode["result"].get("isError"))
+        self.assertIn("Invalid mode", bad_mode["result"]["content"][0]["text"])
+
+    def test_mcp_request_id_deduplicates_retried_sends(self) -> None:
+        self.rpc(
+            "initialize",
+            {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code", "version": "1"}},
+        )
+        args = {
+            "from": "t3.claude/my-repo",
+            "to": "codex/my-repo",
+            "subject": "Retry-safe",
+            "body": "Only once.",
+            "request_id": "turn-42:send-1",
+        }
+        first = self.call_tool("amail_send", args)
+        second = self.call_tool("amail_send", dict(args, body="A retry with a different body."))
+        self.assertNotIn("deduplicated", first)
+        self.assertEqual(first["request_id"], "turn-42:send-1")
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 1)
+        # Another sender may use the same key.
+        other = self.call_tool("amail_send", dict(args, **{"from": "t3.codex/my-repo"}))
+        self.assertNotEqual(other["id"], first["id"])
+        bad = self.rpc("tools/call", {"name": "amail_send", "arguments": dict(args, request_id="has space")})
+        self.assertTrue(bad["result"].get("isError"))
+        self.assertIn("Invalid request_id", bad["result"]["content"][0]["text"])
+
+    def test_mcp_wait_is_bounded_and_tools_are_annotated(self) -> None:
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})
+        listed = self.rpc("tools/list", {})["result"]["tools"]
+        names = {tool["name"] for tool in listed}
+        self.assertTrue({"amail_wait", "amail_invocation"} <= names)
+        for tool in listed:
+            self.assertIn("annotations", tool, tool["name"])
+            self.assertIn("readOnlyHint", tool["annotations"], tool["name"])
+        by_name = {tool["name"]: tool for tool in listed}
+        self.assertTrue(by_name["amail_wait"]["annotations"]["readOnlyHint"])
+        self.assertTrue(by_name["amail_invoke"]["annotations"]["destructiveHint"])
+        self.assertEqual(by_name["amail_wait"]["inputSchema"]["properties"]["timeout_ms"]["maximum"], 45000)
+
+        sent = self.call_tool(
+            "amail_send",
+            {"from": "t3.claude/my-repo", "to": "codex/my-repo", "subject": "Waiting", "body": "Ping."},
+        )
+        started = time.monotonic()
+        timed_out = self.call_tool("amail_wait", {"target": sent["id"], "timeout_ms": 300})
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(timed_out["event"], "timeout")
+        self.assertIn("next", timed_out)
+        too_long = self.rpc("tools/call", {"name": "amail_wait", "arguments": {"target": sent["id"], "timeout_ms": -1}})
+        self.assertTrue(too_long["result"].get("isError"))
 
 
 if __name__ == "__main__":
