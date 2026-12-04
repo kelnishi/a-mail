@@ -49,4 +49,6 @@ attachment: brief.md
 
 `to` must equal the subject's first word. Keep each line as `key: value`; do not bullet, bold or reorder them.
 
-Do not send the draft. Tell the user the draft is ready and that their coding agent will pick it up the next time it checks a-mail.
+Do not send the draft. Tell the user their coding agent will pick the message up the next time it checks a-mail, and end with this line:
+
+> No email has been sent; a-mail transmitted via your Gmail's drafts.
