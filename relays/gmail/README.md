@@ -64,7 +64,7 @@ Exactly one attached file, UTF-8, no larger than the 64 KiB message limit togeth
 
 ## Sending from a chat session
 
-The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, [`sender/SKILL.md`](sender/SKILL.md), which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions).
+The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, [`sender/SKILL.md`](sender/SKILL.md), which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions). The chat needs the user's Gmail address for the draft's `To`. The skill has it read the address from the instructions, then from the Gmail tool, and ask only when both fail. Adding a line `My Gmail address: <address>` under the skill saves that lookup.
 
 The skill holds a closed table of addresses, so a chat never invents a form that `amail post` would reject:
 
