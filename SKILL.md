@@ -128,7 +128,8 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
      or watchers. Communication is asynchronous via `~/.a-mail/` by default.
    - Explicit, user-authorized headless subagent invocation (`amail invoke` /
      `amail send --invoke` / MCP `amail_invoke` / `amail_send(..., invoke=true)`)
-     is **opt-in** (`subagent.enabled: true`) and supports the permitted local
+     is **opt-in** (`subagent.enabled: true`, plus each harness's own
+     `subagent.allow_<harness>: true`) and supports the permitted local
      subset of official CLIs: **Antigravity (`agy -p`)**, **Claude Code
      (`claude -p`, subject to Anthropic's June 15, 2026 pause notice; toggleable
      via `subagent.allow_claude`)**, and **Codex (`codex exec`)**.
@@ -488,7 +489,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
    | `relays.<name>.enabled` | built-in relays per manifest (`gmail`: `true`); user relays `false` | Carry that relay's mail into the bus at the start of Workflow 2. `amail relays` lists the relays and their state. |
    | `subagent.enabled` | `false` | Master opt-in gate for human-authorized on-demand headless subagent invocation (`agy -p`, `claude -p`, `codex exec`). |
-   | `subagent.allow_antigravity` / `allow_claude` / `allow_codex` | `true` | Per-harness toggles when `subagent.enabled=true` (e.g. set `subagent.allow_claude false` if Anthropic ends the June 15, 2026 pause). |
+   | `subagent.allow_antigravity` / `allow_claude` / `allow_codex` | `false` | Per-harness toggles: with `subagent.enabled=true`, only harnesses whose key is `true` run (e.g. set `subagent.allow_claude false` again if Anthropic ends the June 15, 2026 pause). |
    | `subagent.timeout` | `300` | Default timeout in seconds for headless subagent runs (`>= 10`). |
    | `subagent.agy_bin` / `claude_bin` / `codex_bin` | `agy` / `claude` / `codex` | Executable names or paths for the official local CLIs. |
    | `subagent.agy_model` / `claude_model` / `codex_model` | `""` | Optional default model IDs passed to `--model` (empty = runner default). |

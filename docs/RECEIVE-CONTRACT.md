@@ -1,17 +1,18 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail (`v0.4.0`).
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail. [Izakaya](https://github.com/kelnishi/izakaya)'s gateway (`docs/AMAIL.md` there) is one such transport, for a fleet of machines on one tailnet.
 
 ## Invocation
 
 ```text
-amail [--home <dir>] receive --file <path|-> [--expected-node <node> | --any-node] [--via <label>] [--allow-unregistered] [--json]
+amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expected-node <node> | --any-node] [--expected-from-node <node>] [--allow-unregistered] [--json]
 ```
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
 - **Default node guard:** `receive` expects `to`'s `@<node>` to match this machine's local node (`$AMAIL_NODE`, then `config.json` `node`, then sanitized hostname). Pass `--expected-node <node>` to require a specific node, or `--any-node` to explicitly bypass the node check.
 - **Registered agent guard:** `receive` refuses messages whose destination `<harness>` (the part before any `.<model>`, `/<project>`, or `@<node>`) is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<harness>/`. Register harnesses with `amail agents add <harness>` (dots are not allowed in registered harness names) or pass `--allow-unregistered` to override.
-- **Origin provenance (`--via`):** Pass `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`) to record transport provenance in `state/origins.json` keyed by `id`. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
+- **Origin (`--via` or `--local`, one required):** a transport passes `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`), recorded in `state/origins.json` keyed by `id` before the message is written. `invoke` refuses any message with an origin, so mail from another machine never starts an agent. `--local` delivers with no origin, as local mail that `invoke` may run; it exists for a caller on this machine. The origin is required because a transport that forgot it would otherwise deliver mail `invoke` treats as local. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
+- **Sender node guard (`--expected-from-node <node>`):** refuses a message whose `from` does not name `@<node>`. A transport that authenticates its peer passes the peer's node here, so a message cannot claim a sender on another machine.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 - `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
@@ -22,6 +23,8 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 - A leading UTF-8 byte-order mark (`U+FEFF`, commonly written by PowerShell and Windows editors) is stripped before parsing in `receive`, `read`/`list`/`check`, `config.json` loading, and `amail-notify.sh`.
 - CRLF is accepted for parsing. The message is stored **byte-for-byte as received** (`receive` never rewrites frontmatter).
 - Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
+- Header lines end only at `\n` (after CRLF). `receive` refuses frontmatter holding a character that another line splitter treats as a line end (vertical tab, form feed, U+001C–U+001E, U+0085, U+2028, U+2029): a transport reading the same text with `str.splitlines()` or similar would otherwise see a header line a-mail does not.
+- `id`, `from`, `to` and `reply_to` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
 
 ## Fields
 
@@ -53,6 +56,16 @@ Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models trav
 
 Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`. With `--via`, the existing copy must carry the same provenance: an `id` already taken by a local message or by another transport's message exits `1`, because it is a different message rather than a retry. `receive` records provenance before it writes the message, so a retry after a failed write finds it.
 
+## Calling `receive` from a program on Windows
+
+`amail` is installed as a `sh` script with an `amail.cmd` shim, and a program cannot start either with an argument list (Node refuses to spawn a `.cmd` without a shell, and a shell would parse the arguments). Start Python with the script instead:
+
+```text
+python <path-to-checkout>\bin\amail receive --file - --via gateway:<peer> --json
+```
+
+`receive` reads stdin as bytes, so the stored message matches what was sent under any code page. Set `PYTHONUTF8=1` for the child anyway, so its own output and errors are UTF-8.
+
 ## Size Limit
 
 Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)** UTF-8 ceiling. Oversized messages exit with code **`4`** and write nothing.
@@ -63,8 +76,8 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}` | — |
 | `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
-| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, wrong node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
-| `2` | Bad CLI arguments (`argparse`) | **Do not retry** | nothing | usage |
+| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
+| `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
 
@@ -72,7 +85,7 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 
 Delivery is atomic: a hidden `.tmp.*` file created with `0600` permissions in the target inbox, `fsync`, then `os.replace`. The inbox filename is always derived from validated frontmatter: `<YYYYMMDD-HHMMSS>_<from>_to_<to>_<slug>.md` (with `/` encoded as `~`). If that name already exists, `_<last part of id>` is appended.
 
-When `--via <label>` is supplied on a new delivery, `receive` writes a sidecar entry under `state/origins.json` (`0600`, atomic write) without modifying the `.md` file.
+With `--via <label>`, a new delivery writes a sidecar entry under `state/origins.json` (`0600`, atomic write) before the message, without modifying the `.md` file.
 
 `receive` never executes anything from the message, never starts an agent, and takes no shell argument from the message content.
 

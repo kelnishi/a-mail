@@ -379,8 +379,11 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 ### Subagent Runs
 
 ```bash
-# Opt in once (disabled by default)
+# Opt in once: the master switch, then each harness you want runnable (all off by default)
 ~/.a-mail/bin/amail config set subagent.enabled true
+~/.a-mail/bin/amail config set subagent.allow_antigravity true
+~/.a-mail/bin/amail config set subagent.allow_claude true
+~/.a-mail/bin/amail config set subagent.allow_codex true
 
 # Send and immediately invoke (read-only by default; works for neon/agy, opus/claude, codex/gpt)
 ~/.a-mail/bin/amail send --to neon  --subject "Review auth diff" --body "Inspect /abs/path/auth.py" --invoke --json
@@ -422,7 +425,7 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 
 ### Multi-Machine Forwarding (`@<node>`)
 
-> **Status:** No public gateway forwarder exists. `a-mail` provides the local outbox spool and the `amail receive` contract, so you can plug in or build your own transport.
+> **Status:** [Izakaya](https://github.com/kelnishi/izakaya)'s gateway is a transport for a fleet of machines on one tailnet (`docs/AMAIL.md` there). `a-mail` works without it; any transport that keeps [`docs/RECEIVE-CONTRACT.md`](docs/RECEIVE-CONTRACT.md) can carry mail.
 
 Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g., `claude/my-repo@gpu-box`) for plugging in an external transport or gateway forwarder:
 
@@ -430,9 +433,9 @@ Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g.
 2. Sending to a remote `@<node>` spools the `.md` message atomically into `~/.a-mail/outbox/<node>/` and auto-qualifies `from` / `reply_to` with `@<local-node>` so replies route back automatically.
 3. Your transport/gateway watches `~/.a-mail/outbox/<node>/*.md`, transfers each file to `<node>`, and pipes it into:
    ```bash
-   ~/.a-mail/bin/amail receive --file - --expected-node <node> --json
+   ~/.a-mail/bin/amail receive --file - --via gateway:<sending-node> --expected-node <node> --expected-from-node <sending-node> --json
    ```
-   (`amail receive` writes atomically into `inbox/<agent>/` and deduplicates retries by message ID.)
+   (`amail receive` writes atomically into `inbox/<agent>/` and deduplicates retries by message ID. `--via` is required: it records the origin, and `invoke` never runs mail that has one. `--expected-from-node` refuses a message whose `from` names a machine other than the authenticated sender. On Windows, start `python <checkout>\bin\amail` rather than the `amail` script or its `.cmd` shim; see the contract.)
 4. Once delivered, the forwarder archives the sender's outbox copy:
    ```bash
    ~/.a-mail/bin/amail move <id> archive --status forwarded
