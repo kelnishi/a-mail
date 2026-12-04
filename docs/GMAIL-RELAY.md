@@ -1,7 +1,5 @@
 # Gmail Relay: mail from chat sessions to code sessions
 
-**Status:** design, not implemented.
-
 A chat session on the web or a phone cannot reach the local bus, so a conversation that ends in "have Claude Code do this" ends in copy and paste. The Gmail Relay carries that message through a drop point the user already owns: a Gmail **draft**. Each major chat app can write drafts through its official Gmail connector, and a code session with the same connector can read them. The relay is vendor-neutral, needs only a skill added to each chat app, and works from a phone.
 
 ## Why Gmail drafts
@@ -91,10 +89,9 @@ The carrier runs when an agent checks mail (a bare `/a-mail`, `amail check`), if
 For each draft:
 
 1. List drafts with `list_drafts`, query `to:a-mail`, view `DRAFT_VIEW_FULL`. This gives each draft's ID, message ID, sender, subject, recipients and plain-text body. Keep only drafts addressed to the sender's own plus address (see Configuration).
-2. Find the attachment's name. `get_draft` with `messageFormat: RAW` returns the MIME message, which names each attachment. If that call is refused, `download_gmail_attachment` with the message ID and no file name replies with a numbered list of the draft's attachments.
-3. Download the attachment with `download_gmail_attachment` (message ID and file name). The connector saves it to a local file and returns the path.
-4. Run `amail post --via gmail --subject "<email subject>" --attachment <path> --attachment-name <name> --file -`, with the draft's plain-text body on stdin.
-5. Act on the exit code:
+2. Download the attachment with `download_gmail_attachment`, giving the message ID only. With one attachment the connector saves it to a local file and reports its name and path. With several it replies with a numbered list instead; the relay takes one attachment, so the carrier keeps the draft and tells the user.
+3. Run `amail post --via gmail --subject "<email subject>" --attachment <path> --attachment-name <name> --file -`, with the draft's plain-text body on stdin.
+4. Act on the exit code:
 
 | Exit | Meaning | Carrier action |
 | :--- | :--- | :--- |
@@ -131,7 +128,7 @@ amail [--home <dir>] post --via gmail --subject <text> --attachment <path> --att
 - `id: gmail-<hex>` when `id` is absent. `<hex>` is the first 16 hex digits of the SHA-256 of the frontmatter's fields, as `key: value` lines with keys lowercased, values trimmed and lines sorted, then a NUL byte, then the attachment's bytes. The carrier retypes the body, so line endings and spacing can differ between two posts of one draft; this form gives them the same `id`, while any change to a field or the attachment gives a new one.
 - `subject:` from the email subject's remainder, when the frontmatter has none.
 
-**Delivery.** `post` claims the `id` by creating `state/posted/<id>` with an exclusive create; a second carrier posting the same draft finds the marker and exits `0` as a duplicate. The marker is removed if delivery fails, so a retry can claim it again. Delivery then follows `amail receive` with `--via gmail`, with `receive`'s node check replaced by the checks above: provenance is recorded in `state/origins.json`, a message already on the bus exits `0` with `"duplicate": true`, and an assembled message over 64 KiB exits `4`.
+**Delivery.** `post` claims the `id` by creating `state/posting/<id>` with an exclusive create, and removes the marker when the post finishes, delivered or not. A second carrier posting the same draft meanwhile exits `0` as a duplicate if the message is already on the bus, and `3` otherwise, so it keeps the draft and retries. A marker older than two minutes belongs to a carrier that stopped mid-post, and the next post takes it over. Delivery then follows `amail receive` with `--via gmail`, with `receive`'s node check replaced by the checks above: provenance is recorded in `state/origins.json`, a message already on the bus exits `0` with `"duplicate": true`, and an assembled message over 64 KiB exits `4`.
 
 ## Configuration
 
@@ -163,7 +160,7 @@ Google's IMAP and Gmail API limits are far above the relay's needs. The carrier 
 | Markdown attachment | Kept byte for byte | Kept byte for byte |
 | Edit | Sometimes a new draft with new IDs, the old one trashed; sometimes the same draft ID | Not tested |
 
-On the code side, the claude.ai Gmail connector's `download_gmail_attachment` works on drafts and saves the file to disk; `get_message` refuses drafts, and `get_draft` does not list attachments except in `RAW` format.
+On the code side, the claude.ai Gmail connector's `download_gmail_attachment` works on drafts and saves the file to disk; given only a message ID, it downloads a single attachment and names it. `get_message` refuses drafts, and `get_draft` does not list attachments.
 
 Gmail may add the contact name to the plus address (`Name <you+a-mail@gmail.com>`). The carrier finds drafts with Gmail's `to:` search, which matches the address whatever name precedes it.
 

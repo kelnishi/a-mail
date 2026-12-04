@@ -2,15 +2,23 @@
 
 All notable changes to **a-mail** are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-03
 
 ### Added
-- [docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md): design for the Gmail Relay, which carries mail from chat sessions (web or phone, any vendor) to code sessions through Gmail drafts, read and written only by each app's official Gmail connector. It specifies the draft format, the carrier's steps and `amail post`. Not implemented.
+- **Gmail Relay**: chat sessions on the web or a phone (ChatGPT, Claude, Gemini) send to code sessions through the user's Gmail drafts, written and read only by each app's official Gmail connector. a-mail stores no Google credential. See [docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md).
+  - `amail post --via gmail` files one draft as gateway mail: the body's frontmatter (`from: chat.<app>@cloud`, a canonical node-less `to` matching the subject's first word, the attachment's name) followed by the attachment's bytes. A missing `id` is derived from the normalized fields and the attachment, and a `state/posting/<id>` claim keeps two carriers from filing one draft twice.
+  - `SKILL.md` Workflow 2 starts by carrying relay drafts when `gmail_relay.enabled` is on and a Gmail connector is available.
+  - `gmail_relay.enabled` (default `true`); `install.sh` explains the relay and asks, with `--gmail-relay` / `--no-gmail-relay` to decide without asking.
+  - `skills/gmail-relay/SKILL.md`, the chat-side skill: a closed table of addresses the chat infers from plain words, and the draft format.
+- `chat` is a UI prefix, so `chat.claude@cloud` resolves to harness `claude`.
 
 ### Changed
+- `send`, `reply`, the MCP `amail_send` / `amail_reply` tools and invoke's auto-reply refuse any recipient on `@cloud`: chat sessions cannot receive mail. `cloud` is reserved as a node name.
+- `receive`'s validation and write are shared with `post`. A duplicate delivery records provenance (`via`) that an earlier delivery failed to record, so gateway mail cannot read as local mail.
 - The README opens with Getting Started, a short Addressing table and a minimal Invoking a Subagent section, followed by two reference blocks: Policy, then Architecture & Mechanics.
 
 ### Fixed
+- `docs/RECEIVE-CONTRACT.md` puts `--home` before the verb, where `amail` accepts it.
 - The README and `docs/SUBAGENT-POLICY.md` name the headless form a-mail runs `agy` in: stream-json on stdin, which takes no `-p` flag, and why `-p "<brief>"` is not used (#11).
 
 ## [0.5.0] - 2026-12-03

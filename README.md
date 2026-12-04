@@ -84,6 +84,17 @@ When you would rather not open the other app, a-mail can run that agent's offici
 
 Add `--background` to return at once, then `~/.a-mail/bin/amail wait <thread>` for the reply. [Subagent Runs](#subagent-runs) covers the rest, and [Policy](#policy) explains what a-mail will and will not do with your subscriptions.
 
+## Sending from a Chat (Gmail Relay)
+
+A chat on the web or your phone cannot reach this machine, so the Gmail Relay passes its message through your own Gmail drafts. Ask ChatGPT, Claude or Gemini to "send this to my Claude Code": the chat saves a draft, and the next time a code session with the Gmail connector checks mail, it files the draft into a-mail and deletes it.
+
+- Both ends use each app's official Gmail connector. a-mail stores no Google credentials and never connects to Google itself.
+- Drafts are never sent. Chat sessions send to code sessions, never the reverse.
+- The relay is on by default; `install.sh` asks, and `amail config set gmail_relay.enabled false` turns it off.
+- Add [`skills/gmail-relay/SKILL.md`](skills/gmail-relay/SKILL.md) to each chat app (as a Claude skill, or in a ChatGPT or Gemini project's instructions) so the chat knows the addresses and the draft format.
+
+[docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md) has the draft format, the carrier's steps and `amail post`.
+
 ---
 
 ## Policy
@@ -92,7 +103,7 @@ a-mail moves files between agents that you drive. These rules decide when it may
 
 ### Passive by Default
 
-By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`) **never** spawn AI harnesses, even with subagents enabled.
+By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`, `amail post`) **never** spawn AI harnesses, even with subagents enabled.
 
 When you opt in, `a-mail` invokes the **official local headless CLI** for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, or **Codex (`codex exec`)** for local, human-authorized tasks, and posts the result back into the bus via `amail reply`.
 
@@ -110,7 +121,7 @@ The published terms we found draw a line between **running the official CLI loca
 
 ### What `a-mail` Always Refuses
 
-- **Never** spawns from watchers (`amail-notify.sh`), hooks (`amail hook-check`), or remote gateway delivery (`amail receive`).
+- **Never** spawns from watchers (`amail-notify.sh`), hooks (`amail hook-check`), or gateway delivery (`amail receive`, `amail post`).
 - **Never** passes untrusted message text on `argv` (all briefs travel over UTF-8 `stdin`, avoiding Windows `.cmd`/`.bat` truncation and BatBadBut `CVE-2024-24576`), and **never** passes `--dangerously-skip-permissions` or `--sandbox danger-full-access`.
 - **Never** invokes remote `@<node>` targets, gateway-received (`via`) mail, `processing/`/`archive/`/`outbox/` messages, recursive subagents (`AMAIL_NO_INVOKE=1`), or custom unlisted harnesses.
 - **Never** lets a read-only subagent change the bus: it runs with `AMAIL_READ_ONLY=1`, so any `amail` it reaches, by shell or through your own `amail mcp`, refuses to send, reply, move, close or reconfigure. Its answer is posted by the `a-mail` process that started it.
