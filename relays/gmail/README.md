@@ -68,7 +68,7 @@ The user asks in plain words: "send this to my Claude Code", "hand this to Codex
 
 The draft body carries `relay_skill: 1`, the format the skill writes. A chat app keeps its skill until the user re-adds it, so the adapter rejects any other value with a message that names the app and `/a-mail setup gmail`. The draft's `To` is the connected Gmail account's own address with `+a-mail` added; the chat takes it from the connector and never asks the user.
 
-The skill holds a closed table of addresses, so a chat never invents a form that `amail post` would reject:
+The skill maps what the user says to an address with a table of common agents:
 
 | The user says | Address |
 | :--- | :--- |
@@ -77,9 +77,19 @@ The skill holds a closed table of addresses, so a chat never invents a form that
 | Antigravity | `antigravity` |
 | Claude Code in Claude Desktop, or any harness in T3 Code | `desktop.claude`, `t3.<harness>` |
 
-A named repository becomes the scope (`claude/a-mail`). Without one the address stays unscoped, and every session of that harness sees the message: a scoped session's inbox shows unscoped mail. Model names such as Opus or Gemini are aliases that only `amail send` expands, so the skill never offers them and `amail post` rejects them.
+A named repository becomes the scope (`claude/a-mail`). Without one the address stays unscoped, and every session of that harness sees the message: a scoped session's inbox shows unscoped mail.
 
-The chat's own address is `chat.<app>@cloud`: `chat.claude@cloud`, `chat.chatgpt@cloud`, `chat.gemini@cloud`.
+Outside the table, the skill guesses only where a wrong guess is rejected:
+
+| The user gives | The chat writes | A wrong guess |
+| :--- | :--- | :--- |
+| An address in a-mail's form (`cursor.claude/wacs`) | It, as written | Rejected if its harness is unknown |
+| A harness the table lacks ("my DeepSeek agent") | Its name in lowercase (`deepseek`) | Rejected with the name to register (`amail agents add`) |
+| A UI the table lacks ("Claude Code in Cursor") | The harness alone (`claude`) | — |
+
+A UI prefix is never guessed. `amail post` accepts any UI name, and a message addressed to a UI is shown only in sessions with that exact UI, so a wrong guess would leave the message unread with no error. Model names such as Opus or Gemini are aliases that only `amail send` expands, so the skill never writes them and `amail post` rejects them.
+
+The chat's own address is `chat.<app>@cloud`, with the app's name in lowercase: `chat.claude@cloud`, `chat.chatgpt@cloud`, `chat.gemini@cloud`. Any other app with skills and a Gmail connector uses its own name, such as `chat.deepseek@cloud`.
 
 Editing a draft in the chat app may replace it with a new draft. The relay reads whatever drafts exist when it runs, so an edit before the carrier posts it is harmless.
 

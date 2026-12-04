@@ -1,6 +1,6 @@
 ---
 name: a-mail-relay
-description: Send a task, brief or note from this chat to the user's local coding agent through a-mail's Gmail Relay. Use when the user asks to send, pass, hand off or forward something to "my Claude Code", "Codex", "Antigravity", or their coding agent, from any chat on the web or a phone.
+description: Send a task, brief or note from this chat to the user's local coding agent through a-mail's Gmail Relay. Use when the user asks to send, pass, hand off or forward something to "my Claude Code", "Codex", "Antigravity", or any other coding agent of theirs, from any chat on the web or a phone.
 ---
 
 # a-mail Gmail Relay (chat side)
@@ -11,7 +11,7 @@ This needs a Gmail tool that can create a draft with an attachment. If none is a
 
 ## Choose the address
 
-Infer the destination from what the user names. Use only an address from this table, written exactly as shown.
+Infer the destination from what the user names. The table covers the common agents; write its addresses exactly as shown.
 
 | The user says | Address |
 | :--- | :--- |
@@ -25,11 +25,17 @@ Infer the destination from what the user names. Use only an address from this ta
 
 When the user names a repository, add it after a slash, lowercased, with spaces as `-`: "Claude Code on my a-mail repo" → `claude/a-mail`. Without a named repository, leave the scope off; every session of that agent then sees the message.
 
-If the user names an agent or app not in the table, ask which of the listed agents they mean. Do not build any other form: model names (Opus, Sonnet, Gemini, GPT) are not addresses, and an address the table does not produce is rejected on arrival.
+For anything the table does not cover:
+
+- **The user writes an address** in a-mail's form, `[<app>.]<agent>[/<repo>]` (`cursor.claude/wacs`, `deepseek`): use it exactly as written.
+- **The user names an app the table lacks** ("Claude Code in Cursor"): use the agent alone (`claude`). Never invent the `<app>.` part. A message addressed to an app is shown only in that app, so a wrong app name hides the message from every session.
+- **The user names an agent the table lacks** ("my DeepSeek agent"): use its name in lowercase, without spaces (`deepseek`). If this computer does not know that agent, the coding session rejects the draft, keeps it, and tells the user the name to register.
+
+Model names (Opus, Sonnet, Gemini, GPT) are not addresses; ask which agent the user means. An address with `@` in it is not one either: relay mail is delivered on the computer that picks it up.
 
 ## Your own address
 
-Write `from` as `chat.<app>@cloud`, where `<app>` is `claude` in Claude, `chatgpt` in ChatGPT, `gemini` in Gemini. `@cloud` marks a sender that a-mail cannot reply to.
+Write `from` as `chat.<app>@cloud`, where `<app>` is this chat app's name in lowercase letters and digits: `claude` in Claude, `chatgpt` in ChatGPT, `gemini` in Gemini, `deepseek` in DeepSeek. `@cloud` marks a sender that a-mail cannot reply to.
 
 ## Write the draft
 
