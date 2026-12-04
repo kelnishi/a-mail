@@ -5,14 +5,15 @@ What an external transport or gateway forwarder can rely on when delivering a me
 ## Invocation
 
 ```text
-amail receive --file <path|-> [--expected-node <node> | --any-node] [--via <label>] [--allow-unregistered] [--json] [--home <dir>]
+amail [--home <dir>] receive --file <path|-> [--expected-node <node> | --any-node] [--via <label>] [--allow-unregistered] [--json]
 ```
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
 - **Default node guard:** `receive` expects `to`'s `@<node>` to match this machine's local node (`$AMAIL_NODE`, then `config.json` `node`, then sanitized hostname). Pass `--expected-node <node>` to require a specific node, or `--any-node` to explicitly bypass the node check.
 - **Registered agent guard:** `receive` refuses messages whose destination `<harness>` (the part before any `.<model>`, `/<project>`, or `@<node>`) is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<harness>/`. Register harnesses with `amail agents add <harness>` (dots are not allowed in registered harness names) or pass `--allow-unregistered` to override.
 - **Origin provenance (`--via`):** Pass `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`) to record transport provenance in `state/origins.json` keyed by `id`. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
-- `--home` or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
+- `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
+- `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
 ## Message format
 
@@ -50,7 +51,7 @@ Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models trav
 
 ## Duplicates
 
-Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`.
+Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`. With `--via`, the existing copy must carry the same provenance: an `id` already taken by a local message or by another transport's message exits `1`, because it is a different message rather than a retry. `receive` records provenance before it writes the message, so a retry after a failed write finds it.
 
 ## Size Limit
 

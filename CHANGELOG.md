@@ -2,12 +2,25 @@
 
 All notable changes to **a-mail** are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-03
+
+### Added
+- **Relays**: modules that carry mail between the bus and a transport a-mail does not run itself, so users can add their own. Each lives in `relays/<name>/` (built-in) or `~/.a-mail/relays/<name>/` (user): a `relay.json` manifest, an optional adapter executable, carrier instructions and a sender skill. See [docs/RELAYS.md](docs/RELAYS.md).
+  - `amail post --via <relay> --request <json-file>` and the MCP tool `amail_post` run the relay's adapter (JSON request on stdin, one message on stdout); carriers pass transport text this way so it never reaches a shell. `--param`, `--attachment` and `--file` serve trusted input. `post` then enforces the rules no relay can change: the sender and any `reply_to` on the relay's nodes, a canonical local recipient, a plain-token `id`, `via` provenance, the 64 KiB limit, and once-only delivery through a `state/posting/<id>` claim. It adds `created_at`, `thread_id` and `thread_name` when absent, so relay mail threads like local mail.
+  - `amail relays [--json]` and the MCP tool `amail_relays` list built-in and user relays, their state and their carrier instructions, reading manifests only. A relay that claims this machine's node is skipped.
+  - `relays.<name>.enabled` config keys. Built-in relays default from their manifest; a user relay is off until the user turns it on. `install.sh` shows each relay's explanation and asks; `--enable-relay` / `--disable-relay <name>` decide without asking.
+  - `SKILL.md` Workflow 2 starts by carrying every enabled agent-carried relay whose tools the agent has.
+- **Gmail Relay** (`relays/gmail/`), the reference relay: chat sessions on the web or a phone (ChatGPT, Claude, Gemini) send to code sessions through the user's Gmail drafts, written and read only by each app's official Gmail connector. a-mail stores no Google credential. On by default. Its chat skill, `a-mail-relay`, gives chats a closed table of addresses to infer from plain words and takes `To` from the connected Gmail account; drafts carry `relay_skill: 1`, and the adapter rejects other formats with an update message.
+- `/a-mail setup [<relay>]` (`SKILL.md` Workflow 5): the coding agent adds a relay's chat skill to the user's chat apps, following the relay's `sender.setup` instructions. `amail relays package <relay>` builds the skill as a ZIP and a `SKILL.md` under `~/.a-mail/chat-skills/`; `install.sh` builds it and points to `/a-mail setup`.
+- `chat` is a UI prefix, so `chat.claude@cloud` resolves to harness `claude`.
 
 ### Changed
+- `send`, `reply`, the MCP `amail_send` / `amail_reply` tools and invoke's auto-reply refuse any recipient on a node owned by an inbound-only relay (`@cloud` for the Gmail Relay): those senders cannot receive mail. Relay nodes are reserved as node names.
+- `receive`'s validation and write are shared with `post`. Provenance (`via`) is recorded before the message is written, and `state/origins.json` and `state/undeliverable.json` are updated under a lock, so concurrent deliveries no longer drop entries. An inbound `id` that already belongs to a message with other provenance is rejected instead of reported as a duplicate.
 - The README opens with Getting Started, a short Addressing table and a minimal Invoking a Subagent section, followed by two reference blocks: Policy, then Architecture & Mechanics.
 
 ### Fixed
+- `docs/RECEIVE-CONTRACT.md` puts `--home` before the verb, where `amail` accepts it.
 - The README and `docs/SUBAGENT-POLICY.md` name the headless form a-mail runs `agy` in: stream-json on stdin, which takes no `-p` flag, and why `-p "<brief>"` is not used (#11).
 
 ## [0.5.0] - 2026-12-03

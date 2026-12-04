@@ -19,6 +19,8 @@ INSTALL_HOOKS=1
 INSTALL_MCP=1
 ALL_HARNESSES=0
 DRY_RUN=0
+ENABLE_RELAYS=()       # relays turned on without asking (--enable-relay)
+DISABLE_RELAYS=()      # relays turned off without asking (--disable-relay)
 EXTRA_HARNESS_DIRS=()
 
 PLIST_LABEL="io.github.kelnishi.amail.notifier"
@@ -42,6 +44,8 @@ Options:
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
+  --enable-relay <name>       Turn a relay on without asking (repeatable; e.g. gmail)
+  --disable-relay <name>      Turn a relay off without asking (repeatable)
   --dry-run                   Show what would be done without modifying anything
   -h, --help                  Show this help message
 EOF
@@ -80,6 +84,18 @@ while [[ $# -gt 0 ]]; do
     --no-mcp)
       INSTALL_MCP=0
       shift
+      ;;
+    --enable-relay|--disable-relay)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "Error: $1 needs a relay name (e.g. $1 gmail)." >&2
+        exit 2
+      fi
+      if [[ "$1" == "--enable-relay" ]]; then
+        ENABLE_RELAYS+=("$2")
+      else
+        DISABLE_RELAYS+=("$2")
+      fi
+      shift 2
       ;;
     --dry-run)
       DRY_RUN=1
@@ -306,6 +322,85 @@ else
   echo "  [ok] preserving existing $AMAIL_HOME/config.json"
 fi
 
+# 2b. Relays (relays/<name>/relay.json): ask about each built-in relay once, unless a flag decides
+# or config.json already holds the user's choice. A relay nobody asked about keeps its manifest default.
+relay_in() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
+}
+RELAY_LIST="$("$PYTHON_BIN" - "$(native_path "$REPO_DIR/relays")" "$(native_path "$AMAIL_HOME/config.json")" <<'PY'
+import json, os, sys
+relays_dir, config_path = sys.argv[1], sys.argv[2]
+try:
+    cfg = json.load(open(config_path, encoding="utf-8-sig"))
+except (OSError, ValueError):
+    cfg = {}
+chosen = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+for name in sorted(os.listdir(relays_dir)) if os.path.isdir(relays_dir) else []:
+    try:
+        manifest = json.load(open(os.path.join(relays_dir, name, "relay.json"), encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        continue
+    entry = chosen.get(name)
+    has_choice = isinstance(entry, dict) and isinstance(entry.get("enabled"), bool)
+    default = "true" if manifest.get("default_enabled") else "false"
+    print("\t".join([name, "1" if has_choice else "0", default, manifest.get("display_name") or name]))
+PY
+)"
+for relay_flag_name in ${ENABLE_RELAYS[@]+"${ENABLE_RELAYS[@]}"} ${DISABLE_RELAYS[@]+"${DISABLE_RELAYS[@]}"}; do
+  if ! printf '%s\n' "$RELAY_LIST" | cut -f1 | grep -Fxq -- "$relay_flag_name"; then
+    echo "  [warn] no built-in relay is named '$relay_flag_name'; a user relay is turned on with 'amail config set relays.<name>.enabled true'" >&2
+  fi
+done
+RELAY_INTERACTIVE=0
+if [[ "$DRY_RUN" -eq 0 && -t 0 ]]; then
+  RELAY_INTERACTIVE=1
+fi
+while IFS=$'\t' read -r relay_name relay_has_choice relay_default relay_display; do
+  [[ -n "$relay_name" ]] || continue
+  relay_value=""
+  if relay_in "$relay_name" ${ENABLE_RELAYS[@]+"${ENABLE_RELAYS[@]}"}; then
+    relay_value="true"
+  elif relay_in "$relay_name" ${DISABLE_RELAYS[@]+"${DISABLE_RELAYS[@]}"}; then
+    relay_value="false"
+  elif [[ "$relay_has_choice" -eq 1 ]]; then
+    echo "  [ok] preserving the $relay_display setting in $AMAIL_HOME/config.json"
+    continue
+  elif [[ "$RELAY_INTERACTIVE" -eq 1 ]]; then
+    echo "==> $relay_display"
+    "$PYTHON_BIN" -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8-sig")); p = m.get("install_prompt") or []; print("\n".join("  " + line for line in ([p] if isinstance(p, str) else p)))' \
+      "$(native_path "$REPO_DIR/relays/$relay_name/relay.json")"
+    if [[ "$relay_default" == "true" ]]; then
+      read -r -p "Keep the $relay_display on? [Y/n] " relay_answer </dev/tty || relay_answer=""
+      case "$relay_answer" in
+        [nN]|[nN][oO]) relay_value="false" ;;
+        *) relay_value="true" ;;
+      esac
+    else
+      read -r -p "Turn the $relay_display on? [y/N] " relay_answer </dev/tty || relay_answer=""
+      case "$relay_answer" in
+        [yY]|[yY][eE][sS]) relay_value="true" ;;
+        *) relay_value="false" ;;
+      esac
+    fi
+  else
+    relay_state="off"
+    [[ "$relay_default" == "true" ]] && relay_state="on"
+    echo "  [ok] $relay_display $relay_state (the default; change it with 'amail config set relays.$relay_name.enabled')"
+    continue
+  fi
+  run_cmd "$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" \
+    config set "relays.$relay_name.enabled" "$relay_value" >/dev/null
+  relay_state="off"
+  [[ "$relay_value" == "true" ]] && relay_state="on"
+  echo "  [configured] $relay_display $relay_state"
+done <<< "$RELAY_LIST"
+
 # 3. Install fast direct-Python CLI launcher and link notifier into ~/.a-mail/bin/
 echo "==> Installing helper scripts into $AMAIL_HOME/bin/"
 write_amail_launcher "$AMAIL_HOME/bin/amail" "$(native_path "$PYTHON_BIN")" "$(native_path "$REPO_DIR/bin/amail")"
@@ -522,6 +617,24 @@ PYEOF
       fi
     fi
   fi
+fi
+
+# 6. Chat skills: an enabled relay with a chat skill (relay.json "sender") needs it added to each of
+# the user's chat apps once. A coding agent does that by following the relay's sender.setup
+# instructions, which can track the apps' current menus; the installer builds the files and says so.
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  CHAT_RELAYS="$("$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" relays --json 2>/dev/null \
+    | "$PYTHON_BIN" -c 'import json, sys; print("\n".join(r["name"] + "\t" + r["display_name"] for r in json.load(sys.stdin)["relays"] if r["enabled"] and r.get("sender_setup")))' 2>/dev/null || true)"
+  while IFS=$'\t' read -r chat_relay chat_display; do
+    [[ -n "$chat_relay" ]] || continue
+    echo "==> $chat_display: chat skill"
+    if "$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" relays package "$chat_relay" >/dev/null; then
+      echo "  [built] $AMAIL_HOME/chat-skills/"
+      echo "  Next: run /a-mail setup $chat_relay in your coding agent (Claude Code, Codex, Antigravity) to add it to your chat apps."
+    else
+      echo "  [warn] could not build the chat skill; run '$AMAIL_HOME/bin/amail relays package $chat_relay'" >&2
+    fi
+  done <<< "$CHAT_RELAYS"
 fi
 
 echo ""

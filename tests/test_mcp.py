@@ -613,6 +613,24 @@ class TestAmailMCP(unittest.TestCase):
         inbox_dirs = {d.name for d in (self.home / "inbox").iterdir() if d.is_dir()}
         self.assertFalse(inbox_dirs & {"agy", "t3", "nosuchharness"}, inbox_dirs)
 
+        # Chat sessions on @cloud cannot receive mail.
+        resp = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_send",
+                "arguments": {
+                    "from": "antigravity",
+                    "to": "chat.claude@cloud",
+                    "thread_name": "mcp-cloud",
+                    "subject": "To a chat",
+                    "body": "Should not deliver.",
+                },
+            },
+        )
+        self.assertTrue(resp["result"].get("isError"), f"@cloud should throw: {resp}")
+        self.assertIn("@cloud", resp["result"]["content"][0]["text"])
+        self.assertFalse((self.home / "outbox" / "cloud").exists())
+
         # The header form is accepted: harness address plus requested_model
         ok = self.call_tool(
             "amail_send",
@@ -1055,6 +1073,32 @@ sys.exit(1)
         bad = self.rpc("tools/call", {"name": "amail_send", "arguments": dict(args, request_id="has space")})
         self.assertTrue(bad["result"].get("isError"))
         self.assertIn("Invalid request_id", bad["result"]["content"][0]["text"])
+
+    def test_mcp_post_and_relays(self) -> None:
+        """Carriers post relay mail through amail_post, with draft text as arguments, never a shell."""
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})
+        relays = self.call_tool("amail_relays", {})
+        self.assertIn("gmail", {r["name"] for r in relays["relays"]})
+        att = Path(self._tmpdir.name) / "brief.md"
+        att.write_bytes(b"# Brief\n")
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\nRELAY_BODY\necho not-a-command\n"
+        args = {
+            "via": "gmail",
+            "params": {"subject": "claude $(echo nope) Run it", "message_id": "m-1"},
+            "body": body,
+            "attachments": [{"name": "brief.md", "path": str(att)}],
+        }
+        posted = self.call_tool("amail_post", args)
+        self.assertFalse(posted["duplicate"])
+        self.assertEqual(posted["via"], "gmail")
+        stored = Path(posted["path"]).read_text(encoding="utf-8")
+        self.assertIn('subject: "$(echo nope) Run it"', stored)
+        self.assertNotIn("not-a-command", stored)
+        self.assertTrue(self.call_tool("amail_post", args)["duplicate"])
+
+        bad = self.rpc("tools/call", {"name": "amail_post", "arguments": dict(args, params={"subject": "codex Hi", "message_id": "m-2"})})
+        self.assertTrue(bad["result"].get("isError"))
+        self.assertIn("rejected:", bad["result"]["content"][0]["text"])
 
     def test_mcp_wait_is_bounded_and_tools_are_annotated(self) -> None:
         self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})
