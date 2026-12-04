@@ -613,6 +613,24 @@ class TestAmailMCP(unittest.TestCase):
         inbox_dirs = {d.name for d in (self.home / "inbox").iterdir() if d.is_dir()}
         self.assertFalse(inbox_dirs & {"agy", "t3", "nosuchharness"}, inbox_dirs)
 
+        # Chat sessions on @cloud cannot receive mail.
+        resp = self.rpc(
+            "tools/call",
+            {
+                "name": "amail_send",
+                "arguments": {
+                    "from": "antigravity",
+                    "to": "chat.claude@cloud",
+                    "thread_name": "mcp-cloud",
+                    "subject": "To a chat",
+                    "body": "Should not deliver.",
+                },
+            },
+        )
+        self.assertTrue(resp["result"].get("isError"), f"@cloud should throw: {resp}")
+        self.assertIn("@cloud", resp["result"]["content"][0]["text"])
+        self.assertFalse((self.home / "outbox" / "cloud").exists())
+
         # The header form is accepted: harness address plus requested_model
         ok = self.call_tool(
             "amail_send",

@@ -90,7 +90,7 @@ PROVIDER_ENV_PATTERNS: Tuple[Tuple[str, str], ...] = (
 WRAPPER_AMBIGUOUS_PROVIDER_ENVS = ("CLAUDE_AGENT_SDK_",)
 
 CONTROL_PLANE_UIS = frozenset({"t3", "conductor", "cursor", "windsurf", "opencode"})
-UI_NAMES = frozenset({"gemini", "desktop", "cli", "t3", "conductor", "cursor", "windsurf", "opencode"})
+UI_NAMES = frozenset({"gemini", "desktop", "cli", "t3", "conductor", "cursor", "windsurf", "opencode", "chat"})
 UI_ALIASES: Dict[str, str] = {
     "t3code": "t3",
     "t3-code": "t3",
@@ -462,6 +462,21 @@ def validate_scope_name(name: str, field: str = "scope") -> str:
             "Must be lowercase alphanumeric/hyphen/underscore/dot (no '..' or slashes)."
         )
     return cleaned
+
+
+# Chat sessions in a vendor's cloud post through the Gmail Relay as '<ui>.<app>@cloud'.
+# Mail flows from them only: no node serves '@cloud', and no machine may take the name.
+CLOUD_NODE = "cloud"
+
+
+def ensure_not_cloud_recipient(to_agent: str, to_scope: Optional[str], to_node: Optional[str]) -> None:
+    """Refuse a recipient on the '@cloud' node: chat sessions send through the Gmail Relay but cannot receive."""
+    if to_node == CLOUD_NODE:
+        raise AmailError(
+            f"Cannot send to {format_address(to_agent, to_scope, to_node)!r}: chat sessions on @{CLOUD_NODE} "
+            "send through the Gmail Relay but cannot receive a-mail. Close the message (amail close) "
+            "instead of replying."
+        )
 
 
 def validate_node_name(name: str, field: str = "node") -> str:
@@ -1874,6 +1889,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         to_agent, to_scope, to_node, alias_requested_model = resolve_recipient_alias(
             to_agent, to_scope, to_node, cfg
         )
+    ensure_not_cloud_recipient(to_agent, to_scope, to_node)
     routing = load_routing_config(cfg)
     registered = set((cfg.get("agents") or {}).keys())
     # Optional UI inheritance (off by default: explicit 't3.' / 'desktop.' / 'gemini.' prefix).
@@ -2808,6 +2824,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     inherited_reply_to = bool(in_reply_to and not args.to)
     if not inherited_reply_to:
         to_agent, to_scope, to_node, _ = resolve_recipient_alias(to_agent, to_scope, to_node, cfg)
+    ensure_not_cloud_recipient(to_agent, to_scope, to_node)
 
     is_remote = bool(to_node and to_node != local_node)
     if is_remote:
@@ -4258,6 +4275,8 @@ def cmd_node(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     if args.node_cmd == "set":
         node_name = validate_node_name(args.name, field="node")
+        if node_name == CLOUD_NODE:
+            raise AmailError(f"The node name {CLOUD_NODE!r} is reserved for chat sessions on the Gmail Relay.")
         cfg["node"] = node_name
         init_home(home)
         save_config(home, cfg)

@@ -231,7 +231,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "'Pass this to t3.claude' -> to='t3.claude'). Remember the user hand-delivers every a-mail: "
             "skip sending 1-line acknowledgements or pointers to artifacts already on a PR/commit, and "
             "set rsvp='no' when FYI/closing a thread or rsvp='yes' when expecting a reply. Local recipients "
-            "deliver to inbox/<harness>/; remote @<node> recipients spool to outbox/<node>/. Never embed secrets."
+            "deliver to inbox/<harness>/; remote @<node> recipients spool to outbox/<node>/. Chat sessions on "
+            "@cloud cannot receive mail, so a recipient on @cloud is an error. Never embed secrets."
         ),
         "inputSchema": {
             "type": "object",
@@ -403,7 +404,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "the original as completed in one atomic call. Because each a-mail is hand-delivered by "
             "the user, skip replying (close with amail_close instead) when the parent has rsvp='no', "
             "when a reply would only be a 1-line acknowledgement, or when the deliverable already lives "
-            "on a PR/commit. Set rsvp='no' when your reply closes the thread."
+            "on a PR/commit, or when the sender is a chat session on @cloud, which cannot receive mail. "
+            "Set rsvp='no' when your reply closes the thread."
         ),
         "inputSchema": {
             "type": "object",

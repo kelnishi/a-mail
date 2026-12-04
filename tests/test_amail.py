@@ -1479,6 +1479,57 @@ class TestAmailCLI(unittest.TestCase):
             {},
         )
 
+    def test_cloud_recipients_are_refused(self) -> None:
+        """Chat sessions on @cloud send through the Gmail Relay but cannot receive."""
+        self.run_amail("init")
+        # Explicit recipients on @cloud, with and without a UI prefix
+        for bad_to in ("chat.claude@cloud", "claude@cloud", "claude/a-mail@cloud"):
+            res = self.run_amail(
+                "send", "--from", "codex", "--to", bad_to, "--subject", "x", "--body", "y", expect_ok=False
+            )
+            self.assertEqual(res.returncode, 1, bad_to)
+            self.assertIn("@cloud", res.stderr)
+        self.assertFalse((self.home / "outbox" / "cloud").exists())
+
+        # An alias whose target is on @cloud is refused after expansion
+        self.run_amail("aliases", "set", "phone", "chat.chatgpt@cloud")
+        res = self.run_amail(
+            "send", "--from", "codex", "--to", "phone", "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("@cloud", res.stderr)
+
+        # An inherited reply to a chat sender is refused, and the original stays in the inbox
+        relay_mail = (
+            "---\n"
+            "id: gmail-0123456789abcdef\n"
+            "from: chat.claude@cloud\n"
+            "to: claude\n"
+            "subject: From the phone\n"
+            "---\n"
+            "Please look at this.\n"
+        )
+        delivered = json.loads(
+            self.run_amail(
+                "receive", "--file", "-", "--any-node", "--via", "gmail", "--json", stdin_text=relay_mail
+            ).stdout
+        )
+        res = self.run_amail(
+            "reply", "gmail-0123456789abcdef", "--from", "claude", "--body", "done", expect_ok=False
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("amail close", res.stderr)
+        self.assertTrue(Path(delivered["path"]).exists())
+
+        # 'chat' is a UI prefix, so the sender resolves to harness 'claude'
+        listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
+        self.assertEqual([r["from"] for r in listed], ["chat.claude@cloud"])
+
+        # No machine may take the node name 'cloud'
+        res = self.run_amail("node", "set", "cloud", expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("reserved", res.stderr)
+
     def test_harness_model_scope_routing_and_filtering(self) -> None:
         self.run_amail("init")
 
