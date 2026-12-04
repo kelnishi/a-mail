@@ -4,7 +4,7 @@ All notable changes to **a-mail** are documented in this file.
 
 ## [0.7.0] - 2026-12-04
 
-Hardening proposed by Izakaya's fleet transport (#14).
+Hardening of the inbound path, proposed in #14 by a gateway forwarder that carries mail between machines (Izakaya, not yet public). Two changes need action on upgrade: a transport that calls `receive` must pass `--via <label>` (or `--local`), and a config that turns on `subagent.enabled` must also allow each harness it runs.
 
 ### Changed
 - `receive` requires `--via <label>` or an explicit `--local`. `invoke` refuses only mail with a recorded origin, so a transport that forgot `--via` delivered mail `invoke` would run; argparse now refuses that call (exit `2`). `--local` delivers with no origin, for a caller on this machine.
@@ -13,7 +13,7 @@ Hardening proposed by Izakaya's fleet transport (#14).
 
 ### Added
 - `receive --expected-from-node <node>` refuses a message whose `from` names another node, so a transport can bind the sender to the peer it authenticated.
-- `docs/RECEIVE-CONTRACT.md` and the README name Izakaya's gateway as a fleet transport, and say how a program on Windows calls `receive` (Python with the script path, `PYTHONUTF8=1`).
+- `docs/RECEIVE-CONTRACT.md` says how a program on Windows calls `receive` (Python with the script path, `PYTHONUTF8=1`).
 
 ## [0.6.1] - 2026-12-04
 

@@ -425,7 +425,7 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 
 ### Multi-Machine Forwarding (`@<node>`)
 
-> **Status:** [Izakaya](https://github.com/kelnishi/izakaya)'s gateway is a transport for a fleet of machines on one tailnet (`docs/AMAIL.md` there). `a-mail` works without it; any transport that keeps [`docs/RECEIVE-CONTRACT.md`](docs/RECEIVE-CONTRACT.md) can carry mail.
+> **Status:** No public gateway forwarder exists. `a-mail` provides the local outbox spool and the `amail receive` contract ([`docs/RECEIVE-CONTRACT.md`](docs/RECEIVE-CONTRACT.md)), so you can plug in or build your own transport.
 
 Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g., `claude/my-repo@gpu-box`) for plugging in an external transport or gateway forwarder:
 

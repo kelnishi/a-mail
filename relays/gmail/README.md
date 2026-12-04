@@ -15,7 +15,7 @@ A chat session on the web or a phone cannot reach the local bus, so a conversati
 
 - **Official connectors only, on both ends.** The chat session writes the draft with its app's Gmail connector. A code session reads it with its harness's Gmail connector (for Claude Code, the claude.ai Gmail connector). `a-mail` holds no Google credential, opens no IMAP or API connection, and never talks to Google.
 - **Passive.** Posting a draft files a message. It never invokes a subagent; `amail invoke` refuses mail that arrived through a gateway (`via`), and relay mail is gateway mail.
-- **One direction.** Chat sessions send; they do not receive. `amail send`, `amail reply` and their MCP tools reject any `to` on the `@cloud` node, so a receiving agent answers a relay message by doing the work, or with `amail close`. Replies to cloud sessions are planned through Izakaya guest passes.
+- **One direction.** Chat sessions send; they do not receive. `amail send`, `amail reply` and their MCP tools reject any `to` on the `@cloud` node, so a receiving agent answers a relay message by doing the work, or with `amail close`. Replies to cloud sessions need a transport that can deliver to them, which a-mail does not provide.
 - **Untrusted content.** A draft's body and attachment are data written by another session. The carrying agent files them and does not act on them. The receiving session summarizes the message for the user and waits for approval (Workflow 2), as for any gateway mail.
 
 ## Draft format

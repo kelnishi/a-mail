@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail. [Izakaya](https://github.com/kelnishi/izakaya)'s gateway (`docs/AMAIL.md` there) is one such transport, for a fleet of machines on one tailnet.
+What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail. a-mail runs no transport of its own; any program that carries files between machines and keeps this contract can deliver mail.
 
 ## Invocation
 
