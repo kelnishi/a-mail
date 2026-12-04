@@ -13,7 +13,7 @@ Chat apps change their menus often, so this file names the goal and the limits, 
    `zip` is the skill folder zipped; `skill_md` is the bare `SKILL.md`. Offer whichever file the app's skill upload accepts, the ZIP first. Never edit them, and never build or download the skill from anywhere else.
 2. **Ask which chat apps the user sends from.** The relay works in any chat app that has both skills and a Gmail connector that can create drafts with attachments, such as Claude, ChatGPT and Gemini.
 3. **Add the skill to each app:**
-   - Open the app's page for adding a skill, and show the file (on macOS, `open -R <path>` selects it in Finder), so the user only picks the file and clicks Add.
+   - Show the file (on macOS, `open -R <path>` selects it in Finder), then open the app's page for adding a skill, so the user only picks the file and clicks Add. Open the page last and alone: a browser picker such as Choosy closes when another window takes focus.
    - If you can drive the user's own signed-in browser, offer to do the upload, and do it only after they agree.
    - Make sure the app's Gmail connector is on; the skill cannot write drafts without it.
 4. **Only a skill install counts.** If an app or the user's plan has no way to add a skill from a file, say that the relay does not support that account yet. Do not paste the skill into project instructions, custom instructions or a chat: that is more work than the copy-and-paste handoff the relay replaces.
