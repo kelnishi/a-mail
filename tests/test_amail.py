@@ -3059,6 +3059,23 @@ class TestAmailCLI(unittest.TestCase):
             who_agy = amail_mod.detect_session_identity(self.home, env={"ANTIGRAVITY_AGENT": "1"})
         self.assertEqual(who_agy["agent"], "cli.antigravity")
 
+        # 6c. Inside agy's sandbox `ps` is blocked, so ANTIGRAVITY_AGENTAPI_EXE (agy's own path)
+        #     decides the UI; an unrelated path leaves the 'gemini' default.
+        def who_in_sandbox(exe: str) -> str:
+            env = {"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_AGENTAPI_EXE": exe}
+            with mock.patch.object(
+                amail_mod, "_detect_from_process_ancestry", return_value=(None, None, None, None)
+            ):
+                return amail_mod.detect_session_identity(self.home, env=env)["agent"]
+
+        self.assertEqual(who_in_sandbox("/Users/u/.local/bin/agy"), "cli.antigravity")
+        self.assertEqual(who_in_sandbox("/Applications/Gemini.app/Contents/Helpers/agy"), "gemini.antigravity")
+        self.assertEqual(
+            who_in_sandbox("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+            "gemini.antigravity",
+        )
+        self.assertEqual(amail_mod._agy_ui_from_path(r"C:\Users\u\AppData\Local\agy\agy.exe"), "cli")
+
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
         self.assertEqual(ver_out, "amail 0.6.1")

@@ -6299,6 +6299,15 @@ def _detect_desktop_ui(
     return None, None
 
 
+def _agy_ui_from_path(path: str) -> Optional[str]:
+    """UI of an Antigravity `agy` binary from its path: the copy inside Gemini.app is the Gemini
+    app's Antigravity mode ('gemini'); any other `agy` is the Antigravity CLI ('cli')."""
+    cleaned = str(path or "").strip()
+    if cleaned.replace("\\", "/").rsplit("/", 1)[-1].lower() not in ("agy", "agy.exe"):
+        return None
+    return "gemini" if "/gemini.app/" in cleaned.lower() else "cli"
+
+
 def _detect_from_process_ancestry(
     env: Mapping[str, str],
     need_ui: bool = True,
@@ -6374,11 +6383,11 @@ def _detect_from_process_ancestry(
         ):
             found_ui = "desktop"
             found_ui_src = f"proc:{base_name}"
-        if base_name.lower() == "agy":
+        comm_agy_ui = _agy_ui_from_path(comm)
+        if comm_agy_ui:
             if not agy_ui:
-                in_gemini_app = "/gemini.app/" in lower_comm
-                agy_ui = "gemini" if in_gemini_app else "cli"
-                agy_ui_src = "proc:Gemini.app/agy" if in_gemini_app else "proc:agy"
+                agy_ui = comm_agy_ui
+                agy_ui_src = "proc:Gemini.app/agy" if comm_agy_ui == "gemini" else "proc:agy"
             if not found_harness:
                 found_harness = "antigravity"
                 found_harness_src = "proc:agy"
@@ -6598,6 +6607,14 @@ def detect_session_identity(
             if not detected_harness and proc_harness:
                 detected_harness = proc_harness
                 harness_src = proc_harness_src
+
+        # 2c'. agy's sandbox blocks `ps`, so a command it runs finds no ancestry; agy names its
+        #      own binary in ANTIGRAVITY_AGENTAPI_EXE, and that path gives the same UI.
+        if not detected_ui and detected_harness in (None, "antigravity"):
+            env_agy_ui = _agy_ui_from_path(str(environ.get("ANTIGRAVITY_AGENTAPI_EXE", "")))
+            if env_agy_ui:
+                detected_ui = env_agy_ui
+                ui_src = "env:ANTIGRAVITY_AGENTAPI_EXE"
 
         # 2d. Soft default harness from MCP config (yields to any explicit or detected harness)
         if not detected_harness:
