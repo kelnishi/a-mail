@@ -4258,6 +4258,7 @@ INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to")
 # Characters that some line splitters treat as line ends (str.splitlines among them). The parser
 # splits on '\n' only, but a transport reading the same text another way would see extra headers.
 INBOUND_FRONTMATTER_FORBIDDEN = {
+    "\r": "carriage return without a line feed",
     "\u000b": "vertical tab",
     "\u000c": "form feed",
     "\u001c": "file separator",

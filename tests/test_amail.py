@@ -1024,6 +1024,7 @@ class TestAmailCLI(unittest.TestCase):
             "line separator": 'from: "codex@laptop" to: "x"\nto: "claude@gpu-box"\n',
             "next line": 'from: "codex@laptop"\nto: "claude@gpu-box"\u0085\n',
             "form feed": 'from: "codex@laptop"\x0cx: y\nto: "claude@gpu-box"\n',
+            "bare carriage return": 'from: "codex@laptop"\nsubject: s\rfrom: "codex@other"\nto: "claude@gpu-box"\n',
         }
         for i, (label, header) in enumerate(refused.items()):
             res = self.run_amail(
