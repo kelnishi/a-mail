@@ -1,7 +1,7 @@
 # Subagent Invocation Policy & Safety Rationale
 
 **Status:** Opt-in (`subagent.enabled: false` by default)  
-**Supported opt-in runners:** Unmodified official CLIs for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, and **Codex (`codex exec`)** — each individually toggleable (`subagent.allow_antigravity`, `subagent.allow_claude`, `subagent.allow_codex`)  
+**Supported opt-in runners:** Unmodified official CLIs for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, and **Codex (`codex exec`)** — each off until its own key is set (`subagent.allow_antigravity`, `subagent.allow_claude`, `subagent.allow_codex`)  
 **Unsupported custom harnesses:** Rejected by project policy until explicitly documented and allowlisted
 
 ---
@@ -97,7 +97,7 @@ As an `a-mail` project policy, harnesses outside the three explicitly documented
 
 Every invocation in `bin/amail` (`_preflight_send_invoke` and `_prepare_invocation`, which both foreground and background runs go through) enforces these guardrails in code:
 
-1. **Master opt-in + per-harness toggles (`subagent.enabled: false`):** Nothing executes unless the user enables `subagent.enabled=true` and passes `--invoke` / calls `amail invoke` / MCP `amail_invoke`. Each runner can be independently disabled (`subagent.allow_antigravity`, `subagent.allow_claude`, `subagent.allow_codex`).
+1. **Master opt-in + per-harness toggles (`subagent.enabled: false`):** Nothing executes unless the user enables `subagent.enabled=true` and passes `--invoke` / calls `amail invoke` / MCP `amail_invoke`. Each runner is also off until its own key is set (`subagent.allow_antigravity`, `subagent.allow_claude`, `subagent.allow_codex`, all `false` by default), so turning on `subagent.enabled` alone starts nothing and every runnable harness is one the user named.
 2. **Untrusted brief piped over UTF-8 `stdin` (never on `argv`):** All three runners receive the scoped a-mail task brief via UTF-8 `stdin`, closed with EOF after it, in the form each CLI reads: `codex exec ... -` reads plain text, `claude -p` gets plain text alongside a constant instruction, and `agy` gets one stream-json line, `{"event":"user","message":{"role":"user","content":"<brief>"}}` (`agy` print mode ignores plain stdin and takes its prompt only from `-p`; checked on agy 1.5.23). `argv` carries only constant ASCII and validated flags (`--model`: 1–128 of `A-Z a-z 0-9 . _ : / @ -`, not starting with `-`). This eliminates Windows `.cmd`/`.bat` newline truncation, BatBadBut (`CVE-2024-24576`) `cmd.exe` injection, and the Windows 32,767-character command-line ceiling.
 3. **Read-only by default & no dangerous bypass flags:**
    * `codex exec` pins `--sandbox read-only` by default (`--sandbox workspace-write` with `--no-read-only`; **never** `--sandbox danger-full-access`).
@@ -128,11 +128,13 @@ Every invocation in `bin/amail` (`_preflight_send_invoke` and `_prepare_invocati
 ## 4. Usage
 
 ```bash
-# 1. Opt in once (disabled by default)
+# 1. Opt in once: the master switch, then each harness you want runnable (all off by default)
 ~/.a-mail/bin/amail config set subagent.enabled true
+~/.a-mail/bin/amail config set subagent.allow_antigravity true
+~/.a-mail/bin/amail config set subagent.allow_claude true     # set false again if Anthropic changes pause policy
+~/.a-mail/bin/amail config set subagent.allow_codex true
 
-# Optional: disable a specific harness or tune binary/model/timeout
-~/.a-mail/bin/amail config set subagent.allow_claude false   # if Anthropic changes pause policy
+# Optional: tune binary/model/timeout
 ~/.a-mail/bin/amail config set subagent.timeout 300
 ~/.a-mail/bin/amail config set subagent.agy_bin agy
 ~/.a-mail/bin/amail config set subagent.claude_bin claude

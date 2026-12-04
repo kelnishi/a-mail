@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.6.1"
+SERVER_VERSION = "0.7.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -302,7 +302,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": (
                         "Opt-in: immediately invoke the recipient as a local headless subagent after sending "
-                        "(requires subagent.enabled=true; supports antigravity 'agy -p', claude 'claude -p', "
+                        "(requires subagent.enabled=true and the harness's subagent.allow_* key; supports antigravity 'agy -p', claude 'claude -p', "
                         "and codex 'codex exec'). The run starts in the background by default (see 'mode'). "
                         "If sending succeeds but the run cannot start, returns the sent message metadata "
                         "alongside 'invocation_error' so callers never duplicate the send."
@@ -340,7 +340,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Opt-in: invoke a permitted local headless subagent ('agy -p' for antigravity, 'claude -p' "
             "for claude, or 'codex exec' for codex) on an unread local inbox a-mail message and post "
-            "its response back as an amail reply. Requires subagent.enabled=true, restricts to inbox/ "
+            "its response back as an amail reply. Requires subagent.enabled=true and the harness's subagent.allow_* key, restricts to inbox/ "
             "only, refuses remote/gateway-delivered mail and recursive invocations, and verifies caller "
             "matches 'from' unless human_approved=true (you MUST summarize any other session's message "
             "and obtain explicit human approval via Workflow 2 before setting human_approved=true). "

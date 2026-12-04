@@ -2,6 +2,19 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.7.0] - 2026-12-04
+
+Hardening of the inbound path, proposed in #14 by a gateway forwarder that carries mail between machines (Izakaya, not yet public). Two changes need action on upgrade: a transport that calls `receive` must pass `--via <label>` (or `--local`), and a config that turns on `subagent.enabled` must also allow each harness it runs.
+
+### Changed
+- `receive` requires `--via <label>` or an explicit `--local`. `invoke` refuses only mail with a recorded origin, so a transport that forgot `--via` delivered mail `invoke` would run; argparse now refuses that call (exit `2`). `--local` delivers with no origin, for a caller on this machine.
+- `subagent.allow_antigravity`, `subagent.allow_claude` and `subagent.allow_codex` default to `false`, so turning on `subagent.enabled` alone starts nothing. A config with `subagent.enabled: true` that relied on the old defaults needs `amail config set subagent.allow_<harness> true` for each harness it runs; the refusal names the key.
+- `receive` and `post` refuse inbound frontmatter that two parsers could read differently: `id`, `from`, `to` or `reply_to` written twice or with text around the key (` from:`, `from :`), and any carriage return without a line feed, vertical tab, form feed, U+001C–U+001E, U+0085, U+2028 or U+2029 in a header line.
+
+### Added
+- `receive --expected-from-node <node>` refuses a message whose `from` names another node, so a transport can bind the sender to the peer it authenticated.
+- `docs/RECEIVE-CONTRACT.md` says how a program on Windows calls `receive` (Python with the script path, `PYTHONUTF8=1`).
+
 ## [0.6.1] - 2026-12-04
 
 ### Changed

@@ -26,7 +26,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -150,9 +150,9 @@ DEFAULT_ROUTING: Dict[str, bool] = {
 
 DEFAULT_SUBAGENT: Dict[str, Any] = {
     "enabled": False,
-    "allow_antigravity": True,
-    "allow_claude": True,
-    "allow_codex": True,
+    "allow_antigravity": False,
+    "allow_claude": False,
+    "allow_codex": False,
     "timeout": 300,
     "agy_bin": "agy",
     "agy_model": "",
@@ -309,22 +309,22 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "subagent",
         "allow_antigravity",
         "bool",
-        True,
-        "Allow unmodified Antigravity CLI ('agy -p') when subagent.enabled=true.",
+        False,
+        "Allow unmodified Antigravity CLI ('agy -p') when subagent.enabled=true. Each harness is off until its own key is set, so subagent.enabled alone starts nothing.",
     ),
     "subagent.allow_claude": (
         "subagent",
         "allow_claude",
         "bool",
-        True,
-        "Allow unmodified Claude Code CLI ('claude -p') when subagent.enabled=true (set false if Anthropic changes pause policy).",
+        False,
+        "Allow unmodified Claude Code CLI ('claude -p') when subagent.enabled=true (set false if Anthropic changes pause policy). Each harness is off until its own key is set, so subagent.enabled alone starts nothing.",
     ),
     "subagent.allow_codex": (
         "subagent",
         "allow_codex",
         "bool",
-        True,
-        "Allow OpenAI Codex CLI ('codex exec') when subagent.enabled=true.",
+        False,
+        "Allow OpenAI Codex CLI ('codex exec') when subagent.enabled=true. Each harness is off until its own key is set, so subagent.enabled alone starts nothing.",
     ),
     "subagent.timeout": (
         "subagent",
@@ -2200,15 +2200,28 @@ def validate_subagent_harness(
             f"Supported opt-in runners are: {supported} (see docs/SUBAGENT-POLICY.md). "
             "Send a standard passive a-mail (omit --invoke) instead."
         )
-    if subagent_cfg is not None:
+    if subagent_cfg is not None and subagent_cfg.get("enabled"):
         allow_key = policy["allow_key"]
-        if not subagent_cfg.get(allow_key, True):
+        if not subagent_cfg.get(allow_key, False):
             raise AmailError(
                 f"Subagent invocation for {cleaned!r} is disabled (subagent.{allow_key}=false). "
                 f"Re-enable with 'amail config set subagent.{allow_key} true' or omit --invoke "
                 "for passive a-mail delivery."
             )
     return policy
+
+
+def _subagent_disabled_message(policy: Dict[str, Any], subagent_cfg: Dict[str, Any]) -> str:
+    """Why invocation is off while subagent.enabled=false, naming every key the user must set."""
+    allow_key = policy["allow_key"]
+    steps = "amail config set subagent.enabled true"
+    if not subagent_cfg.get(allow_key, False):
+        steps += f" and amail config set subagent.{allow_key} true"
+    return (
+        "Subagent invocation is disabled by default (subagent.enabled=false, and each harness's "
+        f"subagent.allow_* key is false). To opt in for local headless runs of this harness, run: {steps} "
+        "(see docs/SUBAGENT-POLICY.md)."
+    )
 
 
 def _check_subagent_recursion_guard() -> int:
@@ -2883,11 +2896,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
 
     if not subagent_cfg["enabled"]:
-        raise AmailError(
-            "Subagent invocation is disabled by default (subagent.enabled=false). "
-            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
-            "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
-        )
+        raise AmailError(_subagent_disabled_message(policy, subagent_cfg))
 
     timeout_override = getattr(args, "subagent_timeout", None)
     effective_timeout = subagent_cfg["timeout"] if timeout_override is None else int(timeout_override)
@@ -3228,11 +3237,7 @@ def _prepare_invocation(
     policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
 
     if not subagent_cfg["enabled"]:
-        raise AmailError(
-            "Subagent invocation is disabled by default (subagent.enabled=false). "
-            "To opt in for local headless subagent runs ('agy -p', 'claude -p', 'codex exec'), run: "
-            "amail config set subagent.enabled true (see docs/SUBAGENT-POLICY.md)."
-        )
+        raise AmailError(_subagent_disabled_message(policy, subagent_cfg))
 
     effective_timeout = subagent_cfg["timeout"] if timeout is None else int(timeout)
     if effective_timeout < 10:
@@ -4227,6 +4232,11 @@ def cmd_receive(args: argparse.Namespace) -> int:
             if args.expected_node
             else local_node
         )
+    expected_from_node = (
+        validate_node_name(args.expected_from_node, field="expected-from-node")
+        if args.expected_from_node
+        else None
+    )
     result = deliver_inbound(
         home,
         cfg,
@@ -4234,10 +4244,60 @@ def cmd_receive(args: argparse.Namespace) -> int:
         raw_content,
         via=via,
         expected_node=expected_node,
+        expected_from_node=expected_from_node,
         allow_unregistered=args.allow_unregistered,
     )
     print_inbound_result(result, args.json)
     return 0
+
+
+# Inbound headers that route or identify a message. A transport that checks the first copy while
+# the parser keeps the last would let a message claim one sender and be stored as another.
+INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to")
+
+# Characters that some line splitters treat as line ends (str.splitlines among them). The parser
+# splits on '\n' only, but a transport reading the same text another way would see extra headers.
+INBOUND_FRONTMATTER_FORBIDDEN = {
+    "\r": "carriage return without a line feed",
+    "\u000b": "vertical tab",
+    "\u000c": "form feed",
+    "\u001c": "file separator",
+    "\u001d": "group separator",
+    "\u001e": "record separator",
+    "\u0085": "next line (U+0085)",
+    "\u2028": "line separator (U+2028)",
+    "\u2029": "paragraph separator (U+2029)",
+}
+
+
+def check_inbound_frontmatter(raw_content: str) -> None:
+    """Refuse inbound frontmatter that two parsers could read differently.
+
+    Each of INBOUND_SINGLE_KEYS appears at most once and starts its line exactly (`from:`, never
+    ` from:` or `from :`), and no header line holds a character another splitter treats as a line end.
+    """
+    text = raw_content[1:] if raw_content.startswith("\ufeff") else raw_content
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return  # parse_message_text reports the missing delimiter
+    seen: Dict[str, int] = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        for ch, name in INBOUND_FRONTMATTER_FORBIDDEN.items():
+            if ch in line:
+                raise AmailError(f"Inbound frontmatter holds a {name}; header lines end only at '\\n'.")
+        if ":" not in line:
+            continue
+        raw_key = line.split(":", 1)[0]
+        key = raw_key.strip()
+        if key not in INBOUND_SINGLE_KEYS:
+            continue
+        if raw_key != key:
+            raise AmailError(f"Inbound frontmatter key {key!r} has text around it: {raw_key!r}.")
+        seen[key] = seen.get(key, 0) + 1
+        if seen[key] > 1:
+            raise AmailError(f"Inbound frontmatter key {key!r} appears more than once.")
 
 
 def print_inbound_result(result: Dict[str, Any], as_json: bool) -> None:
@@ -4258,6 +4318,7 @@ def deliver_inbound(
     via: Optional[str],
     expected_node: Optional[str],
     allow_unregistered: bool,
+    expected_from_node: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate an inbound message and write it byte-for-byte into inbox/<harness>/.
 
@@ -4270,6 +4331,7 @@ def deliver_inbound(
         raise AmailTooLargeError(
             f"Inbound message ({len(raw_bytes)} bytes) exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
         )
+    check_inbound_frontmatter(raw_content)
     meta, _ = parse_message_text(raw_content)
     msg_id = str(meta.get("id") or "").strip()
     if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
@@ -4288,6 +4350,10 @@ def deliver_inbound(
     if expected_node is not None and to_node != expected_node:
         raise AmailError(
             f"Inbound message addressed to node {to_node!r}, expected {expected_node!r}."
+        )
+    if expected_from_node is not None and from_node != expected_from_node:
+        raise AmailError(
+            f"Inbound message is from node {from_node!r}, expected {expected_from_node!r}."
         )
 
     registered_agents = set((cfg.get("agents") or {}).keys())
@@ -7231,10 +7297,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Accept mail regardless of destination @<node> (overrides default local-node check).",
     )
-    p_recv.add_argument(
+    recv_origin = p_recv.add_mutually_exclusive_group(required=True)
+    recv_origin.add_argument(
         "--via",
         dest="via",
-        help="Optional transport origin label stored in state/origins.json (e.g. 'gateway:peer-node' or 'guest:partner').",
+        help=(
+            "Transport origin label stored in state/origins.json before the message is written "
+            "(e.g. 'gateway:peer-node' or 'guest:partner'). Mail with an origin is never invoked."
+        ),
+    )
+    recv_origin.add_argument(
+        "--local",
+        dest="local_origin",
+        action="store_true",
+        help=(
+            "Deliver with no origin, as local mail that 'invoke' may run. For a caller on this machine "
+            "only; a transport passes --via."
+        ),
+    )
+    p_recv.add_argument(
+        "--expected-from-node",
+        dest="expected_from_node",
+        help="Refuse a message whose 'from' does not name this node (the transport's authenticated peer).",
     )
     p_recv.add_argument(
         "--allow-unregistered",

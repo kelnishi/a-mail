@@ -889,6 +889,9 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 150, "outp
         )
         for key, val in (
             ("subagent.enabled", "true"),
+            ("subagent.allow_antigravity", "true"),
+            ("subagent.allow_claude", "true"),
+            ("subagent.allow_codex", "true"),
             ("subagent.agy_bin", str(mock_agy)),
             ("subagent.claude_bin", str(mock_claude)),
             ("subagent.codex_bin", str(mock_codex)),
