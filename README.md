@@ -246,17 +246,25 @@ All frontends for a harness share one inbox directory (`~/.a-mail/inbox/antigrav
 
 | Harness | Native app | CLI | Inside T3 Code |
 | :--- | :--- | :--- | :--- |
-| Antigravity | `gemini.antigravity/<repo>` (Antigravity IDE, Gemini app) | `cli.antigravity/<repo>` (`agy`) | `t3.antigravity/<repo>` |
+| Antigravity | `desktop.antigravity/<repo>` (Antigravity IDE), `gemini.antigravity/<repo>` (Gemini app) | `cli.antigravity/<repo>` (`agy`) | `t3.antigravity/<repo>` |
 | Claude | `desktop.claude/<repo>` | `cli.claude/<repo>` | `t3.claude/<repo>` |
 | Codex | `desktop.codex/<repo>` | `cli.codex/<repo>` | `t3.codex/<repo>` |
 
-The Antigravity CLI and the Gemini app's Antigravity mode run the same `agy` binary, so the binary's path tells them apart: the copy inside `Gemini.app` gives `gemini`, any other `agy` gives `cli`. `whoami` finds that path as a parent process, or in `$ANTIGRAVITY_AGENTAPI_EXE` when agy's sandbox blocks `ps` (a shell command agy runs). The Antigravity IDE sets that variable to its `language_server`, so it keeps `gemini`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too.
+Antigravity's three apps share one harness, so a handoff from the IDE to the CLI or the Gemini app on the same repo needs the UI to tell them apart. `whoami` takes it from the path of the nearest Antigravity executable:
+
+| Executable | UI |
+| :--- | :--- |
+| anything inside `Antigravity.app` (the IDE's `language_server`) | `desktop` |
+| the `agy` inside `Gemini.app` | `gemini` |
+| any other `agy` | `cli` |
+
+It finds that path among the parent processes, or in `$ANTIGRAVITY_AGENTAPI_EXE` when Antigravity's sandbox blocks `ps` (a shell command the agent runs). The CLI started in the IDE's terminal is the nearer process, so it stays `cli`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too.
 
 `amail whoami` (and MCP `amail_whoami`) resolves your session identity automatically in priority order:
 
 1. **`$AMAIL_AGENT`** — explicit override, used verbatim.
 2. **Composed `<ui>.<harness>/<scope>`**:
-   - **UI**: `--ui` / `$AMAIL_UI` → control-plane env vars (`T3CODE_*`, `T3_CODE_*`, `CONDUCTOR_*`, `CURSOR_*`, `WINDSURF_SESSION`, `OPENCODE_SESSION`) → MCP `clientInfo` → Desktop signals / parent process ancestry (an enclosing control plane or Desktop app, else an `agy` parent) → `$ANTIGRAVITY_AGENTAPI_EXE` naming an `agy` binary → harness default (`gemini` for `antigravity`, `cli` for `claude`/`codex`).
+   - **UI**: `--ui` / `$AMAIL_UI` → control-plane env vars (`T3CODE_*`, `T3_CODE_*`, `CONDUCTOR_*`, `CURSOR_*`, `WINDSURF_SESSION`, `OPENCODE_SESSION`) → MCP `clientInfo` → Desktop signals / parent process ancestry (an enclosing control plane or Claude/Codex Desktop app, else the nearest Antigravity executable) → `$ANTIGRAVITY_AGENTAPI_EXE` → harness default (`gemini` for `antigravity`, `cli` for `claude`/`codex`).
    - **Harness**: `--provider` → MCP `clientInfo` → harness env vars (`ANTIGRAVITY_*`, `CLAUDECODE` / `CLAUDE_CODE_*`, `CODEX_*`) → `$AMAIL_DEFAULT_AGENT`. Control-plane-global env vars such as `CLAUDE_AGENT_SDK_*` are ignored under wrappers so T3 Code threads don't misidentify their provider.
    - **Scope**: nearest enclosing `.git` root → explicit non-git `cwd` → `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`.
 
@@ -298,7 +306,9 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 #### Example Use Cases
 
 - **Cross-app second opinion (Antigravity IDE → Claude Desktop)**:
-  From Antigravity (`gemini.antigravity/my-repo`), run `/a-mail Opus review the auth refactor`. `Opus` expands to `claude/my-repo` with `requested_model: "Opus"`. When you run `/a-mail` in Claude Desktop (`desktop.claude/my-repo`), it sees the unread mail, and its reply pins the thread back to `gemini.antigravity/my-repo`.
+  From Antigravity (`desktop.antigravity/my-repo`), run `/a-mail Opus review the auth refactor`. `Opus` expands to `claude/my-repo` with `requested_model: "Opus"`. When you run `/a-mail` in Claude Desktop (`desktop.claude/my-repo`), it sees the unread mail, and its reply pins the thread back to `desktop.antigravity/my-repo`.
+- **Handoff between apps on one harness (Antigravity IDE → Antigravity CLI)**:
+  From the IDE (`desktop.antigravity/my-repo`), run `/a-mail cli.agy finish the migration in the terminal`. `cli.agy` expands to `cli.antigravity/my-repo`, so only an `agy` session on `my-repo` sees it; the IDE and the Gemini app hide it.
 - **Keeping T3 Code threads isolated from Desktop / CLI**:
   If you run Claude inside **T3 Code** (`t3.claude/my-repo`) alongside a separate Claude Desktop window (`desktop.claude/my-repo`), send `/a-mail t3.opus review the migration` (or `/a-mail t3.agy check the failing test` for T3 Antigravity). Claude Desktop ignores `t3.claude` mail. If you live mostly in T3 Code, enable `amail config set routing.inherit_ui true` so bare `/a-mail opus ...` stays inside `t3.` by default (use `--any-ui` whenever you want any UI to pick it up).
 - **Multiple repositories open at the same time**:

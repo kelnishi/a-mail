@@ -3025,8 +3025,9 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
-        # 6b. The agy binary's path decides the Antigravity UI: the CLI is 'cli', the copy inside
-        #     Gemini.app is 'gemini', and an enclosing control plane still wins.
+        # 6b. The nearest Antigravity process's path decides the UI: the CLI is 'cli', the agy copy
+        #     inside Gemini.app is 'gemini', Antigravity.app is 'desktop', and an enclosing control
+        #     plane still wins.
         def ancestry(ps_text, leaf, **kw):
             proc = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout=ps_text, stderr="")
             with (
@@ -3052,6 +3053,24 @@ class TestAmailCLI(unittest.TestCase):
             "4004 4003 /bin/zsh\n"
         )
         self.assertEqual(ancestry(cursor_ps, 4004)[0], "cursor")
+        ide_ps = (
+            "5001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n"
+            "5002 5001 /Applications/Antigravity.app/Contents/Resources/bin/language_server\n"
+            "5003 5002 /bin/zsh\n"
+        )
+        self.assertEqual(
+            ancestry(ide_ps, 5003), ("desktop", "proc:Antigravity.app", "antigravity", "proc:Antigravity.app")
+        )
+        # The CLI started in the IDE's terminal is still the CLI, as its sandboxed commands report.
+        ide_terminal_ps = (
+            "6001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n"
+            "6002 6001 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/"
+            "Contents/MacOS/Antigravity Helper\n"
+            "6003 6002 /bin/zsh\n"
+            "6004 6003 /Users/u/.local/bin/agy\n"
+            "6005 6004 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(ide_terminal_ps, 6005)[:2], ("cli", "proc:agy"))
         # whoami composes it: the harness env var gives no UI, so the agy parent supplies 'cli'.
         with mock.patch.object(
             amail_mod, "_detect_from_process_ancestry", return_value=("cli", "proc:agy", None, None)
@@ -3059,8 +3078,8 @@ class TestAmailCLI(unittest.TestCase):
             who_agy = amail_mod.detect_session_identity(self.home, env={"ANTIGRAVITY_AGENT": "1"})
         self.assertEqual(who_agy["agent"], "cli.antigravity")
 
-        # 6c. Inside agy's sandbox `ps` is blocked, so ANTIGRAVITY_AGENTAPI_EXE (agy's own path)
-        #     decides the UI; an unrelated path leaves the 'gemini' default.
+        # 6c. Inside Antigravity's sandbox `ps` is blocked, so ANTIGRAVITY_AGENTAPI_EXE (the app's
+        #     own executable) decides the UI; an unrelated path leaves the 'gemini' default.
         def who_in_sandbox(exe: str) -> str:
             env = {"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_AGENTAPI_EXE": exe}
             with mock.patch.object(
@@ -3072,9 +3091,10 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(who_in_sandbox("/Applications/Gemini.app/Contents/Helpers/agy"), "gemini.antigravity")
         self.assertEqual(
             who_in_sandbox("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
-            "gemini.antigravity",
+            "desktop.antigravity",
         )
-        self.assertEqual(amail_mod._agy_ui_from_path(r"C:\Users\u\AppData\Local\agy\agy.exe"), "cli")
+        self.assertEqual(who_in_sandbox("/opt/tools/language_server"), "gemini.antigravity")
+        self.assertEqual(amail_mod._antigravity_ui_from_path(r"C:\Users\u\AppData\Local\agy\agy.exe"), "cli")
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()

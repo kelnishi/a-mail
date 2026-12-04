@@ -4,8 +4,8 @@ All notable changes to **a-mail** are documented in this file.
 
 ## [0.6.1] - 2026-12-04
 
-### Fixed
-- `whoami` gives the Antigravity CLI (`agy`) the UI `cli`, so it identifies as `cli.antigravity/<repo>`, the sender its `amail invoke` runs already reply as. The `agy` binary inside `Gemini.app` keeps `gemini`, and an enclosing control plane or Desktop app still sets the UI. Commands agy runs in its sandbox, where `ps` is blocked, read the binary's path from `ANTIGRAVITY_AGENTAPI_EXE`.
+### Changed
+- `whoami` tells Antigravity's three apps apart, so a handoff between them on one repo reaches only the app it names. The nearest Antigravity executable's path sets the UI: anything inside `Antigravity.app` gives `desktop.antigravity/<repo>` (the IDE, in line with `desktop.claude` and `desktop.codex`), the `agy` inside `Gemini.app` gives `gemini.antigravity/<repo>`, and any other `agy` gives `cli.antigravity/<repo>`, the sender `amail invoke` runs reply as. `whoami` reads the path from the parent processes, or from `ANTIGRAVITY_AGENTAPI_EXE` inside Antigravity's sandbox, where `ps` is blocked. An enclosing control plane or Claude/Codex Desktop app still sets the UI. Mail addressed to `gemini.antigravity` for the IDE is hidden from it; resend it to `desktop.antigravity` or bare `antigravity`.
 
 ## [0.6.0] - 2026-12-03
 
