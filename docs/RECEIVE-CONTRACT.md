@@ -13,7 +13,7 @@ amail [--home <dir>] receive --file <path|-> [--expected-node <node> | --any-nod
 - **Registered agent guard:** `receive` refuses messages whose destination `<harness>` (the part before any `.<model>`, `/<project>`, or `@<node>`) is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<harness>/`. Register harnesses with `amail agents add <harness>` (dots are not allowed in registered harness names) or pass `--allow-unregistered` to override.
 - **Origin provenance (`--via`):** Pass `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`) to record transport provenance in `state/origins.json` keyed by `id`. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
-- `amail post` files Gmail Relay drafts through the same delivery path, with relay-specific checks in place of the node guard ([GMAIL-RELAY.md](GMAIL-RELAY.md)).
+- `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
 ## Message format
 

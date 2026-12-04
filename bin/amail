@@ -375,13 +375,6 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "",
         "Optional default model ID passed to 'codex exec --model' (empty = use codex default).",
     ),
-    "gmail_relay.enabled": (
-        "gmail_relay",
-        "enabled",
-        "bool",
-        True,
-        "Carry Gmail Relay drafts (mail from chat sessions) into the bus when an agent with a Gmail connector checks mail.",
-    ),
 }
 
 FRONTMATTER_KEY_ORDER = (
@@ -469,21 +462,6 @@ def validate_scope_name(name: str, field: str = "scope") -> str:
             "Must be lowercase alphanumeric/hyphen/underscore/dot (no '..' or slashes)."
         )
     return cleaned
-
-
-# Chat sessions in a vendor's cloud post through the Gmail Relay as '<ui>.<app>@cloud'.
-# Mail flows from them only: no node serves '@cloud', and no machine may take the name.
-CLOUD_NODE = "cloud"
-
-
-def ensure_not_cloud_recipient(to_agent: str, to_scope: Optional[str], to_node: Optional[str]) -> None:
-    """Refuse a recipient on the '@cloud' node: chat sessions send through the Gmail Relay but cannot receive."""
-    if to_node == CLOUD_NODE:
-        raise AmailError(
-            f"Cannot send to {format_address(to_agent, to_scope, to_node)!r}: chat sessions on @{CLOUD_NODE} "
-            "send through the Gmail Relay but cannot receive a-mail. Close the message (amail close) "
-            "instead of replying."
-        )
 
 
 def validate_node_name(name: str, field: str = "node") -> str:
@@ -1896,7 +1874,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         to_agent, to_scope, to_node, alias_requested_model = resolve_recipient_alias(
             to_agent, to_scope, to_node, cfg
         )
-    ensure_not_cloud_recipient(to_agent, to_scope, to_node)
+    ensure_receivable_recipient(home, to_agent, to_scope, to_node)
     routing = load_routing_config(cfg)
     registered = set((cfg.get("agents") or {}).keys())
     # Optional UI inheritance (off by default: explicit 't3.' / 'desktop.' / 'gemini.' prefix).
@@ -2831,7 +2809,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     inherited_reply_to = bool(in_reply_to and not args.to)
     if not inherited_reply_to:
         to_agent, to_scope, to_node, _ = resolve_recipient_alias(to_agent, to_scope, to_node, cfg)
-    ensure_not_cloud_recipient(to_agent, to_scope, to_node)
+    ensure_receivable_recipient(home, to_agent, to_scope, to_node)
 
     is_remote = bool(to_node and to_node != local_node)
     if is_remote:
@@ -4319,11 +4297,172 @@ def deliver_inbound(
     }
 
 
-# --- Gmail Relay: `amail post` (docs/GMAIL-RELAY.md) -------------------------------------------
+# --- Relays: relays/<name>/relay.json (docs/RELAYS.md) -----------------------------------------
+#
+# A relay carries mail between a-mail and a transport a-mail does not run itself (Gmail drafts,
+# a fleet network). Its manifest is data, read whenever relays are listed; its adapter is an
+# external executable, run only by `amail post --via <name>`. The core keeps every rule a relay
+# could weaken: the sender must sit on one of the relay's nodes, the recipient must be local and
+# canonical, delivery records provenance, and nothing a relay delivers is ever invoked.
 
-RELAY_ATTACHMENT_TYPES = frozenset({"text/markdown", "text/plain"})
+RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RELAY_DIRECTIONS = ("inbound", "outbound", "both")
+RELAY_CARRIER_KINDS = ("agent", "process")
+RELAY_ADAPTER_TIMEOUT = 30
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
+BUILTIN_RELAYS_DIR = Path(__file__).resolve().parent.parent / "relays"
+
+
+def _relay_file(relay_dir: Path, value: Any, field: str) -> Optional[str]:
+    """Resolve an optional manifest path, which must name a file inside the relay's directory."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a relative path")
+    base = relay_dir.resolve()
+    candidate = (base / value).resolve()
+    if base not in candidate.parents:
+        raise ValueError(f"{field} must stay inside the relay directory")
+    if not candidate.is_file():
+        raise ValueError(f"{field} {value!r} does not exist")
+    return str(candidate)
+
+
+def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
+    raw = json.loads((relay_dir / "relay.json").read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise ValueError("relay.json must be a JSON object")
+    name = raw.get("name")
+    if name != relay_dir.name or not isinstance(name, str) or not RELAY_NAME_RE.match(name):
+        raise ValueError(
+            f"name must equal the directory name {relay_dir.name!r} (a-z, 0-9, '_' or '-', up to 32 characters)"
+        )
+    direction = raw.get("direction")
+    if direction not in RELAY_DIRECTIONS:
+        raise ValueError(f"direction must be one of {', '.join(RELAY_DIRECTIONS)}")
+    nodes_raw = raw.get("nodes")
+    if not isinstance(nodes_raw, list) or not nodes_raw:
+        raise ValueError("nodes must be a non-empty list of node names")
+    nodes = [validate_node_name(str(n), field="relay node") for n in nodes_raw]
+    via = validate_via_label(str(raw.get("via") or name))
+    default_enabled = raw.get("default_enabled", False)
+    if not isinstance(default_enabled, bool):
+        raise ValueError("default_enabled must be true or false")
+    prompt = raw.get("install_prompt") or []
+    if isinstance(prompt, str):
+        prompt = [prompt]
+    if not isinstance(prompt, list) or not all(isinstance(line, str) for line in prompt):
+        raise ValueError("install_prompt must be a string or a list of strings")
+
+    adapter_command: Optional[List[str]] = None
+    adapter = raw.get("adapter")
+    if adapter is not None:
+        command = adapter.get("command") if isinstance(adapter, dict) else None
+        if not isinstance(command, list) or not command or not all(isinstance(p, str) and p for p in command):
+            raise ValueError("adapter.command must be a non-empty list of strings")
+        adapter_command = command
+
+    carrier = raw.get("carrier") or {}
+    if not isinstance(carrier, dict):
+        raise ValueError("carrier must be an object")
+    carrier_kind = carrier.get("kind", "agent")
+    if carrier_kind not in RELAY_CARRIER_KINDS:
+        raise ValueError(f"carrier.kind must be one of {', '.join(RELAY_CARRIER_KINDS)}")
+    tools = carrier.get("requires_tools") or []
+    if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+        raise ValueError("carrier.requires_tools must be a list of tool names")
+    sender = raw.get("sender") or {}
+    if not isinstance(sender, dict):
+        raise ValueError("sender must be an object")
+
+    return {
+        "name": name,
+        "display_name": str(raw.get("display_name") or name),
+        "summary": str(raw.get("summary") or ""),
+        "source": source,
+        "dir": str(relay_dir.resolve()),
+        "via": via,
+        "nodes": nodes,
+        "direction": direction,
+        "default_enabled": default_enabled,
+        "install_prompt": prompt,
+        "adapter_command": adapter_command,
+        "carrier": {
+            "kind": carrier_kind,
+            "instructions": _relay_file(relay_dir, carrier.get("instructions"), "carrier.instructions"),
+            "requires_tools": tools,
+        },
+        "sender_skill": _relay_file(relay_dir, sender.get("skill"), "sender.skill"),
+    }
+
+
+def discover_relays(home: Path) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
+    """Read the built-in relays (the repository's relays/) and the user's (<home>/relays/).
+    Only manifests are read; no relay code runs. A user relay may not take a built-in's name."""
+    relays: Dict[str, Dict[str, Any]] = {}
+    problems: List[Dict[str, str]] = []
+    for source, base in (("builtin", BUILTIN_RELAYS_DIR), ("user", home / "relays")):
+        try:
+            entries = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+        except OSError:
+            entries = []
+        for relay_dir in entries:
+            if not (relay_dir / "relay.json").is_file():
+                continue
+            if relay_dir.name in relays:
+                problems.append(
+                    {"relay": relay_dir.name, "source": source, "problem": "a built-in relay has this name"}
+                )
+                continue
+            try:
+                relays[relay_dir.name] = load_relay_manifest(relay_dir, source)
+            except (OSError, ValueError, AmailError) as exc:
+                problems.append({"relay": relay_dir.name, "source": source, "problem": str(exc)})
+    return relays, problems
+
+
+def relay_enabled(cfg: Dict[str, Any], relay: Dict[str, Any]) -> bool:
+    section = cfg.get("relays")
+    entry = section.get(relay["name"]) if isinstance(section, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+        return bool(entry["enabled"])
+    return bool(relay["default_enabled"])
+
+
+def relay_config_specs(home: Path) -> Dict[str, Tuple[str, str, str, Any, str]]:
+    """One `relays.<name>.enabled` key per discovered relay, defaulting to its manifest."""
+    relays, _ = discover_relays(home)
+    return {
+        f"relays.{name}.enabled": (
+            f"relays.{name}",
+            "enabled",
+            "bool",
+            relay["default_enabled"],
+            f"Carry the {relay['display_name']}. {relay['summary']}".strip(),
+        )
+        for name, relay in relays.items()
+    }
+
+
+def relay_reserved_nodes(home: Path) -> Dict[str, Dict[str, Any]]:
+    relays, _ = discover_relays(home)
+    return {node: relay for relay in relays.values() for node in relay["nodes"]}
+
+
+def ensure_receivable_recipient(
+    home: Path, to_agent: str, to_scope: Optional[str], to_node: Optional[str]
+) -> None:
+    """Refuse a recipient on a node owned by an inbound-only relay: its senders cannot receive."""
+    if to_node is None:
+        return
+    relay = relay_reserved_nodes(home).get(to_node)
+    if relay is not None and relay["direction"] == "inbound":
+        raise AmailError(
+            f"Cannot send to {format_address(to_agent, to_scope, to_node)!r}: @{to_node} belongs to the "
+            f"{relay['display_name']}, which carries mail inbound only, so its senders cannot receive "
+            "a-mail. Close the message (amail close) instead of replying."
+        )
 
 
 def read_bounded_bytes(src: str, label: str) -> bytes:
@@ -4362,60 +4501,86 @@ def _lines_with_endings(text: str) -> List[str]:
     return lines
 
 
-def extract_relay_frontmatter(body_text: str) -> Tuple[List[str], Dict[str, Any]]:
-    """Return the relay body's frontmatter block as lines (opening through closing '---', each with
-    its terminator) and its parsed fields. Leading blank lines are skipped; text after the block
-    (a signature, say) is ignored."""
-    if body_text.startswith("﻿"):
-        body_text = body_text[1:]
-    lines = _lines_with_endings(body_text)
-    first = 0
-    while first < len(lines) and not lines[first].strip():
-        first += 1
-    if first == len(lines) or lines[first].strip() != "---":
-        raise AmailError("The relay draft's body must open with a '---' frontmatter line.")
-    last = first + 1
-    while last < len(lines) and lines[last].strip() != "---":
-        last += 1
-    if last == len(lines):
-        raise AmailError("The relay draft's frontmatter block is not closed with a '---' line.")
-    block = lines[first : last + 1]
-    meta, _ = parse_message_text("".join(block))
-    return block, meta
+def _split_pairs(values: Optional[List[str]], flag: str) -> List[Tuple[str, str]]:
+    pairs: List[Tuple[str, str]] = []
+    for item in values or []:
+        key, sep, value = item.partition("=")
+        key = key.strip()
+        if not sep or not key or any(ord(ch) < 32 for ch in key):
+            raise AmailError(f"{flag} takes NAME=VALUE, got {item!r}.")
+        pairs.append((key, value))
+    return pairs
 
 
-def relay_message_id(meta: Dict[str, Any], attachment: bytes) -> str:
-    """Derive a stable id from the fields and the attachment: a carrier retypes the body, so line
-    endings and spacing can differ between two posts of one draft, and they must not change the id."""
-    fields = sorted(
-        f"{str(key).strip().lower()}: {'' if value is None else str(value).strip()}"
-        for key, value in meta.items()
-        if str(key).strip().lower() != "id"
-    )
-    digest = hashlib.sha256("\n".join(fields).encode("utf-8") + b"\0" + attachment).hexdigest()
-    return f"gmail-{digest[:16]}"
+def run_relay_adapter(relay: Dict[str, Any], request: Dict[str, Any]) -> bytes:
+    """Run a relay's adapter: the JSON request on stdin, one a-mail message on stdout.
+    Exit 0 delivers; 1 rejects (stderr says why); 3 is temporary; 4 is too large."""
+    relay_dir = Path(relay["dir"])
+    command: List[str] = []
+    for part in relay["adapter_command"]:
+        if part == "{python}":
+            command.append(sys.executable)
+        elif not part.startswith("-") and (relay_dir / part).is_file():
+            command.append(str((relay_dir / part).resolve()))
+        else:
+            command.append(part)
+    label = relay["display_name"]
+    try:
+        proc = subprocess.run(
+            command,
+            input=json.dumps(request).encode("utf-8"),
+            capture_output=True,
+            cwd=str(relay_dir),
+            timeout=RELAY_ADAPTER_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise AmailError(f"The {label} adapter could not be started: {command[0]} not found.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AmailTemporaryError(f"The {label} adapter did not finish in {RELAY_ADAPTER_TIMEOUT} s.") from exc
+    except OSError as exc:
+        raise AmailTemporaryError(f"The {label} adapter could not be started: {exc}") from exc
+    stderr_lines = [ln.strip() for ln in proc.stderr.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    reason = stderr_lines[-1][:500] if stderr_lines else f"adapter exited {proc.returncode}"
+    if proc.returncode == 0:
+        if len(proc.stdout) > MAX_MESSAGE_BYTES:
+            raise AmailTooLargeError(
+                f"The {label} adapter's message exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+            )
+        return proc.stdout
+    if proc.returncode == 3:
+        raise AmailTemporaryError(f"{label}: {reason}")
+    if proc.returncode == 4:
+        raise AmailTooLargeError(f"{label}: {reason}")
+    raise AmailError(f"{label}: {reason}")
 
 
-def assemble_relay_message(
-    email_subject: str,
-    body_text: str,
-    attachment: bytes,
-    attachment_name: str,
-    cfg: Dict[str, Any],
-) -> Tuple[bytes, str]:
-    """Validate a relay draft and build the a-mail message: the body's frontmatter block, with
-    `id:` and `subject:` added when absent, followed by the attachment's bytes."""
-    block, meta = extract_relay_frontmatter(body_text)
+def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any]) -> Tuple[bytes, str]:
+    """Check a relay's message against the rules no relay may change, and add the threading
+    fields it lacks (created_at, thread_id, thread_name) after the opening '---'."""
+    label = relay["display_name"]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AmailError(f"The {label} message is not valid UTF-8: {exc}") from exc
+    if text.startswith("﻿"):
+        text = text[1:]
+    lines = _lines_with_endings(text)
+    if not lines or lines[0].strip() != "---":
+        raise AmailError(f"The {label} message must start with a '---' frontmatter block.")
+    meta, _ = parse_message_text(text)
 
     def field(name: str) -> str:
         value = meta.get(name)
         return "" if value is None else str(value).strip()
 
-    for required in ("from", "to", "attachment"):
-        if not field(required):
-            raise AmailError(f"The relay draft's frontmatter is missing '{required}'.")
+    msg_id = field("id")
+    if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
+        raise AmailError(f"The {label} message has an invalid or missing 'id': {msg_id!r}")
 
     to_raw = field("to")
+    if not to_raw:
+        raise AmailError(f"The {label} message is missing 'to'.")
     to_agent, to_scope, to_node = parse_address(to_raw, field="to")
     if to_node is not None:
         raise AmailError(
@@ -4429,52 +4594,29 @@ def assemble_relay_message(
         )
 
     from_raw = field("from")
+    if not from_raw:
+        raise AmailError(f"The {label} message is missing 'from'.")
     _, _, from_node = parse_address(from_raw, field="from")
-    if from_node != CLOUD_NODE:
-        raise AmailError(f"Relay 'from' {from_raw!r} must be a chat session on @{CLOUD_NODE}.")
+    if from_node not in relay["nodes"]:
+        allowed = ", ".join(f"@{n}" for n in relay["nodes"])
+        raise AmailError(f"Relay 'from' {from_raw!r} must be a sender on {allowed}.")
 
-    subject_parts = email_subject.strip().split(None, 1)
-    if not subject_parts:
-        raise AmailError("The relay draft's subject is empty; it must start with the destination address.")
-    if subject_parts[0].lower() != to_raw.lower():
-        raise AmailError(
-            f"The relay draft's subject starts with {subject_parts[0]!r}, but 'to' is {to_raw!r}."
-        )
-    title = subject_parts[1].strip() if len(subject_parts) > 1 else ""
-
-    if attachment_name != field("attachment"):
-        raise AmailError(
-            f"The draft's attachment is {attachment_name!r}, but the frontmatter names {field('attachment')!r}."
-        )
-    declared_type = field("attachment_type").split(";", 1)[0].strip().lower()
-    if declared_type and declared_type not in RELAY_ATTACHMENT_TYPES:
-        raise AmailError(
-            f"Relay attachment type {declared_type!r} is not accepted; use text/markdown or text/plain."
-        )
-    declared_hash = field("attachment_sha256").lower()
-    if declared_hash and declared_hash != hashlib.sha256(attachment).hexdigest():
-        raise AmailError("The relay attachment does not match the frontmatter's attachment_sha256.")
-    try:
-        attachment.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise AmailError(f"The relay attachment is not valid UTF-8: {exc}") from exc
-
-    newline = "\r\n" if block[0].endswith("\r\n") else "\n"
+    newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
     added: List[str] = []
-    msg_id = field("id")
-    if not msg_id:
-        msg_id = relay_message_id(meta, attachment)
-        added.append(f"id: {msg_id}{newline}")
-    if not field("subject") and title:
-        added.append(f"subject: {yaml_format_scalar(title)}{newline}")
-    closing = block[-1] if block[-1].endswith("\n") else block[-1] + newline
-    text = "".join([block[0], *added, *block[1:-1], closing])
-    return text.encode("utf-8") + attachment, msg_id
+    if not field("created_at"):
+        added.append(f"created_at: {yaml_format_scalar(format_iso_timestamp(now_local()))}{newline}")
+    if not field("thread_id"):
+        added.append(f"thread_id: {generate_thread_id()}{newline}")
+    if not field("thread_name"):
+        added.append(f"thread_name: {derive_thread_name(field('subject'))}{newline}")
+    opening = lines[0] if lines[0].endswith("\n") else lines[0] + newline
+    assembled = "".join([opening, *added, *lines[1:]])
+    return assembled.encode("utf-8"), msg_id
 
 
 def _claim_relay_post(home: Path, msg_id: str) -> Optional[Path]:
-    """Create state/posting/<id> exclusively, so concurrent carriers post one draft once. Returns the
-    marker, or None when another carrier holds a fresh claim."""
+    """Create state/posting/<id> exclusively, so concurrent carriers post one message once. Returns
+    the marker, or None when another carrier holds a fresh claim."""
     posting_dir = home / "state" / "posting"
     try:
         posting_dir.mkdir(parents=True, exist_ok=True)
@@ -4503,41 +4645,76 @@ def _claim_relay_post(home: Path, msg_id: str) -> Optional[Path]:
 
 
 def cmd_post(args: argparse.Namespace) -> int:
-    """File one Gmail Relay draft (from a chat session) into the local bus, as gateway mail."""
+    """File one message from a relay into the local bus, as gateway mail."""
     home = get_amail_home(args.home)
     cfg = load_config(home)
-    via = validate_via_label(args.via)
+    relays, _ = discover_relays(home)
+    relay = relays.get(args.via)
+    if relay is None:
+        known = ", ".join(sorted(relays)) or "none"
+        raise AmailError(f"Unknown relay {args.via!r}. Installed relays: {known} (amail relays).")
+    if relay["direction"] == "outbound":
+        raise AmailError(f"The {relay['display_name']} carries mail outbound only.")
+    if not relay_enabled(cfg, relay):
+        raise AmailError(
+            f"The {relay['display_name']} is off (amail config set relays.{relay['name']}.enabled true)."
+        )
 
-    body_bytes = read_bounded_bytes(args.file, "Relay draft body")
-    try:
-        body_text = body_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise AmailError(f"The relay draft's body is not valid UTF-8: {exc}") from exc
-    attachment = read_bounded_bytes(args.attachment, "Relay attachment")
+    body_bytes = read_bounded_bytes(args.file, "Relay input")
+    params = dict(_split_pairs(args.param, "--param"))
+    attachments: List[Dict[str, str]] = []
+    for name, path_text in _split_pairs(args.attachment, "--attachment"):
+        path = Path(path_text).expanduser()
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError as exc:
+            raise AmailError(f"Attachment {name!r} not found: {path}") from exc
+        except OSError as exc:
+            raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
+        if size > MAX_MESSAGE_BYTES:
+            raise AmailTooLargeError(
+                f"Attachment {name!r} exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+            )
+        attachments.append({"name": name, "path": str(path.resolve())})
 
-    raw_bytes, msg_id = assemble_relay_message(args.subject, body_text, attachment, args.attachment_name, cfg)
+    if relay["adapter_command"]:
+        try:
+            body_text = body_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise AmailError(f"Relay input is not valid UTF-8: {exc}") from exc
+        raw = run_relay_adapter(
+            relay,
+            {
+                "relay": relay["name"],
+                "params": params,
+                "body": body_text,
+                "attachments": attachments,
+                "max_bytes": MAX_MESSAGE_BYTES,
+            },
+        )
+    else:
+        # A relay without an adapter carries complete a-mail messages.
+        raw = body_bytes
+
+    raw_bytes, msg_id = finalize_relay_message(raw, relay, cfg)
     if len(raw_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(
             f"The assembled relay message ({len(raw_bytes)} bytes) exceeds maximum allowed size "
             f"({MAX_MESSAGE_BYTES} bytes)."
         )
-    if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
-        raise AmailError(f"Relay message has an invalid 'id': {msg_id!r}")
 
     marker = _claim_relay_post(home, msg_id)
-    if marker is None:
-        existing = find_messages_by_id(home, msg_id)
-        if not existing:
-            raise AmailTemporaryError(
-                f"Another carrier is posting {msg_id}; keep the draft and retry on the next check."
-            )
+    if marker is None and not find_messages_by_id(home, msg_id):
+        raise AmailTemporaryError(
+            f"Another carrier is posting {msg_id}; keep the source and retry on the next check."
+        )
     try:
         result = deliver_inbound(
             home,
             cfg,
             raw_bytes,
             raw_bytes.decode("utf-8"),
-            via=via,
+            via=relay["via"],
             expected_node=None,
             allow_unregistered=False,
         )
@@ -4551,13 +4728,40 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_relays(args: argparse.Namespace) -> int:
+    """List the relays a-mail knows: built-in ones and the user's, with their state."""
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    relays, problems = discover_relays(home)
+    rows = []
+    for relay in relays.values():
+        row = {k: v for k, v in relay.items() if k not in ("install_prompt", "adapter_command")}
+        row["enabled"] = relay_enabled(cfg, relay)
+        row["has_adapter"] = relay["adapter_command"] is not None
+        row["install_prompt"] = relay["install_prompt"]
+        rows.append(row)
+    if args.json:
+        print(json.dumps({"relays": rows, "problems": problems}, indent=2))
+        return 0
+    if not rows:
+        print("No relays installed.")
+    for row in rows:
+        state = "on" if row["enabled"] else "off"
+        nodes = ", ".join(f"@{n}" for n in row["nodes"])
+        print(f"{row['name']:<12} {state:<4} {row['direction']:<8} {nodes:<16} {row['source']:<8} {row['display_name']}")
+    for problem in problems:
+        print(f"[skipped] {problem['relay']} ({problem['source']}): {problem['problem']}", file=sys.stderr)
+    return 0
+
+
 def cmd_node(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     cfg = load_config(home)
     if args.node_cmd == "set":
         node_name = validate_node_name(args.name, field="node")
-        if node_name == CLOUD_NODE:
-            raise AmailError(f"The node name {CLOUD_NODE!r} is reserved for chat sessions on the Gmail Relay.")
+        owner = relay_reserved_nodes(home).get(node_name)
+        if owner is not None:
+            raise AmailError(f"The node name {node_name!r} is reserved by the {owner['display_name']}.")
         cfg["node"] = node_name
         init_home(home)
         save_config(home, cfg)
@@ -5457,10 +5661,32 @@ def cmd_aliases(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_config_rows(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _config_section(cfg: Dict[str, Any], section: str, create: bool = False) -> Optional[Dict[str, Any]]:
+    """Walk a dotted section path ('routing', 'relays.gmail') in config.json."""
+    node: Any = cfg
+    for part in section.split("."):
+        child = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(child, dict):
+            if not create:
+                return None
+            child = {}
+            node[part] = child
+        node = child
+    return node
+
+
+def all_config_specs(home: Path) -> Dict[str, Tuple[str, str, str, Any, str]]:
+    specs = dict(CONFIG_KEY_SPECS)
+    specs.update(relay_config_specs(home))
+    return specs
+
+
+def _resolve_config_rows(
+    cfg: Dict[str, Any], specs: Optional[Dict[str, Tuple[str, str, str, Any, str]]] = None
+) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    for key, (section, field, type_name, default_val, desc) in CONFIG_KEY_SPECS.items():
-        sec_obj = cfg.get(section)
+    for key, (section, field, type_name, default_val, desc) in (specs or CONFIG_KEY_SPECS).items():
+        sec_obj = _config_section(cfg, section)
         has_override = isinstance(sec_obj, dict) and field in sec_obj
         val = sec_obj[field] if has_override else default_val
         rows.append(
@@ -5480,13 +5706,14 @@ def cmd_config(args: argparse.Namespace) -> int:
     """Show, get, set, or reset tunable a-mail preferences in config.json."""
     home = get_amail_home(args.home)
     cfg = load_config(home)
+    specs = all_config_specs(home)
 
     if args.config_cmd == "get":
         key = args.key.strip().lower()
-        if key not in CONFIG_KEY_SPECS:
-            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+        if key not in specs:
+            valid = ", ".join(sorted(specs.keys()))
             raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
-        row = next(r for r in _resolve_config_rows(cfg) if r["key"] == key)
+        row = next(r for r in _resolve_config_rows(cfg, specs) if r["key"] == key)
         if args.json:
             print(json.dumps(row, indent=2))
         else:
@@ -5496,10 +5723,10 @@ def cmd_config(args: argparse.Namespace) -> int:
 
     if args.config_cmd == "set":
         key = args.key.strip().lower()
-        if key not in CONFIG_KEY_SPECS:
-            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+        if key not in specs:
+            valid = ", ".join(sorted(specs.keys()))
             raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
-        section, field, type_name, _, _ = CONFIG_KEY_SPECS[key]
+        section, field, type_name, _, _ = specs[key]
         if type_name == "bool":
             parsed: Any = parse_bool_value(args.value, field=key)
         elif type_name == "int":
@@ -5522,10 +5749,8 @@ def cmd_config(args: argparse.Namespace) -> int:
 
         init_home(home)
         cfg = load_config(home)
-        sec_obj = cfg.get(section)
-        if not isinstance(sec_obj, dict):
-            sec_obj = {}
-            cfg[section] = sec_obj
+        sec_obj = _config_section(cfg, section, create=True)
+        assert sec_obj is not None
         sec_obj[field] = parsed
         save_config(home, cfg)
         payload = {"key": key, "value": parsed, "source": "config"}
@@ -5538,11 +5763,11 @@ def cmd_config(args: argparse.Namespace) -> int:
 
     if args.config_cmd == "reset":
         key = args.key.strip().lower()
-        if key not in CONFIG_KEY_SPECS:
-            valid = ", ".join(sorted(CONFIG_KEY_SPECS.keys()))
+        if key not in specs:
+            valid = ", ".join(sorted(specs.keys()))
             raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
-        section, field, type_name, default_val, _ = CONFIG_KEY_SPECS[key]
-        sec_obj = cfg.get(section)
+        section, field, type_name, default_val, _ = specs[key]
+        sec_obj = _config_section(cfg, section)
         removed = isinstance(sec_obj, dict) and (sec_obj.pop(field, None) is not None)
         if removed:
             save_config(home, cfg)
@@ -5554,7 +5779,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             print(f"Reset {key} -> {val_str} (default)")
         return 0
 
-    rows = _resolve_config_rows(cfg)
+    rows = _resolve_config_rows(cfg, specs)
     if args.json:
         print(json.dumps({"node": get_local_node(cfg), "settings": rows}, indent=2))
         return 0
@@ -6718,29 +6943,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_recv.add_argument("--json", action="store_true", help="Output JSON.")
     p_recv.set_defaults(func=cmd_receive)
 
-    # post (Gmail Relay: one chat-session draft into the local bus)
+    # post (one relay message into the local bus; relays/<name>/relay.json)
     p_post = subparsers.add_parser(
         "post",
-        help="File one Gmail Relay draft (from a chat session) into inbox/<agent>/ as gateway mail.",
+        help="File one message from a relay (e.g. a Gmail Relay draft) into inbox/<agent>/ as gateway mail.",
     )
-    p_post.add_argument("--via", required=True, choices=["gmail"], help="Relay the draft came through.")
+    p_post.add_argument("--via", required=True, help="Relay name, as 'amail relays' lists it (e.g. gmail).")
     p_post.add_argument(
-        "--subject", required=True, help="The draft's email subject: the destination address, then a title."
+        "--param",
+        action="append",
+        metavar="NAME=VALUE",
+        help="A value the relay's adapter reads (repeatable), e.g. subject=<draft subject> for gmail.",
     )
     p_post.add_argument(
-        "--attachment", required=True, help="Path to the downloaded attachment that holds the message body."
+        "--attachment",
+        action="append",
+        metavar="NAME=PATH",
+        help="An attachment as its file name and local path (repeatable).",
     )
     p_post.add_argument(
-        "--attachment-name",
-        dest="attachment_name",
+        "--file",
         required=True,
-        help="The attachment's file name as the draft lists it.",
-    )
-    p_post.add_argument(
-        "--file", required=True, help="The draft's plain-text body (frontmatter block), as a path or '-' for stdin."
+        help="The relay's input: for gmail the draft's plain-text body; a path or '-' for stdin.",
     )
     p_post.add_argument("--json", action="store_true", help="Output JSON.")
     p_post.set_defaults(func=cmd_post)
+
+    # relays (list built-in and user relays)
+    p_relays = subparsers.add_parser("relays", help="List the relays a-mail knows and whether each is on.")
+    p_relays.add_argument("--json", action="store_true", help="Output JSON.")
+    p_relays.set_defaults(func=cmd_relays)
 
     # node
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")

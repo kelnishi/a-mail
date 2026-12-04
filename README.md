@@ -90,10 +90,10 @@ A chat on the web or your phone cannot reach this machine, so the Gmail Relay pa
 
 - Both ends use each app's official Gmail connector. a-mail stores no Google credentials and never connects to Google itself.
 - Drafts are never sent. Chat sessions send to code sessions, never the reverse.
-- The relay is on by default; `install.sh` asks, and `amail config set gmail_relay.enabled false` turns it off.
-- Add [`skills/gmail-relay/SKILL.md`](skills/gmail-relay/SKILL.md) to each chat app (as a Claude skill, or in a ChatGPT or Gemini project's instructions) so the chat knows the addresses and the draft format.
+- The relay is on by default; `install.sh` asks, and `amail config set relays.gmail.enabled false` turns it off.
+- Add [`relays/gmail/sender/SKILL.md`](relays/gmail/sender/SKILL.md) to each chat app (as a Claude skill, or in a ChatGPT or Gemini project's instructions) so the chat knows the addresses and the draft format.
 
-[docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md) has the draft format, the carrier's steps and `amail post`.
+[relays/gmail/README.md](relays/gmail/README.md) has the draft format, the carrier's steps and the adapter. The Gmail Relay is a relay module: [docs/RELAYS.md](docs/RELAYS.md) describes the pattern, so you can add relays of your own in `~/.a-mail/relays/`.
 
 ---
 

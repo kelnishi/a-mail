@@ -19,7 +19,8 @@ INSTALL_HOOKS=1
 INSTALL_MCP=1
 ALL_HARNESSES=0
 DRY_RUN=0
-GMAIL_RELAY=""         # "" = ask (or keep the existing value) | 1 | 0
+ENABLE_RELAYS=()       # relays turned on without asking (--enable-relay)
+DISABLE_RELAYS=()      # relays turned off without asking (--disable-relay)
 EXTRA_HARNESS_DIRS=()
 
 PLIST_LABEL="io.github.kelnishi.amail.notifier"
@@ -43,8 +44,8 @@ Options:
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
-  --gmail-relay               Turn the Gmail Relay on without asking (it carries mail from chat sessions)
-  --no-gmail-relay            Turn the Gmail Relay off without asking
+  --enable-relay <name>       Turn a relay on without asking (repeatable; e.g. gmail)
+  --disable-relay <name>      Turn a relay off without asking (repeatable)
   --dry-run                   Show what would be done without modifying anything
   -h, --help                  Show this help message
 EOF
@@ -84,13 +85,13 @@ while [[ $# -gt 0 ]]; do
       INSTALL_MCP=0
       shift
       ;;
-    --gmail-relay)
-      GMAIL_RELAY=1
-      shift
+    --enable-relay)
+      ENABLE_RELAYS+=("${2:-}")
+      shift 2
       ;;
-    --no-gmail-relay)
-      GMAIL_RELAY=0
-      shift
+    --disable-relay)
+      DISABLE_RELAYS+=("${2:-}")
+      shift 2
       ;;
     --dry-run)
       DRY_RUN=1
@@ -309,55 +310,87 @@ run_cmd mkdir -p \
   "$AMAIL_HOME/state"
 run_cmd chmod 700 "$AMAIL_HOME"
 
-GMAIL_RELAY_SET=0
 if [[ ! -f "$AMAIL_HOME/config.json" ]]; then
   run_cmd cp "$REPO_DIR/templates/config.default.json" "$AMAIL_HOME/config.json"
   run_cmd chmod 600 "$AMAIL_HOME/config.json"
   echo "  [created] $AMAIL_HOME/config.json"
 else
   echo "  [ok] preserving existing $AMAIL_HOME/config.json"
-  if "$PYTHON_BIN" -c 'import json, sys; c = json.load(open(sys.argv[1], encoding="utf-8-sig")); r = c.get("gmail_relay"); sys.exit(0 if isinstance(r, dict) and "enabled" in r else 1)' \
-      "$(native_path "$AMAIL_HOME/config.json")" 2>/dev/null; then
-    GMAIL_RELAY_SET=1
-  fi
 fi
 
-# 2b. Gmail Relay: on by default. Ask once, unless a flag decides or the user already chose.
-if [[ -z "$GMAIL_RELAY" && "$GMAIL_RELAY_SET" -eq 0 && "$DRY_RUN" -eq 0 && -t 0 ]]; then
-  cat <<'RELAY_INFO'
-==> Gmail Relay: send from chat to code
-  The Gmail Relay lets you send a task from a chat on the web or your phone
-  (ChatGPT, Claude, Gemini) to your code sessions on this machine: ask the chat
-  to "send this to my Claude Code", and it saves the message as a Gmail draft.
-  A code session that has the Gmail connector files the draft into a-mail the
-  next time it checks mail.
-  - It uses each app's official Gmail connector. a-mail stores no Google
-    credentials and never connects to Google itself.
-  - Drafts are never sent; each one is deleted once it is filed.
-  - Chat sessions can send but cannot receive replies.
-  To use it, add skills/gmail-relay/SKILL.md to each chat app. See docs/GMAIL-RELAY.md.
-RELAY_INFO
-  read -r -p "Keep the Gmail Relay on? [Y/n] " relay_answer || relay_answer=""
-  case "$relay_answer" in
-    [nN]|[nN][oO]) GMAIL_RELAY=0 ;;
-    *) GMAIL_RELAY=1 ;;
-  esac
+# 2b. Relays (relays/<name>/relay.json): ask about each built-in relay once, unless a flag decides
+# or config.json already holds the user's choice. A relay nobody asked about keeps its manifest default.
+relay_in() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [[ "$item" == "$needle" ]] && return 0
+  done
+  return 1
+}
+RELAY_LIST="$("$PYTHON_BIN" - "$(native_path "$REPO_DIR/relays")" "$(native_path "$AMAIL_HOME/config.json")" <<'PY'
+import json, os, sys
+relays_dir, config_path = sys.argv[1], sys.argv[2]
+try:
+    cfg = json.load(open(config_path, encoding="utf-8-sig"))
+except (OSError, ValueError):
+    cfg = {}
+chosen = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+for name in sorted(os.listdir(relays_dir)) if os.path.isdir(relays_dir) else []:
+    try:
+        manifest = json.load(open(os.path.join(relays_dir, name, "relay.json"), encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        continue
+    entry = chosen.get(name)
+    has_choice = isinstance(entry, dict) and isinstance(entry.get("enabled"), bool)
+    default = "true" if manifest.get("default_enabled") else "false"
+    print("\t".join([name, "1" if has_choice else "0", default, manifest.get("display_name") or name]))
+PY
+)"
+RELAY_INTERACTIVE=0
+if [[ "$DRY_RUN" -eq 0 && -t 0 ]]; then
+  RELAY_INTERACTIVE=1
 fi
-if [[ -n "$GMAIL_RELAY" ]]; then
-  relay_value="true"
-  relay_state="on"
-  if [[ "$GMAIL_RELAY" -eq 0 ]]; then
+while IFS=$'\t' read -r relay_name relay_has_choice relay_default relay_display; do
+  [[ -n "$relay_name" ]] || continue
+  relay_value=""
+  if relay_in "$relay_name" ${ENABLE_RELAYS[@]+"${ENABLE_RELAYS[@]}"}; then
+    relay_value="true"
+  elif relay_in "$relay_name" ${DISABLE_RELAYS[@]+"${DISABLE_RELAYS[@]}"}; then
     relay_value="false"
+  elif [[ "$relay_has_choice" -eq 1 ]]; then
+    echo "  [ok] preserving the $relay_display setting in $AMAIL_HOME/config.json"
+    continue
+  elif [[ "$RELAY_INTERACTIVE" -eq 1 ]]; then
+    echo "==> $relay_display"
+    "$PYTHON_BIN" -c 'import json, sys; m = json.load(open(sys.argv[1], encoding="utf-8-sig")); p = m.get("install_prompt") or []; print("\n".join("  " + line for line in ([p] if isinstance(p, str) else p)))' \
+      "$(native_path "$REPO_DIR/relays/$relay_name/relay.json")"
+    if [[ "$relay_default" == "true" ]]; then
+      read -r -p "Keep the $relay_display on? [Y/n] " relay_answer </dev/tty || relay_answer=""
+      case "$relay_answer" in
+        [nN]|[nN][oO]) relay_value="false" ;;
+        *) relay_value="true" ;;
+      esac
+    else
+      read -r -p "Turn the $relay_display on? [y/N] " relay_answer </dev/tty || relay_answer=""
+      case "$relay_answer" in
+        [yY]|[yY][eE][sS]) relay_value="true" ;;
+        *) relay_value="false" ;;
+      esac
+    fi
+  else
     relay_state="off"
+    [[ "$relay_default" == "true" ]] && relay_state="on"
+    echo "  [ok] $relay_display $relay_state (the default; change it with 'amail config set relays.$relay_name.enabled')"
+    continue
   fi
   run_cmd "$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" \
-    config set gmail_relay.enabled "$relay_value"
-  echo "  [configured] Gmail Relay $relay_state"
-elif [[ "$GMAIL_RELAY_SET" -eq 1 ]]; then
-  echo "  [ok] preserving the Gmail Relay setting in $AMAIL_HOME/config.json"
-else
-  echo "  [ok] Gmail Relay on (the default; turn it off with --no-gmail-relay or 'amail config set gmail_relay.enabled false')"
-fi
+    config set "relays.$relay_name.enabled" "$relay_value" >/dev/null
+  relay_state="off"
+  [[ "$relay_value" == "true" ]] && relay_state="on"
+  echo "  [configured] $relay_display $relay_state"
+done <<< "$RELAY_LIST"
 
 # 3. Install fast direct-Python CLI launcher and link notifier into ~/.a-mail/bin/
 echo "==> Installing helper scripts into $AMAIL_HOME/bin/"

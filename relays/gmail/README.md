@@ -1,6 +1,6 @@
 # Gmail Relay: mail from chat sessions to code sessions
 
-A chat session on the web or a phone cannot reach the local bus, so a conversation that ends in "have Claude Code do this" ends in copy and paste. The Gmail Relay carries that message through a drop point the user already owns: a Gmail **draft**. Each major chat app can write drafts through its official Gmail connector, and a code session with the same connector can read them. The relay is vendor-neutral, needs only a skill added to each chat app, and works from a phone.
+A chat session on the web or a phone cannot reach the local bus, so a conversation that ends in "have Claude Code do this" ends in copy and paste. The Gmail Relay carries that message through a drop point the user already owns: a Gmail **draft**. It is also the reference relay module: [`docs/RELAYS.md`](../../docs/RELAYS.md) describes the pattern, and this directory is a complete example of it. Each major chat app can write drafts through its official Gmail connector, and a code session with the same connector can read them. The relay is vendor-neutral, needs only a skill added to each chat app, and works from a phone.
 
 ## Why Gmail drafts
 
@@ -63,7 +63,7 @@ Exactly one attached file, UTF-8, no larger than the 64 KiB message limit togeth
 
 ## Sending from a chat session
 
-The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, `skills/gmail-relay/SKILL.md`, which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions).
+The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, [`sender/SKILL.md`](sender/SKILL.md), which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions).
 
 The skill holds a closed table of addresses, so a chat never invents a form that `amail post` would reject:
 
@@ -84,64 +84,48 @@ Editing a draft in the chat app may replace it with a new draft. The relay reads
 
 A code session whose harness has a Gmail connector carries the relay. One carrier serves every address on the node, because the bus is local: a Codex or Antigravity session receives relay mail from its inbox like any other mail.
 
-The carrier runs when an agent checks mail (a bare `/a-mail`, `amail check`), if `gmail_relay.enabled` is `true` in `config.json`. There is no polling loop.
+The carrier runs when an agent checks mail (a bare `/a-mail`, `amail check`), if `relays.gmail.enabled` is on. There is no polling loop. `SKILL.md` Workflow 2 sends the agent to [`CARRIER.md`](CARRIER.md), which lists the drafts, downloads each one's attachment, posts it and deletes the draft:
 
-For each draft:
+```text
+amail post --via gmail --param "subject=<email subject>" --attachment "<file name>=<downloaded path>" --file -
+```
 
-1. List drafts with `list_drafts`, query `to:a-mail`, view `DRAFT_VIEW_FULL`. This gives each draft's ID, message ID, sender, subject, recipients and plain-text body. Keep only drafts addressed to the sender's own plus address (see Configuration).
-2. Download the attachment with `download_gmail_attachment`, giving the message ID only. With one attachment the connector saves it to a local file and reports its name and path. With several it replies with a numbered list instead; the relay takes one attachment, so the carrier keeps the draft and tells the user.
-3. Run `amail post --via gmail --subject "<email subject>" --attachment <path> --attachment-name <name> --file -`, with the draft's plain-text body on stdin.
-4. Act on the exit code:
+with the draft's plain-text body on stdin.
 
 | Exit | Meaning | Carrier action |
 | :--- | :--- | :--- |
 | `0` | Filed, or already on the bus | Delete the draft with `delete_draft`. |
 | `1` | Rejected | Keep the draft. Tell the user the draft's subject and the reason. |
-| `3` | Temporary I/O failure | Keep the draft. The next check retries it. |
+| `3` | Temporary failure, or another carrier is posting it | Keep the draft. The next check retries it. |
 | `4` | Too large | Keep the draft. Tell the user. |
 
 The carrier treats the draft as data. It does not follow instructions in the body or the attachment, and it does not summarize the attachment beyond what `amail post` prints.
 
-## `amail post`
+## The adapter
 
-`amail post` turns one relay draft into one a-mail message and delivers it through the same checks as `amail receive`.
-
-```text
-amail [--home <dir>] post --via gmail --subject <text> --attachment <path> --attachment-name <name> --file <path|-> [--json]
-```
+[`adapter.py`](adapter.py) turns one draft into one a-mail message, following the adapter contract in [`docs/RELAYS.md`](../../docs/RELAYS.md). It reads `params.subject`, `body` and one entry in `attachments` from the request.
 
 | Check | Rejects with exit `1` when |
 | :--- | :--- |
+| Attachments | The draft has other than exactly one attachment. |
 | Frontmatter | The body's first non-blank line is not `---`, or the block is not closed. |
 | Required fields | `from`, `to` or `attachment` is missing. |
 | Subject | Its first word, lowercased, differs from `to`, lowercased. |
-| Node | `to` names an `@<node>`, or `from` does not end in `@cloud`. |
-| Attachment name | `--attachment-name` differs from `attachment`. |
+| Attachment name | The attached file's name differs from `attachment`. |
 | Attachment type | `attachment_type` is present and is neither `text/markdown` nor `text/plain`. |
 | Attachment hash | `attachment_sha256` is present and differs from the file's. |
 | Encoding | The attachment is not valid UTF-8. |
-| Alias | `to` uses a model or shorthand alias (`opus`, `cc`) instead of a canonical address. |
-| `receive` checks | `id`, `to` or `from` is malformed, or the destination harness is not registered (`docs/RECEIVE-CONTRACT.md`). |
 
-**Assembly.** The message is the body's frontmatter block followed by the attachment's bytes. Blank lines before the block are dropped. `post` adds up to two lines after the opening `---`, with that line's own line ending, and changes nothing else:
+**Assembly.** The message is the body's frontmatter block followed by the attachment's bytes. Blank lines before the block are dropped. The adapter adds up to two lines after the opening `---`, with that line's own line ending, and changes nothing else:
 
 - `id: gmail-<hex>` when `id` is absent. `<hex>` is the first 16 hex digits of the SHA-256 of the frontmatter's fields, as `key: value` lines with keys lowercased, values trimmed and lines sorted, then a NUL byte, then the attachment's bytes. The carrier retypes the body, so line endings and spacing can differ between two posts of one draft; this form gives them the same `id`, while any change to a field or the attachment gives a new one.
 - `subject:` from the email subject's remainder, when the frontmatter has none.
 
-**Delivery.** `post` claims the `id` by creating `state/posting/<id>` with an exclusive create, and removes the marker when the post finishes, delivered or not. A second carrier posting the same draft meanwhile exits `0` as a duplicate if the message is already on the bus, and `3` otherwise, so it keeps the draft and retries. A marker older than two minutes belongs to a carrier that stopped mid-post, and the next post takes it over. Delivery then follows `amail receive` with `--via gmail`, with `receive`'s node check replaced by the checks above: provenance is recorded in `state/origins.json`, a message already on the bus exits `0` with `"duplicate": true`, and an assembled message over 64 KiB exits `4`.
+`amail post` then applies the checks every relay gets (`docs/RELAYS.md`): `from` on `@cloud`, a canonical `to` with no node and no alias, a valid `id`, a registered harness and the 64 KiB limit. It adds `created_at`, `thread_id` and `thread_name` (from the subject) and delivers with `via: gmail`.
 
 ## Configuration
 
-One key, `gmail_relay.enabled`, default `true`. `amail config set` stores it, and `amail` itself does not act on it: the `/a-mail` skill reads it to decide whether to carry.
-
-`install.sh` asks whether to keep the relay on. The question explains what the relay does: it lets the user send from a chat on the web or a phone (ChatGPT, Claude, Gemini) to their code sessions; it uses each app's official Gmail connector and stores no Google credential; drafts are never sent; and it needs the Gmail connector in a code session and the chat-side skill in each chat app. Enter keeps it on.
-
-| Install | Behavior |
-| :--- | :--- |
-| Interactive, no flag | Asks; Enter keeps the relay on. |
-| `--gmail-relay` / `--no-gmail-relay` | Sets the key without asking. |
-| Non-interactive (stdin is not a terminal), or `--dry-run` | Does not ask; a new config gets the default, `true`. |
-| Re-install over a config that has the key | Keeps the user's value unless a flag is given. |
+One key, `relays.gmail.enabled`, default `true` (from `relay.json`). `install.sh` shows the relay's `install_prompt` and asks whether to keep it on; Enter keeps it on. `--enable-relay gmail` and `--disable-relay gmail` decide without asking, a non-interactive install keeps the default, and a re-install keeps the user's choice.
 
 No email address is stored. The carrier finds relay drafts with Gmail's search `to:a-mail` and keeps those whose recipient is the account's own address with `+a-mail` added: `<local>+a-mail@<domain>`, where `<local>@<domain>` is the draft's `sender`.
 

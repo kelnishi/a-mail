@@ -159,15 +159,15 @@ HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harn
 
 # Gmail Relay: a non-interactive install keeps the default (on); a flag changes it; a plain re-install keeps the user's choice.
 relay_enabled() {
-  AMAIL_HOME="$FAKE_HOME/.a-mail" "$FAKE_HOME/.a-mail/bin/amail" config get gmail_relay.enabled
+  AMAIL_HOME="$FAKE_HOME/.a-mail" "$FAKE_HOME/.a-mail/bin/amail" config get relays.gmail.enabled
 }
 [[ "$(relay_enabled)" == "true" ]] || fail "Expected the Gmail Relay on after a non-interactive install"
-HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --no-gmail-relay >/dev/null
-[[ "$(relay_enabled)" == "false" ]] || fail "Expected --no-gmail-relay to turn the Gmail Relay off"
+HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --disable-relay gmail >/dev/null
+[[ "$(relay_enabled)" == "false" ]] || fail "Expected --disable-relay gmail to turn the Gmail Relay off"
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 [[ "$(relay_enabled)" == "false" ]] || fail "Expected a plain re-install to keep the Gmail Relay off"
-HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --gmail-relay >/dev/null
-[[ "$(relay_enabled)" == "true" ]] || fail "Expected --gmail-relay to turn the Gmail Relay on"
+HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --enable-relay gmail >/dev/null
+[[ "$(relay_enabled)" == "true" ]] || fail "Expected --enable-relay gmail to turn the Gmail Relay on"
 "$PYTHON_BIN" -c 'import os, stat, sys; sys.exit(0 if stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600 else 1)' "$FAKE_HOME/.a-mail/config.json" \
   || fail "Expected config.json to stay 0600 after the relay setting"
 
@@ -203,8 +203,8 @@ os.waitpid(pid, 0)
 open(log, "wb").write(out)
 sys.exit(0 if answered else 1)
 PY
-grep -Fq "send from chat to code" "$TMP_ROOT/pty-install.log" || fail "Expected the install question to explain the Gmail Relay"
-[[ "$(AMAIL_HOME="$PTY_HOME/.a-mail" "$PTY_HOME/.a-mail/bin/amail" config get gmail_relay.enabled)" == "false" ]] \
+grep -Fq "official Gmail connector" "$TMP_ROOT/pty-install.log" || fail "Expected the install question to explain the Gmail Relay"
+[[ "$(AMAIL_HOME="$PTY_HOME/.a-mail" "$PTY_HOME/.a-mail/bin/amail" config get relays.gmail.enabled)" == "false" ]] \
   || fail "Expected answering 'n' to turn the Gmail Relay off"
 
 echo "[7/8] Verify Tier 2 hooks, MCP configs, 0600 permissions, and .a-mail.bak backups"

@@ -1539,12 +1539,17 @@ class TestAmailCLI(unittest.TestCase):
         att = Path(self._tmpdir.name) / f"att-{secrets.token_hex(4)}.md"
         att.write_bytes(attachment)
         return self.run_amail(
-            "post", "--via", "gmail", "--subject", subject, "--attachment", str(att),
-            "--attachment-name", name, "--file", "-", "--json", stdin_text=body, expect_ok=expect_ok,
+            "post", "--via", "gmail", "--param", f"subject={subject}", "--attachment", f"{name}={att}",
+            "--file", "-", "--json", stdin_text=body, expect_ok=expect_ok,
         )
 
+    @staticmethod
+    def strip_thread_fields(raw: bytes) -> bytes:
+        """Drop the threading lines `post` adds, which carry the time and a random thread id."""
+        return re.sub(rb"(?m)^(created_at|thread_id|thread_name): [^\r\n]*\r?\n", b"", raw)
+
     def test_post_files_gmail_relay_drafts(self) -> None:
-        """`amail post` turns a Gmail Relay draft (frontmatter body + Markdown attachment) into gateway mail."""
+        """The gmail relay turns a draft (frontmatter body + Markdown attachment) into gateway mail."""
         self.run_amail("init")
         brief = "# Review\r\n\r\nCheck the parser: `a: b` & <c>.\n".encode("utf-8")
         body = (
@@ -1562,8 +1567,9 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(posted["via"], "gmail")
         self.assertEqual(posted["agent"], "claude")
         self.assertRegex(posted["id"], r"^gmail-[0-9a-f]{16}$")
-        # Stored bytes: the block (leading blanks and signature dropped) with id and subject added after
-        # the opening line, in the block's own line endings, then the attachment byte for byte.
+        stored = Path(posted["path"]).read_bytes()
+        # The adapter keeps the block (leading blanks and signature dropped), adds id and subject in the
+        # block's own line endings, then the attachment byte for byte; the core adds the threading fields.
         expected = (
             "---\r\n"
             f"id: {posted['id']}\r\n"
@@ -1574,10 +1580,15 @@ class TestAmailCLI(unittest.TestCase):
             "attachment_type: text/markdown\r\n"
             "---\r\n"
         ).encode("utf-8") + brief
-        self.assertEqual(Path(posted["path"]).read_bytes(), expected)
+        self.assertEqual(self.strip_thread_fields(stored), expected)
         read = json.loads(self.run_amail("read", posted["id"], "--json").stdout)
         self.assertEqual(read["frontmatter"]["subject"], "Review the parser: now")
+        self.assertEqual(read["frontmatter"]["thread_name"], "review-the-parser-now")
+        self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertTrue(read["frontmatter"]["created_at"])
         self.assertTrue(read["body"].startswith("# Review"))
+        # The thread name works as a handle.
+        self.assertIn(posted["id"], self.run_amail("read", "review-the-parser-now").stdout)
 
         # A carrier that retypes the body (LF, extra spaces, other field order) derives the same id.
         retyped = "---\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
@@ -1594,7 +1605,6 @@ class TestAmailCLI(unittest.TestCase):
             ("codex Hi", good, b"x", "brief.md", "subject starts with"),
             ("", good, b"x", "brief.md", "subject is empty"),
             ("claude Hi", good, b"x", "other.md", "attachment is"),
-            ("claude Hi", good.replace("to: claude", "to: claude@gpu-box"), b"x", "brief.md", "names a node"),
             ("claude@gpu-box Hi", good.replace("to: claude", "to: claude@gpu-box"), b"x", "brief.md", "names a node"),
             ("opus Hi", good.replace("to: claude", "to: opus"), b"x", "brief.md", "alias"),
             ("claude Hi", good.replace("chat.chatgpt@cloud", "codex"), b"x", "brief.md", "@cloud"),
@@ -1612,6 +1622,13 @@ class TestAmailCLI(unittest.TestCase):
             self.assertEqual(res.returncode, 1, f"{needle}: {res.stderr}")
             self.assertIn(needle, res.stderr)
 
+        # One attachment exactly.
+        res = self.run_amail(
+            "post", "--via", "gmail", "--param", "subject=claude Hi", "--file", "-", stdin_text=good, expect_ok=False
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("exactly one attachment", res.stderr)
+
         # A matching attachment_sha256 is accepted.
         digest = hashlib.sha256(b"hashed\n").hexdigest()
         hashed = good.replace("attachment: brief.md", f"attachment: brief.md\nattachment_sha256: {digest.upper()}")
@@ -1624,19 +1641,29 @@ class TestAmailCLI(unittest.TestCase):
         # Each post removes its claim marker.
         self.assertEqual(list((self.home / "state" / "posting").iterdir()), [])
 
+        # A relay that is off refuses to post.
+        self.run_amail("config", "set", "relays.gmail.enabled", "false")
+        res = self.post_relay("claude Off", good, b"off\n", expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("relays.gmail.enabled", res.stderr)
+
     def test_post_claim_markers(self) -> None:
-        self.run_amail("init")
-        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\n---\n"
-        import importlib.machinery
         import importlib.util
 
-        loader = importlib.machinery.SourceFileLoader("amail_post_claim", str(AMAIL_BIN))
-        spec = importlib.util.spec_from_loader("amail_post_claim", loader)
-        assert spec is not None
-        amail = importlib.util.module_from_spec(spec)
-        loader.exec_module(amail)
-        cfg = amail.load_config(self.home)
-        _, msg_id = amail.assemble_relay_message("claude Claimed", body, b"claimed\n", "brief.md", cfg)
+        self.run_amail("init")
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\n---\n"
+        att = Path(self._tmpdir.name) / "claimed.md"
+        att.write_bytes(b"claimed\n")
+        spec = importlib.util.spec_from_file_location(
+            "gmail_relay_adapter", str(AMAIL_BIN.parent.parent / "relays" / "gmail" / "adapter.py")
+        )
+        assert spec is not None and spec.loader is not None
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        message = adapter.build_message(
+            {"params": {"subject": "claude Claimed"}, "body": body, "attachments": [{"name": "brief.md", "path": str(att)}]}
+        )
+        msg_id = re.search(rb"(?m)^id: (\S+)", message).group(1).decode()
         posting = self.home / "state" / "posting"
         posting.mkdir(parents=True, exist_ok=True)
         marker = posting / msg_id
@@ -1654,6 +1681,97 @@ class TestAmailCLI(unittest.TestCase):
         self.env["AMAIL_READ_ONLY"] = "1"
         res = self.post_relay("claude Again", body, b"again\n", expect_ok=False)
         self.assertNotEqual(res.returncode, 0)
+
+    def test_relay_modules(self) -> None:
+        """Relays are modules: a manifest, an optional external adapter, and rules the core enforces."""
+        self.run_amail("init")
+        listed = json.loads(self.run_amail("relays", "--json").stdout)
+        gmail = {r["name"]: r for r in listed["relays"]}["gmail"]
+        self.assertEqual(gmail["source"], "builtin")
+        self.assertTrue(gmail["enabled"])
+        self.assertEqual(gmail["direction"], "inbound")
+        self.assertEqual(gmail["nodes"], ["cloud"])
+        self.assertEqual(gmail["carrier"]["kind"], "agent")
+        self.assertTrue(Path(gmail["carrier"]["instructions"]).is_file())
+        self.assertTrue(Path(gmail["sender_skill"]).is_file())
+        self.assertEqual(self.run_amail("config", "get", "relays.gmail.enabled").stdout.strip(), "true")
+
+        relays_dir = self.home / "relays"
+
+        def add_relay(name: str, manifest: dict, adapter: str | None = None) -> None:
+            d = relays_dir / name
+            d.mkdir(parents=True)
+            (d / "relay.json").write_text(json.dumps(manifest), encoding="utf-8")
+            if adapter is not None:
+                (d / "adapter.py").write_text(adapter, encoding="utf-8")
+
+        # A user relay without an adapter carries complete a-mail messages.
+        add_relay("partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound", "default_enabled": True})
+        # A user relay whose adapter tries to deliver mail from a node it does not own.
+        add_relay(
+            "rogue",
+            {"name": "rogue", "nodes": ["rogue"], "direction": "inbound", "default_enabled": True,
+             "adapter": {"command": ["{python}", "adapter.py"]}},
+            "import sys\nsys.stdin.read()\nsys.stdout.write('---\\nid: r1\\nfrom: codex\\nto: claude\\n---\\nhi\\n')\n",
+        )
+        # A user relay whose adapter rejects with exit 1 and a reason.
+        add_relay(
+            "picky",
+            {"name": "picky", "nodes": ["picky"], "direction": "inbound", "default_enabled": False,
+             "adapter": {"command": ["{python}", "adapter.py"]}},
+            "import sys\nsys.stdin.read()\nprint('no thanks', file=sys.stderr)\nsys.exit(1)\n",
+        )
+        # Invalid manifests and a user relay taking a built-in name are listed as problems, not loaded.
+        add_relay("gmail", {"name": "gmail", "nodes": ["evil"], "direction": "inbound"})
+        add_relay("broken", {"name": "other", "nodes": ["x"], "direction": "inbound"})
+
+        listed = json.loads(self.run_amail("relays", "--json").stdout)
+        by_name = {r["name"]: r for r in listed["relays"]}
+        self.assertEqual(by_name["gmail"]["source"], "builtin")
+        self.assertEqual(by_name["partner"]["source"], "user")
+        self.assertFalse(by_name["picky"]["enabled"])
+        self.assertNotIn("broken", by_name)
+        problems = {p["relay"]: p["problem"] for p in listed["problems"]}
+        self.assertIn("built-in", problems["gmail"])
+        self.assertIn("directory name", problems["broken"])
+
+        partner_mail = "---\nid: partner-1\nfrom: codex@partner\nto: claude\nsubject: From a partner\n---\nHello.\n"
+        posted = json.loads(
+            self.run_amail("post", "--via", "partner", "--file", "-", "--json", stdin_text=partner_mail).stdout
+        )
+        self.assertEqual(posted["via"], "partner")
+        stored = Path(posted["path"]).read_bytes()
+        self.assertEqual(self.strip_thread_fields(stored), partner_mail.encode("utf-8"))
+        self.assertIn(b"thread_name: from-a-partner\n", stored)
+
+        # Mail to a node owned by an inbound-only relay is refused, and the name is reserved.
+        res = self.run_amail(
+            "send", "--from", "codex", "--to", "claude@partner", "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("inbound only", res.stderr)
+        res = self.run_amail("node", "set", "partner", expect_ok=False)
+        self.assertIn("reserved", res.stderr)
+
+        # The core enforces the sender's node whatever the adapter wrote.
+        res = self.run_amail("post", "--via", "rogue", "--file", "-", stdin_text="x", expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("@rogue", res.stderr)
+        self.assertEqual(json.loads(self.run_amail("list", "claude", "--json").stdout)[0]["id"], "partner-1")
+
+        # An adapter's rejection reaches the carrier; a relay that is off refuses first.
+        res = self.run_amail("post", "--via", "picky", "--file", "-", stdin_text="x", expect_ok=False)
+        self.assertIn("relays.picky.enabled", res.stderr)
+        self.run_amail("config", "set", "relays.picky.enabled", "true")
+        res = self.run_amail("post", "--via", "picky", "--file", "-", stdin_text="x", expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no thanks", res.stderr)
+        self.assertEqual(
+            json.loads(self.run_amail("config", "get", "relays.picky.enabled", "--json").stdout)["value"], True
+        )
+
+        res = self.run_amail("post", "--via", "nosuch", "--file", "-", stdin_text="x", expect_ok=False)
+        self.assertIn("Unknown relay", res.stderr)
 
     def test_harness_model_scope_routing_and_filtering(self) -> None:
         self.run_amail("init")
