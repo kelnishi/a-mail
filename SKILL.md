@@ -67,7 +67,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
 1. **Always auto-detect first**:
    - **MCP:** call `amail_whoami` (or omit `agent` / `from` and let the server compose `<ui>.<harness>/<scope>` automatically, e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`).
    - **CLI:** run `~/.a-mail/bin/amail whoami --provider <your-harness>` (for example `amail whoami --provider antigravity`, `claude`, or `codex`).
-     - Antigravity IDE → `desktop.antigravity/<repo>` (macOS; `gemini.antigravity/<repo>` on Linux and Windows)
+     - Antigravity IDE → `desktop.antigravity/<repo>` (macOS and Windows; `gemini.antigravity/<repo>` on Linux)
      - Gemini app (Antigravity mode) → `gemini.antigravity/<repo>`
      - Antigravity CLI (`agy`) → `cli.antigravity/<repo>`
      - Claude Desktop → `desktop.claude/<repo>`

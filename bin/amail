@@ -6302,12 +6302,13 @@ def _detect_desktop_ui(
 def _antigravity_ui_from_path(path: str) -> Optional[str]:
     """UI of an Antigravity process from its executable path.
 
-    Antigravity runs in three apps that share one harness: anything inside Antigravity.app is the
+    Antigravity runs in three apps that share one harness: anything inside the IDE's install
+    (macOS `Antigravity.app`, Windows per-user `%LOCALAPPDATA%\\Programs\\antigravity`) is the
     IDE ('desktop'), the `agy` copy inside Gemini.app is the Gemini app's Antigravity mode
     ('gemini'), and any other `agy` is the Antigravity CLI ('cli').
     """
     lower = str(path or "").strip().replace("\\", "/").lower()
-    if "/antigravity.app/" in lower:
+    if "/antigravity.app/" in lower or "/appdata/local/programs/antigravity/" in lower:
         return "desktop"
     if lower.rsplit("/", 1)[-1] not in ("agy", "agy.exe"):
         return None

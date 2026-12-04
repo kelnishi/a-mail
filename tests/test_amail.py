@@ -3129,7 +3129,14 @@ class TestAmailCLI(unittest.TestCase):
             "desktop.antigravity",
         )
         self.assertEqual(who_in_sandbox("/opt/tools/language_server"), "gemini.antigravity")
-        self.assertEqual(amail_mod._antigravity_ui_from_path(r"C:\Users\u\AppData\Local\agy\agy.exe"), "cli")
+        # Windows installs, as probed on a PC: the CLI, the IDE's per-user install, and a Gemini app
+        # that bundles no agy.
+        win = amail_mod._antigravity_ui_from_path
+        self.assertEqual(win(r"C:\Users\u\AppData\Local\agy\bin\agy.exe"), "cli")
+        self.assertEqual(win(r"C:\Users\u\AppData\Local\Programs\antigravity\resources\bin\language_server.exe"), "desktop")
+        self.assertEqual(win(r"C:\Users\u\AppData\Local\Programs\antigravity\Antigravity.exe"), "desktop")
+        self.assertEqual(win(r"C:\Users\u\AppData\Local\antigravity-updater\Update.exe"), None)
+        self.assertEqual(win(r"C:\Users\u\AppData\Local\Google\Gemini\app-1.21.1\Gemini.exe"), None)
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()

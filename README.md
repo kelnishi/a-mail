@@ -254,11 +254,16 @@ Antigravity's three apps share one harness, so a handoff from the IDE to the CLI
 
 | Executable | UI |
 | :--- | :--- |
-| anything inside `Antigravity.app` (the IDE's `language_server`) | `desktop` |
-| the `agy` inside `Gemini.app` | `gemini` |
-| any other `agy` | `cli` |
+| anything inside the IDE's install: `Antigravity.app` on macOS, `%LOCALAPPDATA%\Programs\antigravity\` on Windows (the IDE's `language_server`) | `desktop` |
+| the `agy` inside `Gemini.app` (macOS) | `gemini` |
+| any other `agy` or `agy.exe` | `cli` |
 
-It finds that path among the parent processes, or in `$ANTIGRAVITY_AGENTAPI_EXE` when Antigravity's sandbox blocks `ps` (a shell command the agent runs). The CLI started in the IDE's terminal is the nearer process, so it stays `cli`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too. The IDE is recognised by its macOS app bundle; on Linux and Windows it reports the `gemini.antigravity` default.
+It finds that path among the parent processes, or in `$ANTIGRAVITY_AGENTAPI_EXE` when Antigravity's sandbox blocks `ps` (a shell command the agent runs). The CLI started in the IDE's terminal is the nearer process, so it stays `cli`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too.
+
+| Platform | Limit |
+| :--- | :--- |
+| Windows | `whoami` does not walk parent processes, so the UI comes only from `$ANTIGRAVITY_AGENTAPI_EXE`. MCP `amail_whoami` gets the `gemini` default unless the MCP server inherits that variable. |
+| Linux | No IDE install path is known, so the IDE reports the `gemini.antigravity` default. |
 
 A harness's own app sets the UI only for that harness, while a control plane (T3 Code, Cursor, …) hosts any harness. Claude Code in the Antigravity IDE's terminal is `cli.claude`, not `desktop.claude`, and an `agy` started by Claude Desktop is `cli.antigravity`, not the IDE's `desktop.antigravity`.
 
