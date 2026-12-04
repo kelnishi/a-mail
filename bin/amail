@@ -6787,6 +6787,18 @@ def _clock(dt: datetime.datetime) -> str:
     return dt.astimezone(now_local().tzinfo).strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
 
 
+def _pickup(home: Path, msg_id: str, meta: Dict[str, Any]) -> Tuple[Optional[datetime.datetime], Optional[str]]:
+    """When and how a request was picked up: its own stamp, else the claim record of a ticket."""
+    picked = parse_iso_or_none(meta.get("picked_up_at"))
+    if picked is not None:
+        return picked, str(meta.get("picked_up_by") or "move")
+    claim = find_claim(home, msg_id)
+    ts = (claim or {}).get("claimed_ts")
+    if isinstance(ts, (int, float)) and ts > 0:
+        return datetime.datetime.fromtimestamp(float(ts)).astimezone(), "claim"
+    return None, None
+
+
 def reply_timeline(home: Path, parent_id: str, replied_dt: datetime.datetime) -> Optional[List[str]]:
     """The hand-offs a-mail itself saw between a request and this reply, for the reply's Coda.
 
@@ -6809,9 +6821,9 @@ def reply_timeline(home: Path, parent_id: str, replied_dt: datetime.datetime) ->
         if f_node and f_node != get_local_node(load_config(home)):
             label += f" (clock of {f_node})"
         events.append((sent, label))
-    picked = parse_iso_or_none(p_meta.get("picked_up_at"))
+    picked, picked_by = _pickup(home, parent_id, p_meta)
     if picked is not None:
-        events.append((picked, f"picked up by {p_meta.get('picked_up_by') or 'move'}"))
+        events.append((picked, f"picked up by {picked_by}"))
     job = _load_invocation_job(home, parent_id)
     if job is not None:
         for key, label in (("started_ts", "a-mail subagent started"), ("finished_ts", "a-mail subagent finished")):
@@ -6842,14 +6854,14 @@ def loop_latency(home: Path, hit: Dict[str, Any], woke_dt: datetime.datetime) ->
     except AmailError:
         return None
     sent = parse_iso_or_none(t_meta.get("sent_at"))
-    picked = parse_iso_or_none(t_meta.get("picked_up_at"))
+    picked, picked_by = _pickup(home, str(hit.get("target_id") or ""), t_meta)
     replied = parse_iso_or_none(r_meta.get("sent_at"))
     out: Dict[str, Any] = {"woke_at": format_iso_ms(woke_dt)}
     if sent is not None:
         out["sent_at"] = format_iso_ms(sent)
     if picked is not None:
         out["picked_up_at"] = format_iso_ms(picked)
-        out["picked_up_by"] = t_meta.get("picked_up_by") or "move"
+        out["picked_up_by"] = picked_by
     if replied is not None:
         out["replied_at"] = format_iso_ms(replied)
     secs = lambda a, b: round((b - a).total_seconds(), 3)
