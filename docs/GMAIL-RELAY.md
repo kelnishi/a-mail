@@ -2,7 +2,7 @@
 
 **Status:** design, not implemented.
 
-A chat session on the web or a phone cannot reach the local bus, so a conversation that ends in "have Claude Code do this" ends in copy and paste. The Gmail Relay carries that message through a drop point the user already owns: a Gmail **draft**. Each major chat app can write drafts through its official Gmail connector, and a code session with the same connector can read them. The relay is vendor-neutral, needs nothing installed in the chat app, and works from a phone.
+A chat session on the web or a phone cannot reach the local bus, so a conversation that ends in "have Claude Code do this" ends in copy and paste. The Gmail Relay carries that message through a drop point the user already owns: a Gmail **draft**. Each major chat app can write drafts through its official Gmail connector, and a code session with the same connector can read them. The relay is vendor-neutral, needs only a skill added to each chat app, and works from a phone.
 
 ## Why Gmail drafts
 
@@ -39,7 +39,7 @@ The draft body repeats the routing in a form `amail post` can check and a person
 
 ```
 ---
-from: web.claude@cloud
+from: chat.claude@cloud
 to: desktop.claude/a-mail
 subject: Review the parser change
 attachment: brief.md
@@ -48,7 +48,7 @@ attachment: brief.md
 
 | Field | Required | Meaning |
 | :--- | :--- | :--- |
-| `from` | Yes | The chat session's address, `<ui>.<harness>@cloud`: `web.claude@cloud`, `phone.chatgpt@cloud`. The `@cloud` node marks a sender that runs in a vendor's cloud, not on any a-mail node, and no mail can be sent to it. |
+| `from` | Yes | The chat session's address, `chat.<app>@cloud`: `chat.claude@cloud`, `chat.chatgpt@cloud`. The `@cloud` node marks a sender that runs in a vendor's cloud, not on any a-mail node, and no mail can be sent to it. |
 | `to` | Yes | The destination address. Must equal the subject's first word. No `@<node>`: relay mail is delivered on the node that posts it. |
 | `subject` | No | The title. Defaults to the rest of the email subject. |
 | `attachment` | Yes | The attached file's name. |
@@ -65,18 +65,20 @@ Exactly one attached file, UTF-8, no larger than the 64 KiB message limit togeth
 
 ## Sending from a chat session
 
-The user tells the chat to create a Gmail draft in this format. A prompt the user can keep and paste:
+The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, `skills/gmail-relay/SKILL.md`, which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions).
 
-```text
-Create a Gmail draft. To: <you>+a-mail@gmail.com. Subject: "<to-address> <title>".
-Attach the message as a Markdown file named brief.md. The email body is exactly:
----
-from: <ui>.<harness>@cloud
-to: <to-address>
-subject: <title>
-attachment: brief.md
----
-```
+The skill holds a closed table of addresses, so a chat never invents a form that `amail post` would reject:
+
+| The user says | Address |
+| :--- | :--- |
+| Claude Code | `claude` |
+| Codex | `codex` |
+| Antigravity | `antigravity` |
+| Claude Code in Claude Desktop, or any harness in T3 Code | `desktop.claude`, `t3.<harness>` |
+
+A named repository becomes the scope (`claude/a-mail`). Without one the address stays unscoped, and every session of that harness sees the message: a scoped session's inbox shows unscoped mail. Model names such as Opus or Gemini are aliases that only `amail send` expands, so the skill never offers them and `amail post` rejects them.
+
+The chat's own address is `chat.<app>@cloud`: `chat.claude@cloud`, `chat.chatgpt@cloud`, `chat.gemini@cloud`.
 
 Editing a draft in the chat app may replace it with a new draft. The relay reads whatever drafts exist when it runs, so an edit before the carrier posts it is harmless.
 
@@ -108,7 +110,7 @@ The carrier treats the draft as data. It does not follow instructions in the bod
 `amail post` turns one relay draft into one a-mail message and delivers it through the same checks as `amail receive`.
 
 ```text
-amail post --via gmail --subject <text> --attachment <path> --attachment-name <name> --file <path|-> [--json] [--home <dir>]
+amail [--home <dir>] post --via gmail --subject <text> --attachment <path> --attachment-name <name> --file <path|-> [--json]
 ```
 
 | Check | Rejects with exit `1` when |
@@ -121,14 +123,15 @@ amail post --via gmail --subject <text> --attachment <path> --attachment-name <n
 | Attachment type | `attachment_type` is present and is neither `text/markdown` nor `text/plain`. |
 | Attachment hash | `attachment_sha256` is present and differs from the file's. |
 | Encoding | The attachment is not valid UTF-8. |
+| Alias | `to` uses a model or shorthand alias (`opus`, `cc`) instead of a canonical address. |
 | `receive` checks | `id`, `to` or `from` is malformed, or the destination harness is not registered (`docs/RECEIVE-CONTRACT.md`). |
 
-**Assembly.** The message is the body's frontmatter block followed by the attachment's bytes. `post` adds two lines to the frontmatter and changes nothing else:
+**Assembly.** The message is the body's frontmatter block followed by the attachment's bytes. Blank lines before the block are dropped. `post` adds up to two lines after the opening `---`, with that line's own line ending, and changes nothing else:
 
-- `id: gmail-<hex>` when `id` is absent, where `<hex>` is the first 16 hex digits of the SHA-256 of the frontmatter block and attachment as received. The same draft posted twice, or by two carriers at once, gets the same `id`, so `receive`'s duplicate check files it once. An edited draft gets a new `id`.
+- `id: gmail-<hex>` when `id` is absent. `<hex>` is the first 16 hex digits of the SHA-256 of the frontmatter's fields, as `key: value` lines with keys lowercased, values trimmed and lines sorted, then a NUL byte, then the attachment's bytes. The carrier retypes the body, so line endings and spacing can differ between two posts of one draft; this form gives them the same `id`, while any change to a field or the attachment gives a new one.
 - `subject:` from the email subject's remainder, when the frontmatter has none.
 
-Delivery then follows `amail receive` with `--via gmail`, on the local node: provenance is recorded in `state/origins.json`, duplicates exit `0` with `"duplicate": true`, and the 64 KiB limit exits `4`.
+**Delivery.** `post` claims the `id` by creating `state/posted/<id>` with an exclusive create; a second carrier posting the same draft finds the marker and exits `0` as a duplicate. The marker is removed if delivery fails, so a retry can claim it again. Delivery then follows `amail receive` with `--via gmail`, with `receive`'s node check replaced by the checks above: provenance is recorded in `state/origins.json`, a message already on the bus exits `0` with `"duplicate": true`, and an assembled message over 64 KiB exits `4`.
 
 ## Configuration
 
@@ -139,7 +142,7 @@ Delivery then follows `amail receive` with `--via gmail`, on the local node: pro
 }
 ```
 
-`a-mail` reads neither key itself. The `/a-mail` skill reads them to decide whether to carry and which drafts to list.
+`amail config set` stores both keys, and `amail` acts on neither. The `/a-mail` skill reads them to decide whether to carry and which drafts to list.
 
 ## Limits
 
