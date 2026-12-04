@@ -258,13 +258,15 @@ Antigravity's three apps share one harness, so a handoff from the IDE to the CLI
 | the `agy` inside `Gemini.app` | `gemini` |
 | any other `agy` | `cli` |
 
-It finds that path among the parent processes, or in `$ANTIGRAVITY_AGENTAPI_EXE` when Antigravity's sandbox blocks `ps` (a shell command the agent runs). The CLI started in the IDE's terminal is the nearer process, so it stays `cli`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too.
+It finds that path among the parent processes, or in `$ANTIGRAVITY_AGENTAPI_EXE` when Antigravity's sandbox blocks `ps` (a shell command the agent runs). The CLI started in the IDE's terminal is the nearer process, so it stays `cli`. Subagent runs started by `amail invoke` reply as `cli.antigravity` too. The IDE is recognised by its macOS app bundle; on Linux and Windows it reports the `gemini.antigravity` default.
+
+A harness's own app sets the UI only for that harness, while a control plane (T3 Code, Cursor, …) hosts any harness. Claude Code in the Antigravity IDE's terminal is `cli.claude`, not `desktop.claude`, and an `agy` started by Claude Desktop is `cli.antigravity`, not the IDE's `desktop.antigravity`.
 
 `amail whoami` (and MCP `amail_whoami`) resolves your session identity automatically in priority order:
 
 1. **`$AMAIL_AGENT`** — explicit override, used verbatim.
 2. **Composed `<ui>.<harness>/<scope>`**:
-   - **UI**: `--ui` / `$AMAIL_UI` → control-plane env vars (`T3CODE_*`, `T3_CODE_*`, `CONDUCTOR_*`, `CURSOR_*`, `WINDSURF_SESSION`, `OPENCODE_SESSION`) → MCP `clientInfo` → Desktop signals / parent process ancestry (an enclosing control plane or Claude/Codex Desktop app, else the nearest Antigravity executable) → `$ANTIGRAVITY_AGENTAPI_EXE` → harness default (`gemini` for `antigravity`, `cli` for `claude`/`codex`).
+   - **UI**: `--ui` / `$AMAIL_UI` → control-plane env vars (`T3CODE_*`, `T3_CODE_*`, `CONDUCTOR_*`, `CURSOR_*`, `WINDSURF_SESSION`, `OPENCODE_SESSION`) → MCP `clientInfo` → Desktop signals / parent process ancestry (an enclosing control plane, else the harness's own app: Claude.app, Codex.app, or the nearest Antigravity executable) → `$ANTIGRAVITY_AGENTAPI_EXE` → harness default (`gemini` for `antigravity`, `cli` for `claude`/`codex`).
    - **Harness**: `--provider` → MCP `clientInfo` → harness env vars (`ANTIGRAVITY_*`, `CLAUDECODE` / `CLAUDE_CODE_*`, `CODEX_*`) → `$AMAIL_DEFAULT_AGENT`. Control-plane-global env vars such as `CLAUDE_AGENT_SDK_*` are ignored under wrappers so T3 Code threads don't misidentify their provider.
    - **Scope**: nearest enclosing `.git` root → explicit non-git `cwd` → `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`.
 

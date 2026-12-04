@@ -3028,6 +3028,8 @@ class TestAmailCLI(unittest.TestCase):
         # 6b. The nearest Antigravity process's path decides the UI: the CLI is 'cli', the agy copy
         #     inside Gemini.app is 'gemini', Antigravity.app is 'desktop', and an enclosing control
         #     plane still wins.
+        real_walk = amail_mod._detect_from_process_ancestry
+
         def ancestry(ps_text, leaf, **kw):
             proc = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout=ps_text, stderr="")
             with (
@@ -3035,7 +3037,7 @@ class TestAmailCLI(unittest.TestCase):
                 mock.patch.object(amail_mod.os, "getppid", return_value=leaf),
                 mock.patch.object(amail_mod.subprocess, "run", return_value=proc),
             ):
-                return amail_mod._detect_from_process_ancestry({}, **kw)
+                return real_walk({}, **kw)
 
         agy_cli_ps = "2001 1 /bin/zsh\n2002 2001 /Users/u/.local/bin/agy\n2003 2002 /bin/zsh\n"
         self.assertEqual(ancestry(agy_cli_ps, 2003), ("cli", "proc:agy", "antigravity", "proc:agy"))
@@ -3071,6 +3073,39 @@ class TestAmailCLI(unittest.TestCase):
             "6005 6004 /bin/zsh\n"
         )
         self.assertEqual(ancestry(ide_terminal_ps, 6005)[:2], ("cli", "proc:agy"))
+        # A harness's own app sets the UI only for that harness: Claude Code in the IDE's terminal
+        # or under the Gemini app's agy gets no UI (so whoami's 'cli' default), and an agy started
+        # by Claude Desktop is the CLI, not 'desktop.antigravity'. Claude Desktop stays 'desktop'.
+        claude_in_ide_ps = (
+            "7001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n"
+            "7002 7001 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/"
+            "Contents/MacOS/Antigravity Helper\n"
+            "7003 7002 /bin/zsh\n"
+            "7004 7003 /Users/u/.local/bin/claude\n"
+            "7005 7004 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(claude_in_ide_ps, 7005)[0], None)
+        self.assertEqual(ancestry(claude_in_ide_ps, 7005)[2], "claude")
+        self.assertEqual(ancestry(claude_in_ide_ps, 7005, need_harness=False, harness="claude")[0], None)
+        claude_in_gemini_ps = gemini_ps.replace("3003 3002 /bin/zsh\n", "3003 3002 /Users/u/.local/bin/claude\n3004 3003 /bin/zsh\n")
+        self.assertEqual(ancestry(claude_in_gemini_ps, 3004)[0], None)
+        agy_in_claude_desktop_ps = (
+            "8001 1 /Applications/Claude.app/Contents/MacOS/Claude\n"
+            "8002 8001 /Users/u/.local/bin/agy\n"
+            "8003 8002 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(agy_in_claude_desktop_ps, 8003)[:3], ("cli", "proc:agy", "antigravity"))
+        claude_desktop_ps = "9001 1 /Applications/Claude.app/Contents/MacOS/Claude\n9002 9001 /bin/zsh\n"
+        self.assertEqual(ancestry(claude_desktop_ps, 9002)[:3], ("desktop", "proc:Claude", "claude"))
+        with mock.patch.object(
+            amail_mod,
+            "_detect_from_process_ancestry",
+            side_effect=lambda env, need_ui=True, need_harness=True, harness=None: ancestry(
+                claude_in_ide_ps, 7005, need_ui=need_ui, need_harness=need_harness, harness=harness
+            ),
+        ):
+            who_claude_ide = amail_mod.detect_session_identity(self.home, env={"CLAUDECODE": "1"})
+        self.assertEqual(who_claude_ide["agent"], "cli.claude")
         # whoami composes it: the harness env var gives no UI, so the agy parent supplies 'cli'.
         with mock.patch.object(
             amail_mod, "_detect_from_process_ancestry", return_value=("cli", "proc:agy", None, None)
