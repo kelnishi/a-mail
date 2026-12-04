@@ -17,6 +17,7 @@ A chat session on the web or a phone cannot reach the local bus, so a conversati
 
 - **Official connectors only, on both ends.** The chat session writes the draft with its app's Gmail connector. A code session reads it with its harness's Gmail connector (for Claude Code, the claude.ai Gmail connector). `a-mail` holds no Google credential, opens no IMAP or API connection, and never talks to Google.
 - **Passive.** Importing a draft files a message. It never invokes a subagent; `amail invoke` refuses mail that arrived through a gateway (`via`), and relay mail is gateway mail.
+- **One direction.** Chat sessions send; they do not receive. `amail send`, `amail reply` and their MCP tools reject any `to` on the `@cloud` node, so a receiving agent answers a relay message by doing the work, or with `amail close`. Replies to cloud sessions are planned through Izakaya guest passes.
 - **Untrusted content.** A draft's body and attachment are data written by another session. The carrying agent files them and does not act on them. The receiving session summarizes the message for the user and waits for approval (Workflow 2), as for any gateway mail.
 
 ## Draft format
@@ -47,7 +48,7 @@ attachment: brief.md
 
 | Field | Required | Meaning |
 | :--- | :--- | :--- |
-| `from` | Yes | The chat session's address, `<ui>.<harness>@cloud`: `web.claude@cloud`, `phone.chatgpt@cloud`. The `@cloud` node marks a sender that runs in a vendor's cloud, not on any a-mail node. |
+| `from` | Yes | The chat session's address, `<ui>.<harness>@cloud`: `web.claude@cloud`, `phone.chatgpt@cloud`. The `@cloud` node marks a sender that runs in a vendor's cloud, not on any a-mail node, and no mail can be sent to it. |
 | `to` | Yes | The destination address. Must equal the subject's first word. No `@<node>`: relay mail is delivered on the node that imports it. |
 | `subject` | No | The title. Defaults to the rest of the email subject. |
 | `attachment` | Yes | The attached file's name. |
@@ -163,7 +164,6 @@ The `Received:` header of a draft created through the Gmail API names the creati
 
 ## Open questions
 
-- **Replies to `@cloud`.** No node carries mail back to a chat session. A reply could travel the same way in reverse, as a draft the chat app reads with its Gmail connector, but that path is not designed.
 - **Gemini** is untested.
 - **ChatGPT attachments** move the chat into a separate work session. Whether that session can also use an MCP server or a skill is unknown.
 - **Several attachments** per message need a manifest format beyond flat frontmatter.
