@@ -21,6 +21,7 @@ Nothing here starts a harness. The work is done by a session the owner already h
 | `tickets` (`--tickets`) | How many requests it covers, 1 to 100. Each ticket is single use. |
 | `expires` (`--expires`) | A duration (`30m`, `2h`, `1d`) or an ISO-8601 time, between one minute and 7 days ahead. Required. |
 | `stale_after` (`--stale-after`) | How long the minter may go without waiting, claiming or replying before askers stop seeing its tickets. Default 30 minutes. |
+| spend codes (`--spend-codes`) | Off by default. When on, each ticket also needs a single-use code the owner hands to the asking session ([Spend codes](#spend-codes)). |
 
 An endorsement is **live** until it is revoked, expires or has no tickets left; each of those ends it for good. While live, it is **stale** whenever its minter has gone longer than `stale_after` without a heartbeat. The minter's `amail claim` refreshes the heartbeat on every poll, and so does the minter's reply to a claimed request; no other session can refresh it. A stale endorsement offers nothing, so a minter session that ends without revoking leaves nothing for askers to spend, and a request sent to it waits as a plain request. Work that runs longer than `stale_after` between a claim and its reply makes the endorsement stale until the reply, so set `--stale-after` above the work's expected length.
 
@@ -52,6 +53,17 @@ A plain `send` (no `--ticket`) that a live endorsement would have covered says s
 
 **A spend takes the derived address.** `send --ticket` refuses `--from`, and the MCP tool refuses `from`. a-mail works out the sender from where the session runs (`amail whoami`).
 
+## Spend codes
+
+A derived address tells sessions apart only as far as their working directories and environment do. Where the owner wants a ticket spent by one particular session, they mint with `--spend-codes` (MCP `spend_codes: true`), and identity becomes the session they hand a code to. The step costs the owner a hand-off per request, so it is off unless asked for.
+
+- **Minting** prints one code per ticket, such as `7K3Q-M9XD-2HTV`, once. The bus keeps a salted hash of each and never the code. Listings show `requires_spend_code` and how many codes are unused.
+- **Handing over** happens in chat: the minter's agent shows the codes to the owner, and the owner gives one to the asking session. A code never travels in mail, and an agent never takes one from a message or a file.
+- **Spending** passes the code with the ticket: `send --ticket <id> --spend-code <code>` (MCP `spend_code`). Dashes and case do not matter. `send` checks the code and binds it to this request in the endorsement record; the code is not written into the message, so no session can copy it from the inbox. A send that fails before the message is written releases the code.
+- **Claiming** takes a request only when a code is bound to it, and marks that code used. A ticketed request with no bound code is held.
+
+Each code works once, with one request, so a code that shows up in a transcript afterwards is spent. Codes are 12 characters (60 bits): every session can read the hashes on the bus, and that length keeps guessing a code from its hash out of reach before the endorsement expires.
+
 ## Claiming
 
 Only the minter claims. `claim` derives the caller's address and refuses an endorsement another session minted, the same derivation a spend uses.
@@ -64,7 +76,8 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 
 - it arrived through a transport or a relay (it has a recorded `via` origin);
 - its `from` does not match the spender;
-- its `to` does not reach the minter.
+- its `to` does not reach the minter;
+- the endorsement needs a spend code and none is bound to it.
 
 | Exit | Event |
 | :--- | :--- |
@@ -82,7 +95,7 @@ A claimed request is answered to its sender only. `reply` and `send --in-reply-t
 
 ## What an address proves
 
-Within one machine, an address is stated, not proven. Every session runs as the same user and reads the same bus, so anything a-mail could hand a session to prove itself (a key, a session ID, a token file) is readable by every other session. Only an operating-system boundary changes that. A ticket's address therefore routes the request; it does not authenticate the sender.
+Within one machine, an address is stated, not proven. Every session runs as the same user and reads the same bus, so anything a-mail could store for a session to prove itself (a key, a session ID, a token file) is readable by every other session. Only an operating-system boundary changes that, or a secret that never touches the bus: a spend code the owner hands over in chat. Without spend codes, a ticket's address routes the request; it does not authenticate the sender.
 
 Four things bound what a session that states another address can do:
 
@@ -99,9 +112,10 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | :--- | :--- |
 | Expiry required, at most 7 days; 1 to 100 tickets | `amail endorse` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
-| Spender and recipient match; no `--from`; no tickets on other nodes | `amail send --ticket` |
-| Only the minter claims; one ticket per claim, under a lock; held requests stay in the inbox | `amail claim` |
+| Spender and recipient match; no `--from`; no tickets on other nodes; a valid unused spend code where required | `amail send --ticket` |
+| Only the minter claims; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
 | Endorsements come only from the owner in chat; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
-| The asker's owner agrees before a ticket is spent | the asker's agent (`SKILL.md` Workflow 1, step 5) |
+| The asker's owner agrees before a ticket is spent; spend codes come only from the owner in chat | the asker's agent (`SKILL.md` Workflow 1, step 5) |
+| Spend codes are shown to the owner and never put in mail | the minter's agent (`SKILL.md` Workflow 6) |

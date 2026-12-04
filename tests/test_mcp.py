@@ -1126,6 +1126,19 @@ sys.exit(1)
         self.assertEqual(revoked["revoked"][0]["status"], "revoked")
         listed = self.call_tool("amail_endorse", {"action": "list", "all": True})
         self.assertEqual({e["id"]: e["status"] for e in listed["endorsements"]}, {eid: "spent", second["id"]: "revoked"})
+        coded = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "cwd": str(minter_repo), "for": "claude/other", "words": "w", "tickets": 1,
+             "expires": "1h", "spend_codes": True},
+        )
+        self.assertEqual(len(coded["spend_codes"]), 1)
+        no_code = self.rpc("tools/call", {"name": "amail_send", "arguments": {
+            "cwd": str(asker_repo), "ticket": coded["id"], "subject": "Run", "body": "Please."}})
+        self.assertTrue(no_code["result"].get("isError"))
+        with_code = self.call_tool("amail_send", {
+            "cwd": str(asker_repo), "ticket": coded["id"], "spend_code": coded["spend_codes"][0], "subject": "Run", "body": "Please."})
+        self.assertEqual(with_code["ticket"], coded["id"])
+        self.assertEqual(self.call_tool("amail_claim", {"endorsement": coded["id"], "cwd": str(minter_repo), "timeout_ms": 0})["event"], "claimed")
         bad = self.rpc("tools/call", {"name": "amail_endorse", "arguments": {
             "action": "mint", "cwd": str(minter_repo), "for": "claude", "words": "w", "tickets": 1}})
         self.assertTrue(bad["result"].get("isError"))

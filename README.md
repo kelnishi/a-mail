@@ -94,7 +94,7 @@ A request normally waits until you open the receiving session and approve it. Wh
 ~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
 ```
 
-Each endorsement expires (at most 7 days), and `amail endorse --revoke <id>` ends it at once. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
+Each endorsement expires (at most 7 days), and `amail endorse --revoke <id>` ends it at once. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
 
 ## Sending from a Chat (Gmail Relay)
 

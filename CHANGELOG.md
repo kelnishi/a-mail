@@ -11,7 +11,8 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - `amail claim [<id> ...]` is how the minter waits for and takes a ticketed request: it burns one ticket and moves the message to `processing/` under one lock (exit `0` claimed, `5` timeout, `6` ended). Only the minter's derived address may claim. With no IDs it covers every open endorsement the session minted, re-read on each poll, so one wait covers later mints. The claim is recorded before the move, and the next claim finishes a move a crash interrupted without burning another ticket. Requests it cannot claim (another sender, a recipient other than the minter, mail from another machine or a relay) stay in the inbox for the usual approval.
 - `amail send --ticket <id>` spends a ticket; `--to` defaults to the minter. The sender of a spend is derived, so `--from` is refused with a ticket.
 - An endorsement offers tickets only while its minter waits, claims or replies; after `--stale-after` (default 30 minutes) without one of those, askers see none.
-- MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, and `ticket` on `amail_send`.
+- `endorse --spend-codes` also requires a single-use code per ticket, printed once at mint and kept on the bus only as a salted hash. The owner hands a code to the asking session, which passes it with `send --spend-code`; `send` binds it to that request without writing it into the message, and `claim` holds a ticketed request with no bound code.
+- MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, `ticket` and `spend_code` on `amail_send`, and `spend_codes` on `amail_endorse`.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

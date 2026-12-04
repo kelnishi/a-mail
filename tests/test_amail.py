@@ -1258,6 +1258,55 @@ class TestAmailCLI(unittest.TestCase):
         self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail")
         self.assertEqual(self._claim(expect_ok=False).returncode, 6)
 
+    def test_endorsement_spend_codes_bind_the_ticket_to_a_handed_code(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        rec = self._endorse("--spend-codes")
+        eid, codes = rec["id"], rec["spend_codes"]
+        self.assertEqual(len(codes), 2)
+        self.assertTrue(all(re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}", c) for c in codes))
+        # The codes are shown once: never in a listing or on the bus.
+        listed = json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"][0]
+        self.assertTrue(listed["requires_spend_code"])
+        self.assertEqual(listed["spend_codes_unused"], 2)
+        self.assertNotIn("spend_codes", listed)
+        state = (self.home / "state" / "endorsements.json").read_text(encoding="utf-8")
+        for code in codes:
+            self.assertNotIn(code, state)
+            self.assertNotIn(code.replace("-", ""), state)
+
+        def spend(*extra: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "y", *extra, expect_ok=expect_ok)
+
+        self.assertIn("needs a spend code", spend(expect_ok=False).stderr)
+        self.assertIn("not valid", spend("--spend-code", "0000-0000-0000", expect_ok=False).stderr)
+        self.assertIn("Invalid spend code", spend("--spend-code", "short", expect_ok=False).stderr)
+        self.assertIn("goes with --ticket", self._spend(
+            "claude/other", "--to", "cli.claude/a-mail", "--spend-code", codes[0], "--subject", "x", "--body", "y",
+            expect_ok=False,
+        ).stderr)
+        # Dashes and case do not matter; the code never enters the message, and works once.
+        sent = json.loads(spend("--spend-code", codes[0].replace("-", "").lower(), "--json").stdout)
+        message = Path(sent["path"]).read_text(encoding="utf-8")
+        self.assertNotIn(codes[0], message)
+        self.assertNotIn(codes[0].replace("-", ""), message)
+        self.assertIn("not valid", spend("--spend-code", codes[0], expect_ok=False).stderr)
+
+        # A ticketed request with no code bound to it is held, even from the right address.
+        self._as("claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "No code", "--body", "z")
+        bare = next((self.home / "inbox" / "claude").glob("*no-code*.md"))
+        bare.write_text(bare.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{eid}"\ncreated_at:', 1), encoding="utf-8")
+        hit = json.loads(self._claim(eid, "--json").stdout)
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        self.assertIn("spend code", hit["held"][0]["reason"])
+        self.assertEqual(hit["endorsement"]["spend_codes_unused"], 1)
+
+        # An endorsement minted without codes takes none.
+        plain = self._endorse()["id"]
+        self.assertIn("takes no spend code", self._spend(
+            "claude/other", "--ticket", plain, "--spend-code", codes[1], "--subject", "x", "--body", "y", expect_ok=False
+        ).stderr)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
