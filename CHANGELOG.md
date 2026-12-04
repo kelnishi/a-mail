@@ -5,7 +5,7 @@ All notable changes to **a-mail** are documented in this file.
 ## [Unreleased]
 
 ### Added
-- [docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md): design for the Gmail Relay, which carries mail from chat sessions (web or phone, any vendor) to code sessions through Gmail drafts, read and written only by each app's official Gmail connector. It specifies the draft format, the carrier's steps and `amail import`. Not implemented.
+- [docs/GMAIL-RELAY.md](docs/GMAIL-RELAY.md): design for the Gmail Relay, which carries mail from chat sessions (web or phone, any vendor) to code sessions through Gmail drafts, read and written only by each app's official Gmail connector. It specifies the draft format, the carrier's steps and `amail post`. Not implemented.
 
 ### Changed
 - The README opens with Getting Started, a short Addressing table and a minimal Invoking a Subagent section, followed by two reference blocks: Policy, then Architecture & Mechanics.
