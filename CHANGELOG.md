@@ -2,6 +2,11 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.6.1] - 2026-12-04
+
+### Changed
+- `whoami` tells Antigravity's three apps apart, so a handoff between them on one repo reaches only the app it names. The nearest Antigravity executable's path sets the UI: anything inside the IDE's install (`Antigravity.app` on macOS, `%LOCALAPPDATA%\Programs\antigravity\` on Windows) gives `desktop.antigravity/<repo>` (the IDE, in line with `desktop.claude` and `desktop.codex`), the `agy` inside `Gemini.app` gives `gemini.antigravity/<repo>`, and any other `agy` gives `cli.antigravity/<repo>`, the sender `amail invoke` runs reply as. `whoami` reads the path from the parent processes, or from `ANTIGRAVITY_AGENTAPI_EXE` inside Antigravity's sandbox, where `ps` is blocked. On Windows, where `whoami` does not walk parent processes, only `ANTIGRAVITY_AGENTAPI_EXE` sets the UI; on Linux the IDE keeps `gemini.antigravity`. An enclosing control plane still sets the UI for any harness, while a harness's own app (Claude.app, Codex.app, Antigravity's apps) sets it only for that harness: Claude Code in the Antigravity IDE's terminal stays `cli.claude`, and an `agy` started by Claude Desktop is `cli.antigravity`, not `desktop.antigravity`. Mail addressed to `gemini.antigravity` for the IDE is hidden from it; resend it to `desktop.antigravity` or bare `antigravity`.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

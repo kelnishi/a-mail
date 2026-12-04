@@ -26,7 +26,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -6299,15 +6299,41 @@ def _detect_desktop_ui(
     return None, None
 
 
+def _antigravity_ui_from_path(path: str) -> Optional[str]:
+    """UI of an Antigravity process from its executable path.
+
+    Antigravity runs in three apps that share one harness: anything inside the IDE's install
+    (macOS `Antigravity.app`, Windows per-user `%LOCALAPPDATA%\\Programs\\antigravity`) is the
+    IDE ('desktop'), the `agy` copy inside Gemini.app is the Gemini app's Antigravity mode
+    ('gemini'), and any other `agy` is the Antigravity CLI ('cli').
+    """
+    lower = str(path or "").strip().replace("\\", "/").lower()
+    if "/antigravity.app/" in lower or "/appdata/local/programs/antigravity/" in lower:
+        return "desktop"
+    if lower.rsplit("/", 1)[-1] not in ("agy", "agy.exe"):
+        return None
+    return "gemini" if "/gemini.app/" in lower else "cli"
+
+
+_ANTIGRAVITY_PROC_SRC = {"desktop": "proc:Antigravity.app", "gemini": "proc:Gemini.app/agy", "cli": "proc:agy"}
+
+
 def _detect_from_process_ancestry(
     env: Mapping[str, str],
     need_ui: bool = True,
     need_harness: bool = True,
+    harness: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Walk up to 8 parent processes via a single POSIX `ps` call to detect (ui, ui_src, harness, harness_src).
 
     Continues walking past harness matches (e.g. 'claude', 'codex') while still looking for an
     enclosing control-plane UI or Desktop app (e.g. 'T3 Code', 'Cursor', 'Claude.app').
+
+    A control plane hosts any harness, so the nearest one sets the UI. A harness's own app
+    (Claude.app, Codex.app, and Antigravity's IDE, CLI and Gemini-app `agy`) sets the UI only for
+    that harness, so Claude Code in the Antigravity IDE's terminal stays `cli.claude` and an `agy`
+    started by Claude Desktop is not `desktop.antigravity`. `harness` is the session's harness when
+    the caller already knows it.
     """
     if (
         os.name == "nt"
@@ -6348,6 +6374,11 @@ def _detect_from_process_ancestry(
     found_ui_src: Optional[str] = None
     found_harness: Optional[str] = None
     found_harness_src: Optional[str] = None
+    # Harness-owned app UIs, nearest first: (ui, owning harness, src). Antigravity's three apps
+    # share a harness, so the nearest Antigravity executable's path decides among them
+    # (`_antigravity_ui_from_path`): the CLI started in the IDE's terminal stays `cli`, as its
+    # sandboxed commands report through ANTIGRAVITY_AGENTAPI_EXE.
+    owned_uis: List[Tuple[str, str, str]] = []
 
     ui_targets = CONTROL_PLANE_UIS | {"desktop"}
     pid = os.getppid()
@@ -6362,13 +6393,16 @@ def _detect_from_process_ancestry(
         next_pid, comm = entry
         lower_comm = comm.lower()
         base_name = comm.rsplit("/", 1)[-1]
-        if not found_ui and (
-            "claude.app" in lower_comm
-            or "claude desktop" in lower_comm
-            or "codex.app" in lower_comm
-        ):
-            found_ui = "desktop"
-            found_ui_src = f"proc:{base_name}"
+        if "claude.app" in lower_comm or "claude desktop" in lower_comm:
+            owned_uis.append(("desktop", "claude", f"proc:{base_name}"))
+        elif "codex.app" in lower_comm:
+            owned_uis.append(("desktop", "codex", f"proc:{base_name}"))
+        comm_ag_ui = _antigravity_ui_from_path(comm)
+        if comm_ag_ui:
+            owned_uis.append((comm_ag_ui, "antigravity", _ANTIGRAVITY_PROC_SRC[comm_ag_ui]))
+            if not found_harness:
+                found_harness = "antigravity"
+                found_harness_src = _ANTIGRAVITY_PROC_SRC[comm_ag_ui]
         for needle, agent_id in PROCESS_ANCESTRY_PATTERNS:
             if needle in lower_comm:
                 if agent_id in ui_targets:
@@ -6384,6 +6418,12 @@ def _detect_from_process_ancestry(
         if (not need_ui or found_ui) and (not need_harness or found_harness):
             break
         pid = next_pid
+    if not found_ui:
+        session_harness = harness or found_harness
+        for owned_ui, owner, owned_src in owned_uis:
+            if session_harness in (None, owner):
+                found_ui, found_ui_src = owned_ui, owned_src
+                break
     return found_ui, found_ui_src, found_harness, found_harness_src
 
 
@@ -6479,7 +6519,9 @@ def detect_session_identity(
     """Resolve this session's canonical <ui>.<harness>[/<scope>] without collisions.
 
     Examples:
-      - Antigravity IDE / Gemini app -> 'gemini.antigravity/a-mail'
+      - Antigravity IDE              -> 'desktop.antigravity/a-mail'
+      - Gemini app (Antigravity)     -> 'gemini.antigravity/a-mail'
+      - Antigravity CLI (agy)        -> 'cli.antigravity/a-mail'
       - Claude Desktop               -> 'desktop.claude/a-mail'
       - Claude Code CLI              -> 'cli.claude/a-mail'
       - T3 Code + Claude             -> 't3.claude/a-mail'
@@ -6575,6 +6617,7 @@ def detect_session_identity(
                 environ,
                 need_ui=not detected_ui,
                 need_harness=not detected_harness,
+                harness=detected_harness,
             )
             if not detected_ui and proc_ui:
                 detected_ui = proc_ui
@@ -6582,6 +6625,15 @@ def detect_session_identity(
             if not detected_harness and proc_harness:
                 detected_harness = proc_harness
                 harness_src = proc_harness_src
+
+        # 2c'. Antigravity's sandbox blocks `ps`, so a command it runs finds no ancestry. Each app
+        #      names its own executable in ANTIGRAVITY_AGENTAPI_EXE (the IDE its language_server,
+        #      the CLI and the Gemini app their `agy`), and that path gives the same UI.
+        if not detected_ui and detected_harness == "antigravity":
+            env_ag_ui = _antigravity_ui_from_path(str(environ.get("ANTIGRAVITY_AGENTAPI_EXE", "")))
+            if env_ag_ui:
+                detected_ui = env_ag_ui
+                ui_src = "env:ANTIGRAVITY_AGENTAPI_EXE"
 
         # 2d. Soft default harness from MCP config (yields to any explicit or detected harness)
         if not detected_harness:
