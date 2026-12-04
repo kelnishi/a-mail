@@ -33,10 +33,7 @@ Write `from` as `chat.<app>@cloud`, where `<app>` is `claude` in Claude, `chatgp
 
 ## Write the draft
 
-1. **To:** the user's Gmail address with `+a-mail` added before the `@` (`name@gmail.com` → `name+a-mail@gmail.com`). Find the address without asking, in this order:
-   1. A line in these instructions or in your memory of the user, such as `My Gmail address: name@gmail.com`.
-   2. Your Gmail tool: the account's profile if the tool reports one, or else the address a recent message in the inbox was delivered to (its `To` or `Delivered-To`).
-   3. Only if both fail, ask once. Then suggest the user add `My Gmail address: <address>` to these instructions so no chat asks again.
+1. **To:** the address of the Gmail account your Gmail tool is connected to, with `+a-mail` added before the `@` (`name@gmail.com` → `name+a-mail@gmail.com`). Do not ask the user for it. Take it from the tool's account or profile; if the tool reports none, create the draft without a recipient, read it back (its `From` is the account's address), and then set `To`.
 2. **Subject:** the address, one space, then a short title: `claude/a-mail Review the parser change`.
 3. **Attachment:** the message itself, as a Markdown file named `brief.md`. Write it for a coding agent that has none of this chat's context: the goal, what has been decided, file or function names the user mentioned, and what to hand back.
 4. **Body:** exactly these lines, with no other text, formatting or signature:
