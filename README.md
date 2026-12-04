@@ -84,6 +84,18 @@ When you would rather not open the other app, a-mail can run that agent's offici
 
 Add `--background` to return at once, then `~/.a-mail/bin/amail wait <thread>` for the reply. [Subagent Runs](#subagent-runs) covers the rest, and [Policy](#policy) explains what a-mail will and will not do with your subscriptions.
 
+## Approving Work Ahead of Time
+
+A request normally waits until you open the receiving session and approve it. When you already know a request is coming, approve it in advance instead: tell the session that will do the work what to expect, from whom, how many times and until when. It mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Behind the scenes:
+
+```bash
+~/.a-mail/bin/amail endorse --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h
+~/.a-mail/bin/amail claim <endorsement-id> --timeout 7200      # the minter waits (in a background task)
+~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
+```
+
+Each endorsement expires (at most 7 days), and `amail endorse --revoke <id>` ends it at once. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
+
 ## Sending from a Chat (Gmail Relay)
 
 A chat on the web or your phone cannot reach this machine, so the Gmail Relay passes its message through your own Gmail drafts. Ask Claude or Gemini to "send this to my Claude Code": the chat saves a draft, and the next time a code session with the Gmail connector checks mail, it files the draft into a-mail and deletes it.
@@ -108,6 +120,10 @@ a-mail moves files between agents that you drive. These rules decide when it may
 By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`, `amail post`) **never** spawn AI harnesses, even with subagents enabled.
 
 When you opt in, `a-mail` invokes the **official local headless CLI** for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, or **Codex (`codex exec`)** for local, human-authorized tasks, and posts the result back into the bus via `amail reply`.
+
+### Approval Ahead of Time
+
+Every request needs your approval, but you can give it before the request arrives. An endorsement you give in chat, in the session that will do the work, approves each request that spends one of its tickets: only the work your own words describe, only from the addresses you named, and only until it expires, is spent or is revoked. A message can never create, extend or widen one. Endorsements start no harness. The minter does the work itself, and `amail invoke` refuses a claimed request, as it refuses any message outside `inbox/`. Within one machine an address is stated rather than proven, so [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md#what-an-address-proves) sets out what bounds a session that states another one.
 
 ### Vendor Terms & Rationale (With Citations)
 

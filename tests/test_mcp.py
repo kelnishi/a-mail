@@ -1077,6 +1077,51 @@ sys.exit(1)
         self.assertTrue(bad["result"].get("isError"))
         self.assertIn("Invalid request_id", bad["result"]["content"][0]["text"])
 
+    def test_mcp_endorse_tickets_and_claim(self) -> None:
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})
+        repo = (Path(self._tmpdir.name) / "other").resolve()
+        (repo / ".git").mkdir(parents=True)
+
+        minted = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "minter": "cli.codex/a-mail", "for": "claude/other", "words": "run the tests",
+             "tickets": 1, "expires": "1h"},
+        )
+        eid = minted["id"]
+        self.assertEqual((minted["status"], minted["tickets_left"]), ("live", 1))
+
+        # The asker's lookup uses this session's derived address.
+        offers = self.call_tool("amail_tickets", {"cwd": str(repo)})
+        self.assertTrue(offers["from"].endswith("claude/other"), offers["from"])
+        self.assertEqual([e["id"] for e in offers["endorsements"]], [eid])
+
+        # A spend never takes a stated 'from'.
+        stated = self.rpc("tools/call", {"name": "amail_send", "arguments": {
+            "from": "claude/other", "ticket": eid, "subject": "Run", "body": "Please."}})
+        self.assertTrue(stated["result"].get("isError"))
+        self.assertIn("omit --from", stated["result"]["content"][0]["text"])
+        sent = self.call_tool("amail_send", {"cwd": str(repo), "ticket": eid, "subject": "Run", "body": "Please."})
+        self.assertEqual((sent["to"], sent["ticket"]), ("cli.codex/a-mail", eid))
+
+        hit = self.call_tool("amail_claim", {"endorsement": eid, "timeout_ms": 0})
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        ended = self.call_tool("amail_claim", {"endorsement": eid, "timeout_ms": 0})
+        self.assertEqual(ended["event"], "spent")
+
+        second = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "minter": "cli.codex/a-mail", "for": "claude", "words": "w", "tickets": 2, "expires": "1h"},
+        )
+        revoked = self.call_tool("amail_endorse", {"action": "revoke", "endorsement": second["id"], "reason": "not today"})
+        self.assertEqual(revoked["revoked"][0]["status"], "revoked")
+        listed = self.call_tool("amail_endorse", {"action": "list", "all": True})
+        self.assertEqual({e["id"]: e["status"] for e in listed["endorsements"]}, {eid: "spent", second["id"]: "revoked"})
+        bad = self.rpc("tools/call", {"name": "amail_endorse", "arguments": {
+            "action": "mint", "minter": "cli.codex/a-mail", "for": "claude", "words": "w", "tickets": 1}})
+        self.assertTrue(bad["result"].get("isError"))
+        self.assertIn("expires", bad["result"]["content"][0]["text"])
+
     def test_mcp_post_and_relays(self) -> None:
         """Carriers post relay mail through amail_post, with draft text as arguments, never a shell."""
         self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})

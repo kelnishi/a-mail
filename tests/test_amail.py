@@ -974,6 +974,205 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(bad_scope.returncode, 0)
 
+    def _endorse(self, *extra: str) -> dict:
+        out = self.run_amail(
+            "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other",
+            "--words", "run the unit tests and report", "--tickets", "2", "--expires", "2h", *extra, "--json",
+        )
+        return json.loads(out.stdout)
+
+    def _spend(self, addr: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        """Send as a session whose derived address is addr: a ticket spend takes no --from."""
+        saved = self.env
+        self.env = dict(saved, AMAIL_AGENT=addr)
+        try:
+            return self.run_amail("send", *args, expect_ok=expect_ok)
+        finally:
+            self.env = saved
+
+    def _edit_endorsement(self, eid: str, **fields) -> None:
+        path = self.home / "state" / "endorsements.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        table[eid].update(fields)
+        path.write_text(json.dumps(table), encoding="utf-8")
+
+    def test_endorsement_tickets_are_claimed_by_the_minter_once_each(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        rec = self._endorse()
+        eid = rec["id"]
+        self.assertEqual((rec["status"], rec["tickets_left"], rec["spender"]), ("live", 2, "claude/other"))
+
+        # The asker's lookup: a part the spender leaves out is not compared; a part it names must match.
+        def spendable(addr: str) -> list:
+            out = self.run_amail("endorse", "--list", "--for", addr, "--json").stdout
+            return [e["id"] for e in json.loads(out)["endorsements"]]
+
+        self.assertEqual(spendable("t3.claude/other"), [eid])
+        self.assertEqual(spendable("claude/elsewhere"), [])
+        self.assertEqual(spendable("codex/other"), [])
+        self.assertEqual(spendable("claude"), [])
+
+        # send --ticket checks the spender and the recipient, and defaults --to to the minter.
+        # The sender of a spend is derived, never stated.
+        stated = self.run_amail(
+            "send", "--from", "claude/other", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertIn("omit --from", stated.stderr)
+        wrong_from = self._spend("claude/elsewhere", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False)
+        self.assertIn("does not match", wrong_from.stderr)
+        wrong_to = self._spend(
+            "claude/other", "--to", "codex/a-mail", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertIn("minted by cli.claude/a-mail", wrong_to.stderr)
+        remote = self._spend(
+            "claude/other", "--to", "cli.claude/a-mail@gpu-box", "--ticket", eid,
+            "--subject", "x", "--body", "y", expect_ok=False,
+        )
+        self.assertIn("this machine", remote.stderr)
+        sent = json.loads(self._spend(
+            "t3.claude/other", "--ticket", eid, "--reply-to", "codex/third",
+            "--subject", "Run tests", "--body", "Please run them.", "--json",
+        ).stdout)
+        self.assertEqual((sent["to"], sent["ticket"]), ("cli.claude/a-mail", eid))
+        self.assertIn(f"Ticket:     {eid}", self.run_amail("check", "cli.claude/a-mail", "--headers-only").stdout)
+
+        # A request that names the ticket but not the spender is held for the usual approval.
+        self.run_amail("send", "--from", "codex/other", "--to", "cli.claude/a-mail", "--subject", "Forged", "--body", "z")
+        forged = next((self.home / "inbox" / "claude").glob("*forged*.md"))
+        forged.write_text(
+            forged.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{eid}"\ncreated_at:', 1), encoding="utf-8"
+        )
+
+        claimed = self.run_amail("claim", eid, "--json")
+        hit = json.loads(claimed.stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        self.assertEqual(hit["endorsement"]["tickets_left"], 1)
+        self.assertEqual([h["from"] for h in hit["held"]], ["codex/other"])
+        self.assertTrue(forged.exists())
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 1)
+
+        # The claimed request is answered to its sender only, not its reply_to, and carries no ticket.
+        elsewhere = self.run_amail(
+            "reply", sent["id"], "--from", "cli.claude/a-mail", "--to", "codex/third", "--body", "done", expect_ok=False
+        )
+        self.assertIn("its sender t3.claude/other only", elsewhere.stderr)
+        no_chain = self._spend(
+            "cli.claude/a-mail", "--in-reply-to", sent["id"], "--ticket", eid, "--subject", "x", "--body", "y",
+            expect_ok=False,
+        )
+        self.assertIn("carries no ticket", no_chain.stderr)
+        reply = json.loads(self.run_amail("reply", sent["id"], "--from", "cli.claude/a-mail", "--body", "done", "--json").stdout)
+        self.assertEqual(reply["reply"]["to"], "t3.claude/other")
+
+        # Every spend is shown, once, to the sessions of the project it names, so a spend none of
+        # them made is visible; sessions of other projects do not see it.
+        self.assertNotIn("ticket spend", self.run_amail("check", "cli.claude/elsewhere").stdout)
+        notice = self.run_amail("check", "desktop.claude/other").stdout
+        self.assertIn("1 ticket spend(s) in this project's name", notice)
+        self.assertIn(f"t3.claude/other spent a ticket of {eid}", notice)
+        self.assertNotIn("ticket spend", self.run_amail("check", "cli.claude/other").stdout)
+
+        # Nothing left to claim: exit 5. The last ticket spent: exit 6, and send refuses the ticket.
+        self.assertEqual(self.run_amail("claim", eid, expect_ok=False).returncode, 5)
+        self._spend("claude/other", "--ticket", eid, "--subject", "Again", "--body", "y")
+        self.assertEqual(json.loads(self.run_amail("claim", eid, "--json").stdout)["endorsement"]["status"], "spent")
+        self.assertEqual(self.run_amail("claim", eid, expect_ok=False).returncode, 6)
+        spent = self._spend("claude/other", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False)
+        self.assertIn("is spent", spent.stderr)
+        self.assertEqual(spendable("claude/other"), [])
+        self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--json").stdout)["endorsements"], [])
+        listed_all = json.loads(self.run_amail("endorse", "--list", "--all", "--json").stdout)["endorsements"]
+        self.assertEqual(len(listed_all[0]["claims"]), 2)
+
+    def test_endorsement_expiry_revocation_and_liveness(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+
+        def mint_fails(*extra: str) -> str:
+            out = self.run_amail(
+                "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other", "--words", "w",
+                *extra, expect_ok=False,
+            )
+            self.assertEqual(out.returncode, 1, out.stderr)
+            return out.stderr
+
+        # Every endorsement has an expiry, at most 7 days out, and a bounded number of tickets.
+        self.assertIn("--expires", mint_fails("--tickets", "1"))
+        self.assertIn("at most 7 days", mint_fails("--tickets", "1", "--expires", "8d"))
+        self.assertIn("at least one minute", mint_fails("--tickets", "1", "--expires", "10s"))
+        self.assertIn("1 to 100", mint_fails("--tickets", "0", "--expires", "1h"))
+        self.assertIn("1 to 100", mint_fails("--tickets", "101", "--expires", "1h"))
+        self.assertIn("another node", self.run_amail(
+            "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other@gpu-box", "--words", "w",
+            "--tickets", "1", "--expires", "1h", expect_ok=False,
+        ).stderr)
+        # A headless subagent never mints: the endorsement is the owner's, given in chat.
+        sub_env = dict(self.env, AMAIL_SUBAGENT_DEPTH="1")
+        nested = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other",
+             "--words", "w", "--tickets", "1", "--expires", "1h"],
+            env=sub_env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(nested.returncode, 1)
+        self.assertIn("inside an a-mail subagent", nested.stderr)
+
+        def send_with(eid: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "y", expect_ok=expect_ok)
+
+        # Expiry: past expires_at, send refuses the ticket and claim reports the end (exit 6),
+        # leaving a request already sent in the inbox for the usual approval.
+        expiring = self._endorse()["id"]
+        send_with(expiring)
+        self._edit_endorsement(expiring, expires_ts=time.time() - 1)
+        self.assertIn("is expired", send_with(expiring, expect_ok=False).stderr)
+        ended = self.run_amail("claim", expiring, "--json", expect_ok=False)
+        self.assertEqual((ended.returncode, json.loads(ended.stdout)["event"]), (6, "expired"))
+        self.assertEqual(len(list((self.home / "inbox" / "claude").glob("*.md"))), 1)
+
+        # Revocation stops unclaimed tickets at once; --revoke-all ends every open one of a minter.
+        revoked = self._endorse()["id"]
+        out = json.loads(self.run_amail("endorse", "--revoke", revoked, "--reason", "done for today", "--json").stdout)
+        self.assertEqual(out["revoked"][0]["revoke_reason"], "done for today")
+        self.assertIn("is revoked", send_with(revoked, expect_ok=False).stderr)
+        self.assertEqual(self.run_amail("claim", revoked, expect_ok=False).returncode, 6)
+        first, second = self._endorse()["id"], self._endorse()["id"]
+        out = json.loads(self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail", "--json").stdout)
+        self.assertEqual(sorted(v["id"] for v in out["revoked"]), sorted([first, second]))
+        self.assertIn("No endorsement", self.run_amail("endorse", "--revoke", "end_20260101-000000_00000000", expect_ok=False).stderr)
+
+        # Liveness: a minter that stopped waiting offers nothing until it waits again.
+        stale = self._endorse()["id"]
+        self._edit_endorsement(stale, heartbeat_ts=time.time() - 3600)
+        self.assertIn("no waiting minter", send_with(stale, expect_ok=False).stderr)
+        self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"], [])
+        self.assertEqual(self.run_amail("claim", stale, expect_ok=False).returncode, 5)
+        send_with(stale)
+
+        # Mail from another machine or a relay is never claimed, even with a matching ticket.
+        remote = (
+            "---\n"
+            'id: "amail_remote_1"\n'
+            'from: "claude/other@gpu-box"\n'
+            'to: "cli.claude/a-mail@mac"\n'
+            f'ticket: "{stale}"\n'
+            'subject: "Remote"\n'
+            'created_at: "2026-12-04T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        )
+        self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=remote)
+        hit = json.loads(self.run_amail("claim", stale, "--json").stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertNotEqual(hit["message"]["frontmatter"]["id"], "amail_remote_1")
+        self.assertIn("another machine", hit["held"][0]["reason"])
+        dup_ticket = remote.replace('id: "amail_remote_1"', 'id: "amail_remote_2"').replace(
+            "subject:", f'ticket: "{stale}"\nsubject:'
+        )
+        refused = self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=dup_ticket, expect_ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ticket", refused.stderr)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
@@ -3205,7 +3404,7 @@ class TestAmailCLI(unittest.TestCase):
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.7.0")
+        self.assertEqual(ver_out, "amail 0.8.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
