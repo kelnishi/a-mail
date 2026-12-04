@@ -16,7 +16,7 @@ Chat apps change their menus often, so this file names the goal and the limits, 
    - Show the file (on macOS, `open -R <path>` selects it in Finder), then open the app's page for adding a skill, so the user only picks the file and clicks Add. Open the page last and alone: a browser picker such as Choosy closes when another window takes focus.
    - If you can drive the user's own signed-in browser, offer to do the upload, and do it only after they agree.
    - Make sure the app's Gmail connector is on; the skill cannot write drafts without it.
-   - Tell the user in which chat mode the app runs skills. ChatGPT runs them only in Work mode: in an ordinary chat the request stalls without an error.
+   - Tell the user in which chat mode the app runs skills. ChatGPT runs them only in Work mode: in an ordinary chat the request stalls without an error. In Gemini, the user sends from a chat using Neon; Hydrogen does not follow the skill.
 4. **Only a skill install counts.** If an app or the user's plan has no way to add a skill from a file, say that the relay does not support that account yet. Do not paste the skill into project instructions, custom instructions or a chat: that is more work than the copy-and-paste handoff the relay replaces.
 5. **Offer a test.** In each set-up app, the user asks: "Send a test note to my Claude Code." Then check mail here (`/a-mail`): the draft is carried in and shows `Origin: via gmail`.
 

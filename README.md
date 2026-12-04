@@ -93,6 +93,7 @@ A chat on the web or your phone cannot reach this machine, so the Gmail Relay pa
 - The relay is on by default; `install.sh` asks, and `amail config set relays.gmail.enabled false` turns it off.
 - Run `/a-mail setup gmail` in your coding agent once. It adds the [`a-mail-relay`](relays/gmail/a-mail-relay/SKILL.md) skill to each chat app you use, so the chat knows the addresses and the draft format.
 - ChatGPT runs the skill only in Work mode, so send from a Work-mode chat there; an ordinary ChatGPT chat stalls without loading it.
+- In Gemini, send from a chat using Neon; Hydrogen does not follow the skill.
 
 [relays/gmail/README.md](relays/gmail/README.md) has the draft format, the carrier's steps and the adapter. The Gmail Relay is a relay module: [docs/RELAYS.md](docs/RELAYS.md) describes the pattern, so you can add relays of your own in `~/.a-mail/relays/`.
 

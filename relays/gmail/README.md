@@ -134,7 +134,7 @@ No email address is stored. The carrier finds relay drafts with Gmail's search `
 
 Google's IMAP and Gmail API limits are far above the relay's needs. The carrier reads drafts only when an agent checks mail, which stays well under the one mail check every 15 minutes Google recommends for Workspace mail clients, and carrying one draft costs about 75 Gmail API quota units against a per-user limit of 6,000 a minute. The connectors' own quotas belong to their vendors, which `a-mail` does not control.
 
-ChatGPT runs skills only in Work mode, so a ChatGPT user sends from a Work-mode chat; an ordinary chat stalls without loading the skill.
+ChatGPT runs skills only in Work mode, so a ChatGPT user sends from a Work-mode chat; an ordinary chat stalls without loading the skill. In Gemini, the user sends from a chat using Neon; Hydrogen does not follow the skill.
 
 ## Connector behavior (tested 2026-12-03)
 
