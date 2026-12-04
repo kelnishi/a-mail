@@ -19,6 +19,7 @@ INSTALL_HOOKS=1
 INSTALL_MCP=1
 ALL_HARNESSES=0
 DRY_RUN=0
+GMAIL_RELAY=""         # "" = ask (or keep the existing value) | 1 | 0
 EXTRA_HARNESS_DIRS=()
 
 PLIST_LABEL="io.github.kelnishi.amail.notifier"
@@ -42,6 +43,8 @@ Options:
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
+  --gmail-relay               Turn the Gmail Relay on without asking (it carries mail from chat sessions)
+  --no-gmail-relay            Turn the Gmail Relay off without asking
   --dry-run                   Show what would be done without modifying anything
   -h, --help                  Show this help message
 EOF
@@ -79,6 +82,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-mcp)
       INSTALL_MCP=0
+      shift
+      ;;
+    --gmail-relay)
+      GMAIL_RELAY=1
+      shift
+      ;;
+    --no-gmail-relay)
+      GMAIL_RELAY=0
       shift
       ;;
     --dry-run)
@@ -298,12 +309,54 @@ run_cmd mkdir -p \
   "$AMAIL_HOME/state"
 run_cmd chmod 700 "$AMAIL_HOME"
 
+GMAIL_RELAY_SET=0
 if [[ ! -f "$AMAIL_HOME/config.json" ]]; then
   run_cmd cp "$REPO_DIR/templates/config.default.json" "$AMAIL_HOME/config.json"
   run_cmd chmod 600 "$AMAIL_HOME/config.json"
   echo "  [created] $AMAIL_HOME/config.json"
 else
   echo "  [ok] preserving existing $AMAIL_HOME/config.json"
+  if "$PYTHON_BIN" -c 'import json, sys; c = json.load(open(sys.argv[1], encoding="utf-8-sig")); r = c.get("gmail_relay"); sys.exit(0 if isinstance(r, dict) and "enabled" in r else 1)' \
+      "$(native_path "$AMAIL_HOME/config.json")" 2>/dev/null; then
+    GMAIL_RELAY_SET=1
+  fi
+fi
+
+# 2b. Gmail Relay: on by default. Ask once, unless a flag decides or the user already chose.
+if [[ -z "$GMAIL_RELAY" && "$GMAIL_RELAY_SET" -eq 0 && "$DRY_RUN" -eq 0 && -t 0 ]]; then
+  cat <<'RELAY_INFO'
+==> Gmail Relay: send from chat to code
+  The Gmail Relay lets you send a task from a chat on the web or your phone
+  (ChatGPT, Claude, Gemini) to your code sessions on this machine: ask the chat
+  to "send this to my Claude Code", and it saves the message as a Gmail draft.
+  A code session that has the Gmail connector files the draft into a-mail the
+  next time it checks mail.
+  - It uses each app's official Gmail connector. a-mail stores no Google
+    credentials and never connects to Google itself.
+  - Drafts are never sent; each one is deleted once it is filed.
+  - Chat sessions can send but cannot receive replies.
+  To use it, add skills/gmail-relay/SKILL.md to each chat app. See docs/GMAIL-RELAY.md.
+RELAY_INFO
+  read -r -p "Keep the Gmail Relay on? [Y/n] " relay_answer || relay_answer=""
+  case "$relay_answer" in
+    [nN]|[nN][oO]) GMAIL_RELAY=0 ;;
+    *) GMAIL_RELAY=1 ;;
+  esac
+fi
+if [[ -n "$GMAIL_RELAY" ]]; then
+  relay_value="true"
+  relay_state="on"
+  if [[ "$GMAIL_RELAY" -eq 0 ]]; then
+    relay_value="false"
+    relay_state="off"
+  fi
+  run_cmd "$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" \
+    config set gmail_relay.enabled "$relay_value"
+  echo "  [configured] Gmail Relay $relay_state"
+elif [[ "$GMAIL_RELAY_SET" -eq 1 ]]; then
+  echo "  [ok] preserving the Gmail Relay setting in $AMAIL_HOME/config.json"
+else
+  echo "  [ok] Gmail Relay on (the default; turn it off with --no-gmail-relay or 'amail config set gmail_relay.enabled false')"
 fi
 
 # 3. Install fast direct-Python CLI launcher and link notifier into ~/.a-mail/bin/

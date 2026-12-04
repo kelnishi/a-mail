@@ -44,5 +44,8 @@
     "claude_model": "",
     "codex_bin": "codex",
     "codex_model": ""
+  },
+  "gmail_relay": {
+    "enabled": true
   }
 }

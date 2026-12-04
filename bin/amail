@@ -375,6 +375,13 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "",
         "Optional default model ID passed to 'codex exec --model' (empty = use codex default).",
     ),
+    "gmail_relay.enabled": (
+        "gmail_relay",
+        "enabled",
+        "bool",
+        True,
+        "Carry Gmail Relay drafts (mail from chat sessions) into the bus when an agent with a Gmail connector checks mail.",
+    ),
 }
 
 FRONTMATTER_KEY_ORDER = (
