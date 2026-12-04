@@ -1350,9 +1350,14 @@ def _dispatch_tool(
             timeout_s=_wait_ms(core, arguments.get("timeout_ms")),
             interval_s=0.5,
         )
+        woke_dt = core.now_local()
         if not arguments.get("keep_reply"):
             waiter = arguments.get("agent") or sess_id.resolve(core, home, cwd=cwd_arg).get("address")
             hit = core.archive_awaited_reply(home, hit, str(waiter) if waiter else None)
+        if hit.get("event") == "replied":
+            latency = core.loop_latency(home, hit, woke_dt)
+            if latency:
+                hit["latency"] = latency
         if hit.get("event") == "timeout":
             hit["next"] = (
                 "Nothing yet. Do not call amail_wait again in a tight loop: carry on or end your turn and "

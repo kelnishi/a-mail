@@ -902,6 +902,21 @@ def format_iso_timestamp(dt: datetime.datetime) -> str:
     return dt.replace(microsecond=0).isoformat()
 
 
+def format_iso_ms(dt: datetime.datetime) -> str:
+    """Millisecond timestamp for the timing fields (sent_at, picked_up_at, read_at)."""
+    return dt.isoformat(timespec="milliseconds")
+
+
+def parse_iso_or_none(raw: Any) -> Optional[datetime.datetime]:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=now_local().tzinfo)
+
+
 def slugify(text: str, max_len: int = 40) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     if not slug:
@@ -1358,6 +1373,7 @@ def render_coda(
     quotas: Optional[List[str]] = None,
     coda_note: Optional[str] = None,
     tokens_cache_write: Optional[Any] = None,
+    timeline: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[Any]]:
     """Build a standardized Markdown Coda section and resolved total token count."""
     resolved_total: Optional[Any] = tokens_total
@@ -1418,6 +1434,10 @@ def render_coda(
 
     if coda_note:
         lines.append(f"- **Note**: {coda_note.strip()}")
+
+    if timeline:
+        lines.append("- **Timeline** (measured by a-mail):")
+        lines.extend(f"  - {row}" for row in timeline)
 
     lines.append(f"- **Reported At**: `{timestamp}`")
     return "\n".join(lines) + "\n", resolved_total
@@ -2119,6 +2139,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             quotas=args.quota,
             coda_note=args.coda_note,
             tokens_cache_write=getattr(args, "tokens_cache_write", None),
+            timeline=reply_timeline(home, in_reply_to, dt) if in_reply_to else None,
         )
         body_trimmed = body.rstrip("\n")
         body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
@@ -2141,6 +2162,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         frontmatter["rsvp"] = rsvp
     if ticket_rec is not None:
         frontmatter["ticket"] = ticket_rec["id"]
+    frontmatter["sent_at"] = format_iso_ms(dt)
     if args.model:
         frontmatter["model"] = args.model.strip()
     if resolved_tokens_total is not None:
@@ -3395,7 +3417,7 @@ def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[st
     # With no_reply the message stays in inbox/ (otherwise a successful run would strand it in
     # processing/ where `check` cannot see it).
     if not job["no_reply"]:
-        moved = _move_core(home, msg_id, "processing")
+        moved = _move_core(home, msg_id, "processing", picked_up_by="invoke")
         job["claimed_path"] = str(moved["path"])
     job["mode"] = mode
     job["status"] = "running"
@@ -5211,7 +5233,13 @@ def _move_core(
     status: Optional[str] = None,
     reason: Optional[str] = None,
     close_note: Optional[str] = None,
+    picked_up_by: str = "move",
+    extra_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Move a message to processing/ or archive/.
+
+    A move into processing/ stamps `picked_up_at` (milliseconds) and `picked_up_by` (claim,
+    invoke or move) on the message, so a reply's Coda can time the hand-off."""
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
@@ -5234,12 +5262,22 @@ def _move_core(
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
         if dest_path.resolve() != source_path.resolve():
+            picked_dt = now_local()
             try:
                 os.replace(source_path, dest_path)
             except FileNotFoundError as exc:
                 raise AmailError(
                     f"Message {meta.get('id') or identifier} was already claimed or moved by another session."
                 ) from exc
+            # The rename above is the claim; this rewrite only adds timing, so a failure here leaves
+            # the message claimed and untimed rather than failing the move. It always overwrites:
+            # a pick-up time that arrived with the message is not this bus's.
+            meta["picked_up_at"] = format_iso_ms(picked_dt)
+            meta["picked_up_by"] = picked_up_by
+            try:
+                atomic_write_text(dest_path, render_message(meta, body))
+            except (OSError, AmailError):
+                pass
     else:
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -5251,6 +5289,8 @@ def _move_core(
             resolved_status = status or ("rejected" if reason else "completed")
             meta["status"] = resolved_status
             meta["archived_at"] = format_iso_timestamp(now_local())
+            for key, value in (extra_meta or {}).items():
+                meta[key] = value
             if reason:
                 if resolved_status == "undeliverable":
                     meta["undeliverable_reason"] = reason
@@ -5314,6 +5354,7 @@ def _close_core(
     target: str,
     status: Optional[str] = "completed",
     note: Optional[str] = None,
+    extra_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Archive an active message/thread as completed or rejected without replying.
 
@@ -5340,6 +5381,7 @@ def _close_core(
         status=resolved_status,
         reason=cleaned_note if resolved_status == "rejected" else None,
         close_note=cleaned_note if resolved_status != "rejected" else None,
+        extra_meta=extra_meta,
     )
 
 
@@ -6526,7 +6568,7 @@ def claim_core(
                         )
                         _save_endorsements(home, table)
                     try:
-                        moved = _move_core(home, msg_id, "processing")
+                        moved = _move_core(home, msg_id, "processing", picked_up_by="claim")
                     except AmailError:
                         if not recovering:
                             rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
@@ -6741,6 +6783,87 @@ def cmd_pending(args: argparse.Namespace) -> int:
     return 0
 
 
+def _clock(dt: datetime.datetime) -> str:
+    return dt.astimezone(now_local().tzinfo).strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+def reply_timeline(home: Path, parent_id: str, replied_dt: datetime.datetime) -> Optional[List[str]]:
+    """The hand-offs a-mail itself saw between a request and this reply, for the reply's Coda.
+
+    Only bus events are timed: the request's write, its pick-up (claim, invoke or a manual move
+    to processing/), an a-mail subagent run on it, and this reply's write. What happens inside
+    a harness (waking the session, model turns, the harness's own sub-agents) is not visible
+    here and is left out rather than estimated."""
+    try:
+        _, p_path, p_meta, _ = find_message(home, parent_id)
+    except AmailError:
+        return None
+    events: List[Tuple[datetime.datetime, str]] = []
+    sent = parse_iso_or_none(p_meta.get("sent_at"))
+    if sent is not None:
+        label = "request sent"
+        try:
+            _, _, f_node = parse_address(str(p_meta.get("from") or ""), field="from")
+        except AmailError:
+            f_node = None
+        if f_node and f_node != get_local_node(load_config(home)):
+            label += f" (clock of {f_node})"
+        events.append((sent, label))
+    picked = parse_iso_or_none(p_meta.get("picked_up_at"))
+    if picked is not None:
+        events.append((picked, f"picked up by {p_meta.get('picked_up_by') or 'move'}"))
+    job = _load_invocation_job(home, parent_id)
+    if job is not None:
+        for key, label in (("started_ts", "a-mail subagent started"), ("finished_ts", "a-mail subagent finished")):
+            ts = job.get(key)
+            if isinstance(ts, (int, float)) and ts > 0:
+                events.append((datetime.datetime.fromtimestamp(float(ts)).astimezone(), label))
+    events.append((replied_dt, "reply written"))
+    if len(events) < 2:
+        return None
+    events.sort(key=lambda item: item[0])
+    rows: List[str] = []
+    prev: Optional[datetime.datetime] = None
+    for when, label in events:
+        gap = f" (+{(when - prev).total_seconds():.3f} s)" if prev is not None else ""
+        rows.append(f"`{_clock(when)}` {label}{gap}")
+        prev = when
+    rows.append(f"total: {(events[-1][0] - events[0][0]).total_seconds():.3f} s")
+    return rows
+
+
+def loop_latency(home: Path, hit: Dict[str, Any], woke_dt: datetime.datetime) -> Optional[Dict[str, Any]]:
+    """The whole request-to-reply loop as the asker sees it when its wait wakes: the request's
+    write, its pick-up, the reply's write and this wake, each to the millisecond."""
+    reply = hit.get("reply") or {}
+    try:
+        _, _, t_meta, _ = find_message(home, str(hit.get("target_id") or ""))
+        _, _, r_meta, _ = find_message(home, str(reply.get("id") or ""))
+    except AmailError:
+        return None
+    sent = parse_iso_or_none(t_meta.get("sent_at"))
+    picked = parse_iso_or_none(t_meta.get("picked_up_at"))
+    replied = parse_iso_or_none(r_meta.get("sent_at"))
+    out: Dict[str, Any] = {"woke_at": format_iso_ms(woke_dt)}
+    if sent is not None:
+        out["sent_at"] = format_iso_ms(sent)
+    if picked is not None:
+        out["picked_up_at"] = format_iso_ms(picked)
+        out["picked_up_by"] = t_meta.get("picked_up_by") or "move"
+    if replied is not None:
+        out["replied_at"] = format_iso_ms(replied)
+    secs = lambda a, b: round((b - a).total_seconds(), 3)
+    if sent is not None and picked is not None:
+        out["sent_to_pickup_s"] = secs(sent, picked)
+    if picked is not None and replied is not None:
+        out["pickup_to_reply_s"] = secs(picked, replied)
+    if replied is not None:
+        out["reply_to_wake_s"] = secs(replied, woke_dt)
+    if sent is not None:
+        out["total_s"] = secs(sent, woke_dt)
+    return out
+
+
 def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]) -> Dict[str, Any]:
     """Close the loop a session opened when it asked for a reply and waited for it.
 
@@ -6766,7 +6889,12 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
         return hit
     try:
         _, _, _, body = find_message(home, str(reply["id"]))
-        moved = _close_core(home, str(reply["id"]), note="Read by the sender's reply wait.")
+        moved = _close_core(
+            home,
+            str(reply["id"]),
+            note="Read by the sender's reply wait.",
+            extra_meta={"read_at": format_iso_ms(now_local())},
+        )
     except AmailError:
         return hit
     reply = dict(reply)
@@ -6789,9 +6917,14 @@ def cmd_wait(args: argparse.Namespace) -> int:
         timeout_s=float(args.timeout),
         interval_s=float(args.interval),
     )
+    woke_dt = now_local()
     if not getattr(args, "keep_reply", False):
         waiter = getattr(args, "agent", None) or detect_session_identity(home).get("address")
         hit = archive_awaited_reply(home, hit, str(waiter) if waiter else None)
+    if hit.get("event") == "replied":
+        latency = loop_latency(home, hit, woke_dt)
+        if latency:
+            hit["latency"] = latency
     if args.json:
         print(json.dumps(hit, indent=2))
         return code
@@ -6811,6 +6944,16 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 f"\"{rep['subject']}\" (archived: the reply you asked for)"
             )
             print(wrap_untrusted_body(str(rep.get("body") or "")))
+        lat = hit.get("latency") or {}
+        if "total_s" in lat:
+            parts = [f"total {lat['total_s']:.3f} s"]
+            if "sent_to_pickup_s" in lat:
+                parts.append(f"pick-up ({lat.get('picked_up_by')}) {lat['sent_to_pickup_s']:.3f} s")
+            if "pickup_to_reply_s" in lat:
+                parts.append(f"to reply {lat['pickup_to_reply_s']:.3f} s")
+            if "reply_to_wake_s" in lat:
+                parts.append(f"reply to wake {lat['reply_to_wake_s']:.3f} s")
+            print("Latency: " + " · ".join(parts))
         else:
             print(
                 f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "

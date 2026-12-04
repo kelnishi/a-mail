@@ -174,6 +174,12 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
      `--tokens-out`, `--tokens-cached`, `--tokens-reasoning`, `--tokens-total`,
      `--cost`, `--context-usage`, `--quota`). Leave unavailable flags omitted
      so `amail send` honestly records `unavailable (not reported by harness)`.
+   - **Timing is measured, not reported.** A reply's Coda gets a **Timeline**
+     that a-mail fills in from the bus: when the request was sent, when it was
+     picked up (claim, invoke or a move to `processing/`), any a-mail subagent
+     run on it, and when the reply was written, each to the millisecond. Take
+     no timestamps yourself for it. The asker's `amail wait` / `amail_wait`
+     returns the whole loop as `latency`, including when it woke.
 7. **Hand-Delivered Bus Discipline (No Chatter, No Blocking)**:
    - **Every a-mail is hand-delivered by the user.** Treat sending a message
      like asking the human to walk a letter over to another session and trigger

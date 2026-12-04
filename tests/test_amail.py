@@ -1062,6 +1062,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual([h["from"] for h in hit["held"]], ["codex/other"])
         self.assertTrue(forged.exists())
         self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 1)
+        self.assertEqual(self._read_meta(sent["id"])["picked_up_by"], "claim")
 
         # The claimed request is answered to its sender only, not its reply_to, and carries no ticket.
         elsewhere = self.run_amail(
@@ -1398,6 +1399,57 @@ class TestAmailCLI(unittest.TestCase):
             hit = wait(msg)
             self.assertNotIn("body", hit["reply"])
             self.assertIn(rid, self._as(me, "check", me).stdout)
+
+    def test_timing_is_measured_on_the_bus_and_reported_in_coda_and_wait(self) -> None:
+        self.run_amail("init")
+        me, peer = "cli.claude/a-mail", "desktop.claude/a-mail-endorse"
+        iso_ms = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$")
+
+        def ask(subject: str) -> dict:
+            return json.loads(self._as(me, "send", "--to", peer, "--subject", subject, "--body", "x", "--rsvp", "yes", "--json").stdout)
+
+        # A manual move into processing/ is the pick-up; the reply's Coda times each hand-off.
+        req = ask("Timed request")
+        meta = self._read_meta(req["id"])
+        self.assertRegex(meta["sent_at"], iso_ms)
+        self.assertNotIn("picked_up_at", meta)
+        self.run_amail("move", req["id"], "processing")
+        meta = self._read_meta(req["id"])
+        self.assertRegex(meta["picked_up_at"], iso_ms)
+        self.assertEqual(meta["picked_up_by"], "move")
+        rep = json.loads(self._as(peer, "reply", req["id"], "--rsvp", "no", "--body", "done", "--json").stdout)
+        reply_text = self.run_amail("read", rep["reply"]["id"]).stdout
+        self.assertIn("**Timeline** (measured by a-mail):", reply_text)
+        timeline = reply_text.split("**Timeline**", 1)[1]
+        for label in ("request sent", "picked up by move (+", "reply written (+", "total: "):
+            self.assertIn(label, timeline)
+        self.assertLess(timeline.index("request sent"), timeline.index("picked up by move"))
+        self.assertLess(timeline.index("picked up by move"), timeline.index("reply written"))
+
+        # The asker's wait reports the whole loop and stamps read_at on the archived reply.
+        hit = json.loads(self._as(me, "wait", req["id"], "--timeout", "0", "--json").stdout)
+        lat = hit["latency"]
+        for key in ("sent_at", "picked_up_at", "replied_at", "woke_at"):
+            self.assertRegex(lat[key], iso_ms)
+        self.assertEqual(lat["picked_up_by"], "move")
+        for key in ("sent_to_pickup_s", "pickup_to_reply_s", "reply_to_wake_s", "total_s"):
+            self.assertGreaterEqual(lat[key], 0)
+        self.assertAlmostEqual(
+            lat["total_s"], lat["sent_to_pickup_s"] + lat["pickup_to_reply_s"] + lat["reply_to_wake_s"], delta=0.003
+        )
+        self.assertRegex(self._read_meta(rep["reply"]["id"])["read_at"], iso_ms)
+        self.assertIn("Latency: total ", self._as(me, "wait", req["id"], "--timeout", "0").stdout)
+
+        # A reply to a request still in the inbox (never picked up) times what it has.
+        req2 = ask("Unmoved")
+        rep2 = json.loads(self._as(peer, "reply", req2["id"], "--rsvp", "no", "--body", "ok", "--json").stdout)
+        t2 = self.run_amail("read", rep2["reply"]["id"]).stdout.split("**Timeline**", 1)[1]
+        self.assertNotIn("picked up", t2)
+        self.assertIn("reply written (+", t2)
+
+    def _read_meta(self, msg_id: str) -> dict:
+        out = json.loads(self.run_amail("read", msg_id, "--json").stdout)
+        return out.get("frontmatter") or out.get("meta") or out
 
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
