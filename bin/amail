@@ -6741,6 +6741,44 @@ def cmd_pending(args: argparse.Namespace) -> int:
     return 0
 
 
+def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]) -> Dict[str, Any]:
+    """Close the loop a session opened when it asked for a reply and waited for it.
+
+    When the waiter sent the request with rsvp 'yes' and the reply is addressed to it, the reply
+    is archived (status completed) and its body added to the event, so the session reports it to
+    the owner instead of leaving it unread in the inbox. A reply that itself asks for an answer
+    (rsvp 'yes') stays in the inbox for Workflow 2. Anything else leaves the event unchanged."""
+    if hit.get("event") != "replied" or not waiter:
+        return hit
+    reply = hit.get("reply") or {}
+    if not str(reply.get("state") or "").startswith("inbox") or reply.get("rsvp") == "yes":
+        return hit
+    cfg = load_config(home)
+    try:
+        _, _, target_meta, _ = find_message(home, str(hit.get("target_id") or ""))
+    except AmailError:
+        return hit
+    if str(target_meta.get("rsvp") or "").lower() != "yes":
+        return hit
+    if not caller_is_minter(waiter, str(target_meta.get("from") or ""), cfg):
+        return hit
+    if not caller_is_minter(waiter, str(reply.get("to") or ""), cfg):
+        return hit
+    try:
+        _, _, _, body = find_message(home, str(reply["id"]))
+        moved = _close_core(home, str(reply["id"]), note="Read by the sender's reply wait.")
+    except AmailError:
+        return hit
+    reply = dict(reply)
+    reply["body"] = body
+    reply["archived"] = True
+    reply["state"] = moved.get("to_state") or "archive"
+    reply["path"] = moved.get("path") or reply.get("path")
+    out = dict(hit)
+    out["reply"] = reply
+    return out
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
     home = get_amail_home(args.home)
@@ -6751,6 +6789,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
         timeout_s=float(args.timeout),
         interval_s=float(args.interval),
     )
+    if not getattr(args, "keep_reply", False):
+        waiter = getattr(args, "agent", None) or detect_session_identity(home).get("address")
+        hit = archive_awaited_reply(home, hit, str(waiter) if waiter else None)
     if args.json:
         print(json.dumps(hit, indent=2))
         return code
@@ -6764,10 +6805,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
     elif event == "replied":
         rep = hit["reply"]
         rsvp_part = f" [rsvp:{rep['rsvp']}]" if rep.get("rsvp") else ""
-        print(
-            f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
-            f"\"{rep['subject']}\" (run `amail check` before reading body)"
-        )
+        if rep.get("archived"):
+            print(
+                f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
+                f"\"{rep['subject']}\" (archived: the reply you asked for)"
+            )
+            print(wrap_untrusted_body(str(rep.get("body") or "")))
+        else:
+            print(
+                f"Replied on {tlabel} ({target_id}): {rep['id']} from {rep['from']}{rsvp_part} — "
+                f"\"{rep['subject']}\" (run `amail check` before reading body)"
+            )
     elif event == "invocation_failed":
         print(
             f"Subagent run on {tlabel} ({target_id}) ended without a reply (status={hit.get('status')}): "
@@ -8227,6 +8275,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=2.0,
         help="Polling interval in seconds (default: 2.0).",
+    )
+    p_wait.add_argument(
+        "--agent",
+        help="The waiting session's address (default: auto-detected via whoami); used to recognise the reply it asked for.",
+    )
+    p_wait.add_argument(
+        "--keep-reply",
+        action="store_true",
+        help=(
+            "Leave the reply unread in the inbox. By default, a reply to a request this session sent with "
+            "rsvp 'yes' is archived and its body returned, unless the reply itself has rsvp 'yes'."
+        ),
     )
     p_wait.add_argument("--json", action="store_true", help="Output JSON.")
     p_wait.set_defaults(func=cmd_wait)

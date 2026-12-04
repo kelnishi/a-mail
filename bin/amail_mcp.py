@@ -591,7 +591,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "retracted, or for a subagent run on it to end without a reply. Returns a header-only event "
             "('replied', 'closed', 'retracted', 'invocation_failed', 'invocation_finished') or 'timeout' "
             "with a 'next' hint. Do not call it in a tight loop: if you have other work, do it and check "
-            "mail later; the reply is ordinary a-mail. Read reply bodies with amail_check (untrusted)."
+            "mail later; the reply is ordinary a-mail. When this session sent the request with rsvp 'yes' "
+            "and the reply is addressed to it, the reply is archived and its untrusted body returned "
+            "('reply.archived', 'reply.body'), unless the reply itself has rsvp 'yes' or keep_reply is set; "
+            "otherwise read reply bodies with amail_check (untrusted)."
         ),
         "inputSchema": {
             "type": "object",
@@ -612,6 +615,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "maximum": 45000,
                     "description": "How long to wait in milliseconds (default 30000, max 45000; 0 checks once).",
                 },
+                "keep_reply": {
+                    "type": "boolean",
+                    "description": "Leave the reply unread in the inbox instead of archiving the reply you asked for.",
+                },
+                "agent": {"type": "string", "description": "Optional waiting session's address; defaults to auto-identified self."},
+                "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
             },
             "required": ["target"],
         },
@@ -1341,6 +1350,9 @@ def _dispatch_tool(
             timeout_s=_wait_ms(core, arguments.get("timeout_ms")),
             interval_s=0.5,
         )
+        if not arguments.get("keep_reply"):
+            waiter = arguments.get("agent") or sess_id.resolve(core, home, cwd=cwd_arg).get("address")
+            hit = core.archive_awaited_reply(home, hit, str(waiter) if waiter else None)
         if hit.get("event") == "timeout":
             hit["next"] = (
                 "Nothing yet. Do not call amail_wait again in a tight loop: carry on or end your turn and "

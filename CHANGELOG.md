@@ -15,6 +15,7 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, `ticket` and `spend_code` on `amail_send`, and `spend_codes` on `amail_endorse`.
 - `amail expect` is an alias of `amail endorse`. In a session, the owner says a request is coming in plain words or with `/a-mail expect <who> <what>` (alias `/a-mail endorse`); the agent fills in who, what, how many and until when (defaults: this session's project, the owner's words verbatim, 1 request, 2 hours), confirms it in one question, and stops waiting when asked.
 - `amail pending` and the MCP tool `amail_pending` show what a session is waiting on, read from the bus: endorsements it minted that are open, subagent runs on mail it sent that are running, and requests it sent with `rsvp: yes` that are neither closed nor answered. `SKILL.md` answers "Are you waiting on any mail?" and "Is there any outstanding mail?" with it.
+- `amail wait` / `amail_wait` archive the reply a session asked for: when the waiting session sent the request with `rsvp: yes` and the reply is addressed to it, the reply is archived as completed and its untrusted body returned (`reply.archived`, `reply.body`). A reply with `rsvp: yes` of its own stays in the inbox, and `--keep-reply` (`keep_reply`) leaves any reply there. Other waiters still get a header-only event.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

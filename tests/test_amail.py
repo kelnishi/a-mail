@@ -1354,6 +1354,51 @@ class TestAmailCLI(unittest.TestCase):
         # Another UI's session in the same project sees none of it.
         self.assertIn("is not waiting on any mail", self._as("desktop.claude/a-mail", "pending").stdout)
 
+    def test_wait_archives_the_reply_its_sender_asked_for(self) -> None:
+        self.run_amail("init")
+        me, peer = "cli.claude/a-mail", "desktop.claude/a-mail-endorse"
+
+        def ask(subject: str, rsvp: str = "yes") -> dict:
+            return json.loads(self._as(
+                me, "send", "--to", peer, "--subject", subject, "--body", "x", "--rsvp", rsvp, "--json"
+            ).stdout)
+
+        def answer(msg: dict, rsvp: str = "no") -> str:
+            out = json.loads(self._as(peer, "reply", msg["id"], "--rsvp", rsvp, "--body", "POEM_BODY", "--json").stdout)
+            return out["reply"]["id"]
+
+        def wait(msg: dict, *extra: str, who: str = me) -> dict:
+            return json.loads(self._as(who, "wait", msg["id"], "--timeout", "0", "--json", *extra).stdout)
+
+        # The sender asked for a reply and waited: the reply is archived and its body returned.
+        asked = ask("Write a poem")
+        reply_id = answer(asked)
+        hit = wait(asked)
+        self.assertTrue(hit["reply"]["archived"])
+        self.assertEqual(hit["reply"]["body"].strip().splitlines()[0], "POEM_BODY")
+        self.assertTrue(hit["reply"]["state"].startswith("archive/"))
+        self.assertNotIn(reply_id, self._as(me, "check", me).stdout)
+        text = self._as(me, "wait", asked["id"], "--timeout", "0", expect_ok=False)
+        self.assertNotIn("archived", text.stdout)  # already archived: header-only, nothing to move again
+
+        # Another session waiting on the thread gets the header only and moves nothing.
+        other = ask("Second poem")
+        other_reply = answer(other)
+        hit = wait(other, who="desktop.claude/elsewhere")
+        self.assertNotIn("body", hit["reply"])
+        self.assertTrue(hit["reply"]["state"].startswith("inbox"))
+        # --keep-reply leaves it unread for the sender too.
+        hit = wait(other, "--keep-reply")
+        self.assertNotIn("body", hit["reply"])
+        self.assertIn(other_reply, self._as(me, "check", me).stdout)
+
+        # No reply was asked for (rsvp optional), or the reply asks one back: it stays in the inbox.
+        for msg, reply_rsvp in ((ask("Maybe", rsvp="optional"), "no"), (ask("Question back"), "yes")):
+            rid = answer(msg, rsvp=reply_rsvp)
+            hit = wait(msg)
+            self.assertNotIn("body", hit["reply"])
+            self.assertIn(rid, self._as(me, "check", me).stdout)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
