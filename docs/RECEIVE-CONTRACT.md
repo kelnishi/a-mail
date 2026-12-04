@@ -51,7 +51,7 @@ Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models trav
 
 ## Duplicates
 
-Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`.
+Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`. With `--via`, the existing copy must carry the same provenance: an `id` already taken by a local message or by another transport's message exits `1`, because it is a different message rather than a retry. `receive` records provenance before it writes the message, so a retry after a failed write finds it.
 
 ## Size Limit
 

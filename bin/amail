@@ -1132,6 +1132,45 @@ def _load_state_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
+# A state-table lock older than this belongs to a process that died holding it.
+STATE_LOCK_STALE_SECONDS = 30
+STATE_LOCK_WAIT_SECONDS = 10
+
+
+class _StateTableLock:
+    """Serialize read-modify-write of a state/*.json table across processes, with an exclusively
+    created <table>.lock file (stdlib only, so it works on Windows too). Two carriers or gateways
+    writing the table at once would otherwise lose one of the entries."""
+
+    def __init__(self, table_path: Path) -> None:
+        self.path = table_path.with_name(table_path.name + ".lock")
+
+    def __enter__(self) -> "_StateTableLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.time() + STATE_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > STATE_LOCK_STALE_SECONDS:
+                        self.path.unlink()
+                        continue
+                except FileNotFoundError:
+                    continue
+                if time.time() > deadline:
+                    raise AmailTemporaryError(f"Timed out waiting for {self.path}; retry in a moment.")
+                time.sleep(0.02)
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def load_origins(home: Path) -> Dict[str, Dict[str, Any]]:
     return _load_state_json(home / "state" / "origins.json")
 
@@ -1149,12 +1188,13 @@ def get_message_via(home: Path, msg_id: Any, origins: Optional[Dict[str, Dict[st
 
 def record_message_via(home: Path, msg_id: str, via: str) -> None:
     origins_path = home / "state" / "origins.json"
-    table = load_origins(home)
-    table[msg_id] = {
-        "via": via,
-        "received_at": format_iso_timestamp(now_local()),
-    }
-    atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
+    with _StateTableLock(origins_path):
+        table = load_origins(home)
+        table[msg_id] = {
+            "via": via,
+            "received_at": format_iso_timestamp(now_local()),
+        }
+        atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
 
 
 def load_undeliverable(home: Path) -> Dict[str, Dict[str, Any]]:
@@ -1169,6 +1209,13 @@ def record_undeliverable(
     archived_path: Path,
 ) -> None:
     path = home / "state" / "undeliverable.json"
+    with _StateTableLock(path):
+        _record_undeliverable_locked(home, path, msg_id, meta, reason, archived_path)
+
+
+def _record_undeliverable_locked(
+    home: Path, path: Path, msg_id: str, meta: Dict[str, Any], reason: Optional[str], archived_path: Path
+) -> None:
     table = load_undeliverable(home)
     table[msg_id] = {
         "id": msg_id,
@@ -1221,7 +1268,14 @@ def get_undeliverable_for_sender(
             entry["acknowledged"] = True
             changed = True
     if acknowledge and changed:
-        atomic_write_text(home / "state" / "undeliverable.json", json.dumps(table, indent=2) + "\n")
+        path = home / "state" / "undeliverable.json"
+        acked = {str(r.get("id") or "") for r in matched}
+        with _StateTableLock(path):
+            fresh = load_undeliverable(home)
+            for msg_id, entry in fresh.items():
+                if isinstance(entry, dict) and msg_id in acked:
+                    entry["acknowledged"] = True
+            atomic_write_text(path, json.dumps(fresh, indent=2) + "\n")
     matched.sort(key=lambda r: str(r.get("recorded_at") or ""))
     return matched
 
@@ -4237,17 +4291,18 @@ def deliver_inbound(
             f"Register it via 'amail agents add {to_harness}' or pass --allow-unregistered."
         )
 
-    # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate).
+    # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate). Provenance is
+    # recorded before the message is written, so an existing message with this id and other
+    # provenance (or none) is a different message, not an earlier delivery of this one.
     id_matches = find_messages_by_id(home, msg_id)
     if id_matches:
         existing_state, existing_path = id_matches[0]
-        # A delivery whose provenance write failed is retried as a duplicate; record the
-        # missing provenance then, so gateway mail never reads as local mail.
-        if via and get_message_via(home, msg_id) is None:
-            try:
-                record_message_via(home, msg_id, via)
-            except OSError as exc:
-                raise AmailTemporaryError(f"Failed to record provenance for {msg_id}: {exc}") from exc
+        existing_via = get_message_via(home, msg_id)
+        if via and existing_via != via:
+            raise AmailError(
+                f"Inbound message id {msg_id!r} already belongs to a message on this bus that did not "
+                f"arrive via {via!r}."
+            )
         return {
             "id": msg_id,
             "duplicate": True,
@@ -4281,9 +4336,9 @@ def deliver_inbound(
         target = inbox_dir / f"{stem}_{suffix}.md"
 
     try:
-        atomic_write_bytes(target, raw_bytes)
         if via:
             record_message_via(home, msg_id, via)
+        atomic_write_bytes(target, raw_bytes)
     except OSError as exc:
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
     return {
@@ -4309,6 +4364,8 @@ RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RELAY_DIRECTIONS = ("inbound", "outbound", "both")
 RELAY_CARRIER_KINDS = ("agent", "process")
 RELAY_ADAPTER_TIMEOUT = 30
+# A relay message's id names a claim file and is matched exactly across the bus, so it is a plain token.
+RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
 BUILTIN_RELAYS_DIR = Path(__file__).resolve().parent.parent / "relays"
@@ -4349,6 +4406,10 @@ def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
     default_enabled = raw.get("default_enabled", False)
     if not isinstance(default_enabled, bool):
         raise ValueError("default_enabled must be true or false")
+    # A user relay's carrier instructions are steps every agent follows, so the user turns it on
+    # (relays.<name>.enabled true); its manifest cannot.
+    if source != "builtin":
+        default_enabled = False
     prompt = raw.get("install_prompt") or []
     if isinstance(prompt, str):
         prompt = [prompt]
@@ -4361,6 +4422,9 @@ def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
         command = adapter.get("command") if isinstance(adapter, dict) else None
         if not isinstance(command, list) or not command or not all(isinstance(p, str) and p for p in command):
             raise ValueError("adapter.command must be a non-empty list of strings")
+        for part in command:
+            if part != "{python}" and (os.path.isabs(part) or ".." in Path(part).parts or part.startswith("~")):
+                raise ValueError(f"adapter.command part {part!r} must not leave the relay directory")
         adapter_command = command
 
     carrier = raw.get("carrier") or {}
@@ -4402,6 +4466,10 @@ def discover_relays(home: Path) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[st
     Only manifests are read; no relay code runs. A user relay may not take a built-in's name."""
     relays: Dict[str, Dict[str, Any]] = {}
     problems: List[Dict[str, str]] = []
+    try:
+        local_node: Optional[str] = get_local_node(load_config(home))
+    except AmailError:
+        local_node = None
     for source, base in (("builtin", BUILTIN_RELAYS_DIR), ("user", home / "relays")):
         try:
             entries = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
@@ -4416,9 +4484,20 @@ def discover_relays(home: Path) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[st
                 )
                 continue
             try:
-                relays[relay_dir.name] = load_relay_manifest(relay_dir, source)
+                relay = load_relay_manifest(relay_dir, source)
             except (OSError, ValueError, AmailError) as exc:
                 problems.append({"relay": relay_dir.name, "source": source, "problem": str(exc)})
+                continue
+            if local_node is not None and local_node in relay["nodes"]:
+                problems.append(
+                    {
+                        "relay": relay_dir.name,
+                        "source": source,
+                        "problem": f"it claims @{local_node}, this machine's node",
+                    }
+                )
+                continue
+            relays[relay_dir.name] = relay
     return relays, problems
 
 
@@ -4574,9 +4653,13 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
         value = meta.get(name)
         return "" if value is None else str(value).strip()
 
-    msg_id = field("id")
-    if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
-        raise AmailError(f"The {label} message has an invalid or missing 'id': {msg_id!r}")
+    raw_id = "" if meta.get("id") is None else str(meta.get("id"))
+    if not RELAY_ID_RE.match(raw_id):
+        raise AmailError(
+            f"The {label} message has an invalid or missing 'id' {raw_id!r}: use 1-128 letters, digits, "
+            "'.', '_' or '-', starting with a letter or digit."
+        )
+    msg_id = raw_id
 
     to_raw = field("to")
     if not to_raw:
@@ -4597,9 +4680,15 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
     if not from_raw:
         raise AmailError(f"The {label} message is missing 'from'.")
     _, _, from_node = parse_address(from_raw, field="from")
+    allowed = ", ".join(f"@{n}" for n in relay["nodes"])
     if from_node not in relay["nodes"]:
-        allowed = ", ".join(f"@{n}" for n in relay["nodes"])
         raise AmailError(f"Relay 'from' {from_raw!r} must be a sender on {allowed}.")
+    # A reply goes to reply_to when present, so it may not point anywhere the sender could not.
+    reply_raw = field("reply_to")
+    if reply_raw:
+        _, _, reply_node = parse_address(reply_raw, field="reply_to")
+        if reply_node not in relay["nodes"]:
+            raise AmailError(f"Relay 'reply_to' {reply_raw!r} must be an address on {allowed}.")
 
     newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
     added: List[str] = []
@@ -4644,26 +4733,11 @@ def _claim_relay_post(home: Path, msg_id: str) -> Optional[Path]:
     return None
 
 
-def cmd_post(args: argparse.Namespace) -> int:
-    """File one message from a relay into the local bus, as gateway mail."""
-    home = get_amail_home(args.home)
-    cfg = load_config(home)
-    relays, _ = discover_relays(home)
-    relay = relays.get(args.via)
-    if relay is None:
-        known = ", ".join(sorted(relays)) or "none"
-        raise AmailError(f"Unknown relay {args.via!r}. Installed relays: {known} (amail relays).")
-    if relay["direction"] == "outbound":
-        raise AmailError(f"The {relay['display_name']} carries mail outbound only.")
-    if not relay_enabled(cfg, relay):
-        raise AmailError(
-            f"The {relay['display_name']} is off (amail config set relays.{relay['name']}.enabled true)."
-        )
-
-    body_bytes = read_bounded_bytes(args.file, "Relay input")
-    params = dict(_split_pairs(args.param, "--param"))
+def _relay_attachments(items: List[Tuple[str, str]]) -> List[Dict[str, str]]:
     attachments: List[Dict[str, str]] = []
-    for name, path_text in _split_pairs(args.attachment, "--attachment"):
+    for name, path_text in items:
+        if not name or any(ord(ch) < 32 for ch in name):
+            raise AmailError(f"Invalid attachment name {name!r}.")
         path = Path(path_text).expanduser()
         try:
             size = path.stat().st_size
@@ -4676,6 +4750,60 @@ def cmd_post(args: argparse.Namespace) -> int:
                 f"Attachment {name!r} exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
             )
         attachments.append({"name": name, "path": str(path.resolve())})
+    return attachments
+
+
+def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[str, str]]]:
+    """Read a post request: {"params": {name: value}, "body": text, "attachments": [{"name", "path"}]}.
+    Carriers pass draft text this way (a file or MCP arguments), so none of it reaches a shell."""
+    if not isinstance(data, dict):
+        raise AmailError("A relay request must be a JSON object.")
+    unknown = set(data) - {"params", "body", "attachments"}
+    if unknown:
+        raise AmailError(f"Unknown relay request field(s): {', '.join(sorted(unknown))}.")
+    params_raw = data.get("params") or {}
+    if not isinstance(params_raw, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) for k, v in params_raw.items()
+    ):
+        raise AmailError("Relay request 'params' must map names to strings.")
+    body = data.get("body", "")
+    if not isinstance(body, str):
+        raise AmailError("Relay request 'body' must be a string.")
+    body_bytes = body.encode("utf-8")
+    if len(body_bytes) > MAX_MESSAGE_BYTES:
+        raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
+    items: List[Tuple[str, str]] = []
+    for entry in data.get("attachments") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(entry.get("path"), str):
+            raise AmailError("Each relay request attachment needs a string 'name' and 'path'.")
+        items.append((entry["name"], entry["path"]))
+    return dict(params_raw), body_bytes, items
+
+
+def post_relay_message(
+    home: Path,
+    relay_name: str,
+    params: Dict[str, str],
+    body_bytes: bytes,
+    attachment_items: List[Tuple[str, str]],
+) -> Dict[str, Any]:
+    """File one message from a relay into the local bus, as gateway mail. Shared by `amail post`
+    and the MCP tool `amail_post`."""
+    cfg = load_config(home)
+    relays, _ = discover_relays(home)
+    relay = relays.get(relay_name)
+    if relay is None:
+        known = ", ".join(sorted(relays)) or "none"
+        raise AmailError(f"Unknown relay {relay_name!r}. Installed relays: {known} (amail relays).")
+    if relay["direction"] == "outbound":
+        raise AmailError(f"The {relay['display_name']} carries mail outbound only.")
+    if not relay_enabled(cfg, relay):
+        raise AmailError(
+            f"The {relay['display_name']} is off (amail config set relays.{relay['name']}.enabled true)."
+        )
+    if len(body_bytes) > MAX_MESSAGE_BYTES:
+        raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
+    attachments = _relay_attachments(attachment_items)
 
     if relay["adapter_command"]:
         try:
@@ -4709,7 +4837,7 @@ def cmd_post(args: argparse.Namespace) -> int:
             f"Another carrier is posting {msg_id}; keep the source and retry on the next check."
         )
     try:
-        result = deliver_inbound(
+        return deliver_inbound(
             home,
             cfg,
             raw_bytes,
@@ -4724,13 +4852,33 @@ def cmd_post(args: argparse.Namespace) -> int:
                 marker.unlink()
             except OSError:
                 pass
+
+
+def cmd_post(args: argparse.Namespace) -> int:
+    """File one message from a relay into the local bus, as gateway mail."""
+    home = get_amail_home(args.home)
+    if args.request:
+        if args.file or args.param or args.attachment:
+            raise AmailError("--request carries the whole input; do not combine it with --file, --param or --attachment.")
+        request_bytes = read_bounded_bytes(args.request, "Relay request")
+        try:
+            request = json.loads(request_bytes.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AmailError(f"The relay request is not valid JSON: {exc}") from exc
+        params, body_bytes, items = parse_relay_request(request)
+    else:
+        if not args.file:
+            raise AmailError("Give the relay's input with --file <path|-> or --request <json-file>.")
+        body_bytes = read_bounded_bytes(args.file, "Relay input")
+        params = dict(_split_pairs(args.param, "--param"))
+        items = _split_pairs(args.attachment, "--attachment")
+    result = post_relay_message(home, args.via, params, body_bytes, items)
     print_inbound_result(result, args.json)
     return 0
 
 
-def cmd_relays(args: argparse.Namespace) -> int:
-    """List the relays a-mail knows: built-in ones and the user's, with their state."""
-    home = get_amail_home(args.home)
+def list_relays(home: Path) -> Dict[str, Any]:
+    """The relays a-mail knows, with their state, and any manifest it skipped."""
     cfg = load_config(home)
     relays, problems = discover_relays(home)
     rows = []
@@ -4740,8 +4888,16 @@ def cmd_relays(args: argparse.Namespace) -> int:
         row["has_adapter"] = relay["adapter_command"] is not None
         row["install_prompt"] = relay["install_prompt"]
         rows.append(row)
+    return {"relays": rows, "problems": problems}
+
+
+def cmd_relays(args: argparse.Namespace) -> int:
+    """List the relays a-mail knows: built-in ones and the user's, with their state."""
+    home = get_amail_home(args.home)
+    listing = list_relays(home)
+    rows, problems = listing["relays"], listing["problems"]
     if args.json:
-        print(json.dumps({"relays": rows, "problems": problems}, indent=2))
+        print(json.dumps(listing, indent=2))
         return 0
     if not rows:
         print("No relays installed.")
@@ -6963,8 +7119,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_post.add_argument(
         "--file",
-        required=True,
         help="The relay's input: for gmail the draft's plain-text body; a path or '-' for stdin.",
+    )
+    p_post.add_argument(
+        "--request",
+        metavar="JSON_FILE",
+        help=(
+            "The whole input as one JSON file (or '-'): {\"params\": {...}, \"body\": \"...\", "
+            "\"attachments\": [{\"name\": ..., \"path\": ...}]}. Carriers use this, so draft text never "
+            "reaches a shell."
+        ),
     )
     p_post.add_argument("--json", action="store_true", help="Output JSON.")
     p_post.set_defaults(func=cmd_post)

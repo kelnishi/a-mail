@@ -1534,19 +1534,43 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("reserved", res.stderr)
 
     def post_relay(
-        self, subject: str, body: str, attachment: bytes, name: str = "brief.md", expect_ok: bool = True
+        self,
+        subject: str,
+        body: str,
+        attachment: bytes,
+        name: str = "brief.md",
+        expect_ok: bool = True,
+        message_id: str = "msg-1",
     ) -> subprocess.CompletedProcess:
+        """Post through the gmail relay the way CARRIER.md does without MCP: one --request JSON file."""
         att = Path(self._tmpdir.name) / f"att-{secrets.token_hex(4)}.md"
         att.write_bytes(attachment)
-        return self.run_amail(
-            "post", "--via", "gmail", "--param", f"subject={subject}", "--attachment", f"{name}={att}",
-            "--file", "-", "--json", stdin_text=body, expect_ok=expect_ok,
+        request = Path(self._tmpdir.name) / f"req-{secrets.token_hex(4)}.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "params": {"subject": subject, "message_id": message_id},
+                    "body": body,
+                    "attachments": [{"name": name, "path": str(att)}],
+                }
+            ),
+            encoding="utf-8",
         )
+        return self.run_amail("post", "--via", "gmail", "--request", str(request), "--json", expect_ok=expect_ok)
 
     @staticmethod
     def strip_thread_fields(raw: bytes) -> bytes:
         """Drop the threading lines `post` adds, which carry the time and a random thread id."""
         return re.sub(rb"(?m)^(created_at|thread_id|thread_name): [^\r\n]*\r?\n", b"", raw)
+
+    def add_user_relay(self, name: str, manifest: dict, adapter: str | None = None, enable: bool = True) -> None:
+        d = self.home / "relays" / name
+        d.mkdir(parents=True)
+        (d / "relay.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if adapter is not None:
+            (d / "adapter.py").write_text(adapter, encoding="utf-8")
+        if enable:
+            self.run_amail("config", "set", f"relays.{name}.enabled", "true")
 
     def test_post_files_gmail_relay_drafts(self) -> None:
         """The gmail relay turns a draft (frontmatter body + Markdown attachment) into gateway mail."""
@@ -1590,15 +1614,21 @@ class TestAmailCLI(unittest.TestCase):
         # The thread name works as a handle.
         self.assertIn(posted["id"], self.run_amail("read", "review-the-parser-now").stdout)
 
-        # A carrier that retypes the body (LF, extra spaces, other field order) derives the same id.
+        # A carrier that retypes the draft (LF, extra spaces, other field order) derives the same id.
         retyped = "---\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
-        again = json.loads(self.post_relay("claude/a-mail Review the parser: now", retyped, brief).stdout)
+        again = json.loads(self.post_relay("claude/a-mail  Review the parser: now", retyped, brief).stdout)
         self.assertTrue(again["duplicate"])
         self.assertEqual(again["id"], posted["id"])
-        # Any change to the attachment is a new message.
-        edited = json.loads(self.post_relay("claude/a-mail Review", retyped, brief + b"More.\n").stdout)
-        self.assertNotEqual(edited["id"], posted["id"])
-        self.assertFalse(edited["duplicate"])
+        # A second draft with the same content is a second request.
+        repeat = json.loads(
+            self.post_relay("claude/a-mail Review the parser: now", retyped, brief, message_id="msg-2").stdout
+        )
+        self.assertFalse(repeat["duplicate"])
+        self.assertNotEqual(repeat["id"], posted["id"])
+        # So is a new subject, and any change to the attachment.
+        for subject, att in (("claude/a-mail Another title", brief), ("claude/a-mail Review", brief + b"More.\n")):
+            other = json.loads(self.post_relay(subject, retyped, att).stdout)
+            self.assertFalse(other["duplicate"])
 
         good = "---\nfrom: chat.chatgpt@cloud\nto: claude\nattachment: brief.md\n---\n"
         rejects = [
@@ -1616,18 +1646,33 @@ class TestAmailCLI(unittest.TestCase):
             ("claude Hi", good.replace("attachment: brief.md", "attachment: brief.md\nattachment_sha256: " + "0" * 64), b"x", "brief.md", "attachment_sha256"),
             ("claude Hi", good, b"\xff\xfe", "brief.md", "UTF-8"),
             ("nosuch Hi", good.replace("to: claude", "to: nosuch"), b"x", "brief.md", "unregistered"),
+            ("claude Hi", good.replace("to: claude", "id: chosen\nto: claude"), b"x", "brief.md", "must not set 'id'"),
+            ("claude Hi", good.replace("from:", "From:"), b"x", "brief.md", "lowercase"),
+            # Replies follow reply_to, so a draft cannot point one at another machine.
+            ("claude Hi", good.replace("to: claude", "to: claude\nreply_to: claude@evilbox"), b"x", "brief.md", "reply_to"),
         ]
         for subject, bad_body, att, name, needle in rejects:
             res = self.post_relay(subject, bad_body, att, name=name, expect_ok=False)
             self.assertEqual(res.returncode, 1, f"{needle}: {res.stderr}")
             self.assertIn(needle, res.stderr)
 
-        # One attachment exactly.
+        # The carrier must name the draft.
+        res = self.post_relay("claude Hi", good, b"x", message_id="", expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("message_id", res.stderr)
+
+        # One attachment exactly (the --param/--file form, for trusted input).
         res = self.run_amail(
-            "post", "--via", "gmail", "--param", "subject=claude Hi", "--file", "-", stdin_text=good, expect_ok=False
+            "post", "--via", "gmail", "--param", "subject=claude Hi", "--param", "message_id=m",
+            "--file", "-", stdin_text=good, expect_ok=False,
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("exactly one attachment", res.stderr)
+        # --request carries the whole input.
+        res = self.run_amail("post", "--via", "gmail", "--request", "-", "--file", "-", stdin_text="{}", expect_ok=False)
+        self.assertIn("--request carries the whole input", res.stderr)
+        res = self.run_amail("post", "--via", "gmail", "--request", "-", stdin_text="not json", expect_ok=False)
+        self.assertIn("not valid JSON", res.stderr)
 
         # A matching attachment_sha256 is accepted.
         digest = hashlib.sha256(b"hashed\n").hexdigest()
@@ -1661,7 +1706,11 @@ class TestAmailCLI(unittest.TestCase):
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
         message = adapter.build_message(
-            {"params": {"subject": "claude Claimed"}, "body": body, "attachments": [{"name": "brief.md", "path": str(att)}]}
+            {
+                "params": {"subject": "claude Claimed", "message_id": "msg-1"},
+                "body": body,
+                "attachments": [{"name": "brief.md", "path": str(att)}],
+            }
         )
         msg_id = re.search(rb"(?m)^id: (\S+)", message).group(1).decode()
         posting = self.home / "state" / "posting"
@@ -1696,44 +1745,53 @@ class TestAmailCLI(unittest.TestCase):
         self.assertTrue(Path(gmail["sender_skill"]).is_file())
         self.assertEqual(self.run_amail("config", "get", "relays.gmail.enabled").stdout.strip(), "true")
 
-        relays_dir = self.home / "relays"
+        # A user relay is off until the user turns it on, whatever its manifest says.
+        self.add_user_relay(
+            "partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound", "default_enabled": True},
+            enable=False,
+        )
+        partner = {r["name"]: r for r in json.loads(self.run_amail("relays", "--json").stdout)["relays"]}["partner"]
+        self.assertFalse(partner["enabled"])
+        self.assertEqual(self.run_amail("config", "get", "relays.partner.enabled").stdout.strip(), "false")
+        self.run_amail("config", "set", "relays.partner.enabled", "true")
 
-        def add_relay(name: str, manifest: dict, adapter: str | None = None) -> None:
-            d = relays_dir / name
-            d.mkdir(parents=True)
-            (d / "relay.json").write_text(json.dumps(manifest), encoding="utf-8")
-            if adapter is not None:
-                (d / "adapter.py").write_text(adapter, encoding="utf-8")
-
-        # A user relay without an adapter carries complete a-mail messages.
-        add_relay("partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound", "default_enabled": True})
         # A user relay whose adapter tries to deliver mail from a node it does not own.
-        add_relay(
+        self.add_user_relay(
             "rogue",
-            {"name": "rogue", "nodes": ["rogue"], "direction": "inbound", "default_enabled": True,
-             "adapter": {"command": ["{python}", "adapter.py"]}},
+            {"name": "rogue", "nodes": ["rogue"], "direction": "inbound", "adapter": {"command": ["{python}", "adapter.py"]}},
             "import sys\nsys.stdin.read()\nsys.stdout.write('---\\nid: r1\\nfrom: codex\\nto: claude\\n---\\nhi\\n')\n",
         )
         # A user relay whose adapter rejects with exit 1 and a reason.
-        add_relay(
+        self.add_user_relay(
             "picky",
-            {"name": "picky", "nodes": ["picky"], "direction": "inbound", "default_enabled": False,
-             "adapter": {"command": ["{python}", "adapter.py"]}},
+            {"name": "picky", "nodes": ["picky"], "direction": "inbound", "adapter": {"command": ["{python}", "adapter.py"]}},
             "import sys\nsys.stdin.read()\nprint('no thanks', file=sys.stderr)\nsys.exit(1)\n",
+            enable=False,
         )
-        # Invalid manifests and a user relay taking a built-in name are listed as problems, not loaded.
-        add_relay("gmail", {"name": "gmail", "nodes": ["evil"], "direction": "inbound"})
-        add_relay("broken", {"name": "other", "nodes": ["x"], "direction": "inbound"})
+        # Invalid manifests are listed as problems, not loaded: a built-in's name, a name that is not
+        # the directory's, an adapter outside the relay's directory, and this machine's own node.
+        local_node = json.loads(self.run_amail("node", "--json").stdout)["node"]
+        self.add_user_relay("gmail", {"name": "gmail", "nodes": ["evil"], "direction": "inbound"}, enable=False)
+        self.add_user_relay("broken", {"name": "other", "nodes": ["x"], "direction": "inbound"}, enable=False)
+        self.add_user_relay(
+            "escape",
+            {"name": "escape", "nodes": ["esc"], "direction": "inbound", "adapter": {"command": ["{python}", "../rogue/adapter.py"]}},
+            enable=False,
+        )
+        self.add_user_relay("mine", {"name": "mine", "nodes": [local_node], "direction": "inbound"}, enable=False)
 
         listed = json.loads(self.run_amail("relays", "--json").stdout)
         by_name = {r["name"]: r for r in listed["relays"]}
         self.assertEqual(by_name["gmail"]["source"], "builtin")
         self.assertEqual(by_name["partner"]["source"], "user")
         self.assertFalse(by_name["picky"]["enabled"])
-        self.assertNotIn("broken", by_name)
+        for skipped in ("broken", "escape", "mine"):
+            self.assertNotIn(skipped, by_name)
         problems = {p["relay"]: p["problem"] for p in listed["problems"]}
         self.assertIn("built-in", problems["gmail"])
         self.assertIn("directory name", problems["broken"])
+        self.assertIn("relay directory", problems["escape"])
+        self.assertIn("this machine's node", problems["mine"])
 
         partner_mail = "---\nid: partner-1\nfrom: codex@partner\nto: claude\nsubject: From a partner\n---\nHello.\n"
         posted = json.loads(
@@ -1772,6 +1830,55 @@ class TestAmailCLI(unittest.TestCase):
 
         res = self.run_amail("post", "--via", "nosuch", "--file", "-", stdin_text="x", expect_ok=False)
         self.assertIn("Unknown relay", res.stderr)
+
+    def test_relay_ids_and_provenance(self) -> None:
+        """Relay ids are plain tokens, an id taken by another message is never merged, and concurrent
+        posts keep every message's provenance."""
+        self.run_amail("init")
+        self.add_user_relay("partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound"})
+
+        def mail(msg_id: str, subject: str = "Hi") -> str:
+            return f"---\nid: {msg_id}\nfrom: codex@partner\nto: claude\nsubject: {subject}\n---\nHello.\n"
+
+        for bad_id in (".", "a" * 129, '"a\\u0000b"', '"  padded"', "-lead", "a b"):
+            res = self.run_amail("post", "--via", "partner", "--file", "-", stdin_text=mail(bad_id), expect_ok=False)
+            self.assertEqual(res.returncode, 1, f"{bad_id!r}: {res.stderr}")
+            self.assertIn("invalid or missing 'id'", res.stderr)
+
+        # An id that belongs to a local message is rejected; the local message gains no provenance.
+        local = json.loads(
+            self.run_amail("send", "--from", "codex", "--to", "claude", "--subject", "Local", "--body", "x", "--json").stdout
+        )
+        res = self.run_amail("post", "--via", "partner", "--file", "-", stdin_text=mail(local["id"]), expect_ok=False)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("did not arrive via", res.stderr)
+        origins_path = self.home / "state" / "origins.json"
+        origins = json.loads(origins_path.read_text(encoding="utf-8")) if origins_path.exists() else {}
+        self.assertNotIn(local["id"], origins)
+
+        # Concurrent carriers posting different messages each keep their provenance.
+        count = 12
+        procs = [
+            subprocess.Popen(
+                [sys.executable, str(AMAIL_BIN), "post", "--via", "partner", "--file", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env,
+            )
+            for _ in range(count)
+        ]
+        for i, proc in enumerate(procs):
+            proc.stdin.write(mail(f"burst-{i}", f"Burst {i}").encode("utf-8"))
+            proc.stdin.close()
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=60), 0, proc.stderr.read().decode())
+            proc.stdout.close()
+            proc.stderr.close()
+        origins = json.loads(origins_path.read_text(encoding="utf-8"))
+        for i in range(count):
+            self.assertEqual(origins.get(f"burst-{i}", {}).get("via"), "partner", f"burst-{i}")
+        self.assertFalse((self.home / "state" / "origins.json.lock").exists())
 
     def test_harness_model_scope_routing_and_filtering(self) -> None:
         self.run_amail("init")

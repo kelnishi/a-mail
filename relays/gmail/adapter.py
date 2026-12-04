@@ -5,12 +5,13 @@ The relay contract (docs/RELAYS.md): `amail post --via gmail` writes a JSON requ
 reads the message from stdout. Exit 0 delivers; exit 1 rejects, with the reason on stderr.
 
 Request fields used here:
-  params.subject   the draft's email subject: the destination address, a space, then a title
+  params.subject     the draft's email subject: the destination address, a space, then a title
+  params.message_id  the draft's Gmail message id, so each draft files once and two drafts never merge
   body             the draft's plain-text body: a frontmatter block (from, to, attachment, ...)
   attachments      exactly one {"name", "path"}: the downloaded attachment holding the message body
   max_bytes        the message size limit
 
-The message is the body's frontmatter block, with `id:` and `subject:` added when absent,
+The message is the body's frontmatter block, with `id:` added and `subject:` added when absent,
 followed by the attachment's bytes. Standard library only.
 """
 
@@ -77,15 +78,21 @@ def frontmatter(body: str) -> Tuple[List[str], Dict[str, str]]:
         if not stripped or stripped.startswith("#") or ":" not in stripped:
             continue
         key, value = stripped.split(":", 1)
-        fields[key.strip().lower()] = parse_scalar(value)
+        key = key.strip()
+        if key != key.lower():
+            raise Reject(f"The relay draft's frontmatter keys are lowercase; found {key!r}.")
+        fields[key] = parse_scalar(value)
     return block, fields
 
 
-def message_id(fields: Dict[str, str], attachment: bytes) -> str:
-    """A stable id from the fields and the attachment. The carrier retypes the body, so line
-    endings and spacing can differ between two posts of one draft; they must not change the id."""
-    canonical = sorted(f"{key}: {value.strip()}" for key, value in fields.items() if key != "id")
-    digest = hashlib.sha256("\n".join(canonical).encode("utf-8") + b"\0" + attachment).hexdigest()
+def message_id(draft_message_id: str, subject: str, fields: Dict[str, str], attachment: bytes) -> str:
+    """A stable id from the draft's Gmail message id, its subject, its fields and its attachment.
+    The carrier retypes the body, so line endings and spacing can differ between two posts of one
+    draft; they must not change the id. Two drafts with the same content are two requests, and the
+    Gmail message id keeps them apart."""
+    canonical = sorted(f"{key}: {value.strip()}" for key, value in fields.items())
+    head = [f"message_id: {draft_message_id}", f"subject: {subject}", *canonical]
+    digest = hashlib.sha256("\n".join(head).encode("utf-8") + b"\0" + attachment).hexdigest()
     return f"gmail-{digest[:16]}"
 
 
@@ -100,13 +107,20 @@ def build_message(request: Dict[str, Any]) -> bytes:
     with open(attachments[0]["path"], "rb") as fh:
         attachment = fh.read(max_bytes + 1)
 
+    draft_message_id = str(params.get("message_id") or "").strip()
+    if not draft_message_id:
+        raise Reject("The carrier must pass the draft's Gmail message id as the message_id parameter.")
+
     block, fields = frontmatter(str(request.get("body") or ""))
+    if "id" in fields:
+        raise Reject("The relay draft's frontmatter must not set 'id'; the relay derives it.")
     for required in ("from", "to", "attachment"):
         if not fields.get(required, "").strip():
             raise Reject(f"The relay draft's frontmatter is missing '{required}'.")
     to = fields["to"].strip()
 
-    subject_parts = str(params.get("subject") or "").strip().split(None, 1)
+    subject = " ".join(str(params.get("subject") or "").split())
+    subject_parts = subject.split(None, 1)
     if not subject_parts:
         raise Reject("The relay draft's subject is empty; it must start with the destination address.")
     if subject_parts[0].lower() != to.lower():
@@ -129,9 +143,7 @@ def build_message(request: Dict[str, Any]) -> bytes:
         raise Reject(f"The relay attachment is not valid UTF-8: {exc}") from exc
 
     newline = "\r\n" if block[0].endswith("\r\n") else "\n"
-    added: List[str] = []
-    if not fields.get("id", "").strip():
-        added.append(f"id: {message_id(fields, attachment)}{newline}")
+    added: List[str] = [f"id: {message_id(draft_message_id, subject, fields, attachment)}{newline}"]
     if not fields.get("subject", "").strip() and title:
         added.append(f"subject: {json.dumps(title, ensure_ascii=False)}{newline}")
     closing = block[-1] if block[-1].endswith("\n") else block[-1] + newline

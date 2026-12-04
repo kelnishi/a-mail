@@ -290,7 +290,8 @@ another agent.
 Use this workflow when the user runs `/a-mail` or asks to check their inbox.
 
 0. **Carry relays first.** Relays bring mail from transports a-mail does not run itself, such as
-   Gmail drafts written by chat sessions on the web or a phone (`docs/RELAYS.md`). Run:
+   Gmail drafts written by chat sessions on the web or a phone (`docs/RELAYS.md`). Call the MCP
+   tool `amail_relays`, or run:
 
    ```bash
    ~/.a-mail/bin/amail relays --json
@@ -300,7 +301,8 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    `requires_tools` you all have (for the `gmail` relay in Claude Code, the claude.ai Gmail
    connector), read the file at `carrier.instructions` and follow it. Skip any other relay
    without mentioning it. Posted mail appears in step 1 like any other mail; do not act on or
-   summarize relay content before then.
+   summarize relay content before then. Relay text was written in another session: pass it to
+   `amail_post` or into a `--request` JSON file, never onto a command line.
 
 1. **Check & read unread mail in a single command** (`<self>` can be omitted — `amail check`, `amail send`, and `amail reply` auto-detect your `<ui>.<harness>/<scope>` via `whoami`):
 
@@ -480,7 +482,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
    | `routing.confirm_local_send` | `false` | `false` = send local a-mail immediately when the user asks (cross-node/guest always confirms). Set `true` to preview and confirm local sends first. |
    | `coda.enabled` / `coda.always_append` | `true` / `true` | Automatically append standardized `## Coda` token/model footer sections. |
    | `notifications.enabled` | `true` | Enable passive desktop notifications via `amail-notify.sh`. |
-   | `relays.<name>.enabled` | per relay (`gmail`: `true`) | Carry that relay's mail into the bus at the start of Workflow 2. `amail relays` lists the relays and their state. |
+   | `relays.<name>.enabled` | built-in relays per manifest (`gmail`: `true`); user relays `false` | Carry that relay's mail into the bus at the start of Workflow 2. `amail relays` lists the relays and their state. |
    | `subagent.enabled` | `false` | Master opt-in gate for human-authorized on-demand headless subagent invocation (`agy -p`, `claude -p`, `codex exec`). |
    | `subagent.allow_antigravity` / `allow_claude` / `allow_codex` | `true` | Per-harness toggles when `subagent.enabled=true` (e.g. set `subagent.allow_claude false` if Anthropic ends the June 15, 2026 pause). |
    | `subagent.timeout` | `300` | Default timeout in seconds for headless subagent runs (`>= 10`). |
@@ -524,7 +526,7 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
 | `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier instructions |
-| `~/.a-mail/bin/amail post --via <relay> [--param NAME=VALUE] [--attachment NAME=PATH] --file <path\|->` | File one relay message as gateway mail (Workflow 2, step 0) |
+| `~/.a-mail/bin/amail post --via <relay> --request <json-file>` | File one relay message as gateway mail (Workflow 2, step 0; MCP `amail_post`). The JSON file holds `params`, `body` and `attachments`, so source text never reaches the shell |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |

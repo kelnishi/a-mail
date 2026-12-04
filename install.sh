@@ -85,12 +85,16 @@ while [[ $# -gt 0 ]]; do
       INSTALL_MCP=0
       shift
       ;;
-    --enable-relay)
-      ENABLE_RELAYS+=("${2:-}")
-      shift 2
-      ;;
-    --disable-relay)
-      DISABLE_RELAYS+=("${2:-}")
+    --enable-relay|--disable-relay)
+      if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+        echo "Error: $1 needs a relay name (e.g. $1 gmail)." >&2
+        exit 2
+      fi
+      if [[ "$1" == "--enable-relay" ]]; then
+        ENABLE_RELAYS+=("$2")
+      else
+        DISABLE_RELAYS+=("$2")
+      fi
       shift 2
       ;;
     --dry-run)
@@ -348,6 +352,11 @@ for name in sorted(os.listdir(relays_dir)) if os.path.isdir(relays_dir) else []:
     print("\t".join([name, "1" if has_choice else "0", default, manifest.get("display_name") or name]))
 PY
 )"
+for relay_flag_name in ${ENABLE_RELAYS[@]+"${ENABLE_RELAYS[@]}"} ${DISABLE_RELAYS[@]+"${DISABLE_RELAYS[@]}"}; do
+  if ! printf '%s\n' "$RELAY_LIST" | cut -f1 | grep -Fxq -- "$relay_flag_name"; then
+    echo "  [warn] no built-in relay is named '$relay_flag_name'; a user relay is turned on with 'amail config set relays.<name>.enabled true'" >&2
+  fi
+done
 RELAY_INTERACTIVE=0
 if [[ "$DRY_RUN" -eq 0 && -t 0 ]]; then
   RELAY_INTERACTIVE=1

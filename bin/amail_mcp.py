@@ -645,6 +645,55 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "amail_relays",
+        "description": (
+            "List the relays a-mail knows (built-in and the user's), whether each is on, its nodes, and "
+            "the carrier instructions an agent follows to carry it (docs/RELAYS.md). Reads manifests only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "amail_post",
+        "description": (
+            "File one message from a relay (for example a Gmail Relay draft) into the local bus as "
+            "gateway mail, following the relay's carrier instructions. Pass the source's text as "
+            "arguments, never through a shell. On success the result has duplicate=false (filed) or "
+            "true (already on the bus): remove the source then. A failure starts with 'rejected:' or "
+            "'too_large:' (keep the source and tell the user) or 'retry:' (keep it; the next check retries)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "via": {"type": "string", "description": "Relay name, as amail_relays lists it (e.g. gmail)."},
+                "params": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Values the relay's adapter reads; for gmail: subject and message_id.",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "The relay's input; for gmail the draft's plain-text body, exactly as read.",
+                },
+                "attachments": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "The attachment's file name."},
+                            "path": {"type": "string", "description": "Absolute path of the downloaded file."},
+                        },
+                        "required": ["name", "path"],
+                    },
+                    "description": "Downloaded attachments.",
+                },
+            },
+            "required": ["via", "body"],
+        },
+    },
 ]
 
 
@@ -713,6 +762,14 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "openWorldHint": False,
     },
     "amail_agents": {"title": "List agents", "readOnlyHint": True, "openWorldHint": False},
+    "amail_relays": {"title": "List relays", "readOnlyHint": True, "openWorldHint": False},
+    "amail_post": {
+        "title": "Post relay mail",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
 }
 
 for _tool in TOOL_DEFINITIONS:
@@ -785,6 +842,7 @@ READ_ONLY_REFUSED_TOOLS: Dict[str, str] = {
     "amail_close": "close a message",
     "amail_retract": "retract a message",
     "amail_reject": "reject a message",
+    "amail_post": "post relay mail",
 }
 
 
@@ -1264,6 +1322,24 @@ def _dispatch_tool(
             status="rejected",
             reason=str(arguments["reason"]),
         )
+
+    if name == "amail_relays":
+        return core.list_relays(home)
+
+    if name == "amail_post":
+        via = _str_or_none(arguments.get("via"))
+        if not via:
+            raise core.AmailError("Missing required argument: 'via'.")
+        request = {k: arguments[k] for k in ("params", "body", "attachments") if arguments.get(k) is not None}
+        try:
+            params, body_bytes, items = core.parse_relay_request(request)
+            return core.post_relay_message(home, via, params, body_bytes, items)
+        except core.AmailTooLargeError as exc:
+            raise core.AmailError(f"too_large: {exc}") from exc
+        except core.AmailTemporaryError as exc:
+            raise core.AmailError(f"retry: {exc}") from exc
+        except core.AmailError as exc:
+            raise core.AmailError(f"rejected: {exc}") from exc
 
     raise core.AmailError(f"Unknown tool: {name!r}")
 
