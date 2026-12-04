@@ -1095,6 +1095,12 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(spendable("claude/other"), [])
         self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--json").stdout)["endorsements"], [])
         listed_all = json.loads(self.run_amail("endorse", "--list", "--all", "--json").stdout)["endorsements"]
+        # `expect` is the same verb, and --minter narrows a listing to one session's endorsements.
+        self.assertEqual(json.loads(self.run_amail("expect", "--list", "--all", "--json").stdout)["endorsements"], listed_all)
+        self.assertEqual(
+            json.loads(self.run_amail("expect", "--list", "--all", "--minter", "cli.claude/elsewhere", "--json").stdout)["endorsements"],
+            [],
+        )
         self.assertEqual(len(listed_all[0]["claims"]), 2)
 
     def test_endorsement_expiry_revocation_and_liveness(self) -> None:

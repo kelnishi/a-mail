@@ -8024,6 +8024,7 @@ def build_parser() -> argparse.ArgumentParser:
     # wait (passive background condition wait for thread closure or reply)
     p_endorse = subparsers.add_parser(
         "endorse",
+        aliases=["expect"],
         help=(
             "Approve work ahead of time in the session that will do it: mint single-use tickets for "
             "requests from an address, or list (--list) or revoke (--revoke / --revoke-all) endorsements."

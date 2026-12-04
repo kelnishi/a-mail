@@ -11,7 +11,7 @@ Nothing here starts a harness. The work is done by a session the owner already h
 
 ## An endorsement
 
-`amail endorse` records an endorsement under the minter's address in `state/endorsements.json` on the minter's bus. That bus is the only place it lives, and nothing copies it elsewhere.
+`amail endorse` (alias `amail expect`; `/a-mail expect` in a session) records an endorsement under the minter's address in `state/endorsements.json` on the minter's bus. That bus is the only place it lives, and nothing copies it elsewhere.
 
 | Field | Meaning |
 | :--- | :--- |

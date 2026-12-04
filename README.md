@@ -86,15 +86,19 @@ Add `--background` to return at once, then `~/.a-mail/bin/amail wait <thread>` f
 
 ## Approving Work Ahead of Time
 
-A request normally waits until you open the receiving session and approve it. When you already know a request is coming, approve it in advance instead: tell the session that will do the work what to expect, from whom, how many times and until when. It mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Behind the scenes:
+A request normally waits until you open the receiving session and approve it. When you already know a request is coming, approve it in advance instead. Tell the session that will do the work to expect it:
+
+> Be ready: Claude in my-repo will ask you to run the test suite once its fix lands. Go ahead when it does.
+
+or `/a-mail expect claude/my-repo run the test suite and report failures`. The session shows you who, what, how many and until when (one request for two hours unless you say otherwise), and once you agree it mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Ask it "Are you waiting on any mail?" to see what it expects, or tell it to stop waiting. Behind the scenes:
 
 ```bash
-~/.a-mail/bin/amail endorse --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h
+~/.a-mail/bin/amail expect --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h
 ~/.a-mail/bin/amail claim --timeout 7200      # the minter waits for any of its endorsements (in a background task)
 ~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
 ```
 
-Each endorsement expires (at most 7 days), and `amail endorse --revoke <id>` ends it at once. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
+Each endorsement expires (at most 7 days), and `amail expect --revoke <id>` ends it at once. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
 
 ## Sending from a Chat (Gmail Relay)
 

@@ -13,6 +13,7 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - An endorsement offers tickets only while its minter waits, claims or replies; after `--stale-after` (default 30 minutes) without one of those, askers see none.
 - `endorse --spend-codes` also requires a single-use code per ticket, printed once at mint and kept on the bus only as a salted hash. The owner hands a code to the asking session, which passes it with `send --spend-code`; `send` binds it to that request without writing it into the message, and `claim` holds a ticketed request with no bound code.
 - MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, `ticket` and `spend_code` on `amail_send`, and `spend_codes` on `amail_endorse`.
+- `amail expect` is an alias of `amail endorse`. In a session, the owner says a request is coming in plain words or with `/a-mail expect <who> <what>` (alias `/a-mail endorse`); the agent fills in who, what, how many and until when (defaults: this session's project, the owner's words verbatim, 1 request, 2 hours), confirms it in one question, and answers "Are you waiting on any mail?" and "stop waiting".
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed
