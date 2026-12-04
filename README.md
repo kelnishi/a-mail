@@ -86,12 +86,13 @@ Add `--background` to return at once, then `~/.a-mail/bin/amail wait <thread>` f
 
 ## Sending from a Chat (Gmail Relay)
 
-A chat on the web or your phone cannot reach this machine, so the Gmail Relay passes its message through your own Gmail drafts. Ask ChatGPT, Claude or Gemini to "send this to my Claude Code": the chat saves a draft, and the next time a code session with the Gmail connector checks mail, it files the draft into a-mail and deletes it.
+A chat on the web or your phone cannot reach this machine, so the Gmail Relay passes its message through your own Gmail drafts. Ask Claude or Gemini to "send this to my Claude Code": the chat saves a draft, and the next time a code session with the Gmail connector checks mail, it files the draft into a-mail and deletes it.
 
 - Both ends use each app's official Gmail connector. a-mail stores no Google credentials and never connects to Google itself.
 - Drafts are never sent. Chat sessions send to code sessions, never the reverse.
 - The relay is on by default; `install.sh` asks, and `amail config set relays.gmail.enabled false` turns it off.
 - Run `/a-mail setup gmail` in your coding agent once. It adds the [`a-mail-relay`](relays/gmail/a-mail-relay/SKILL.md) skill to each chat app you use, so the chat knows the addresses and the draft format.
+- ChatGPT runs the skill only in Work mode, so send from a Work-mode chat there; an ordinary ChatGPT chat stalls without loading it.
 
 [relays/gmail/README.md](relays/gmail/README.md) has the draft format, the carrier's steps and the adapter. The Gmail Relay is a relay module: [docs/RELAYS.md](docs/RELAYS.md) describes the pattern, so you can add relays of your own in `~/.a-mail/relays/`.
 
