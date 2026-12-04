@@ -1632,6 +1632,20 @@ class TestAmailCLI(unittest.TestCase):
             other = json.loads(self.post_relay(subject, retyped, att).stdout)
             self.assertFalse(other["duplicate"])
 
+        # A frontmatter subject that repeats the address, as the email subject does, keeps only its title.
+        doubled = retyped.replace("relay_skill: 1\n", "relay_skill: 1\nsubject: Claude/a-mail  Test note\n")
+        noted = json.loads(self.post_relay("claude/a-mail Test note", doubled, brief, message_id="msg-3").stdout)
+        noted_read = json.loads(self.run_amail("read", noted["id"], "--json").stdout)
+        self.assertEqual(noted_read["frontmatter"]["subject"], "Test note")
+        # A subject that only starts with the same word as the address stays as written.
+        kept = doubled.replace("subject: Claude/a-mail  Test note", "subject: claude/a-mail-v2 notes")
+        kept_read = json.loads(
+            self.run_amail(
+                "read", json.loads(self.post_relay("claude/a-mail Notes", kept, brief, message_id="msg-4").stdout)["id"], "--json"
+            ).stdout
+        )
+        self.assertEqual(kept_read["frontmatter"]["subject"], "claude/a-mail-v2 notes")
+
         good = "---\nfrom: chat.chatgpt@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\n"
         rejects = [
             ("codex Hi", good, b"x", "brief.md", "subject starts with"),

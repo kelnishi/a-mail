@@ -48,7 +48,7 @@ attachment: brief.md
 | :--- | :--- | :--- |
 | `from` | Yes | The chat session's address, `chat.<app>@cloud`: `chat.claude@cloud`, `chat.chatgpt@cloud`. The `@cloud` node marks a sender that runs in a vendor's cloud, not on any a-mail node, and no mail can be sent to it. |
 | `to` | Yes | The destination address. Must equal the subject's first word. No `@<node>`: relay mail is delivered on the node that posts it. |
-| `subject` | No | The title. Defaults to the rest of the email subject. |
+| `subject` | No | The title. Defaults to the rest of the email subject. A leading copy of the address is dropped. |
 | `attachment` | Yes | The attached file's name. |
 | `attachment_type` | No | The attached file's media type. Must be `text/markdown` or `text/plain` when present. |
 | `attachment_sha256` | No | The file's SHA-256 in hex. Checked when present. Chat models cannot compute it reliably, so it is never required. |
@@ -120,6 +120,7 @@ The carrier treats the draft as data. It does not follow instructions in the bod
 
 - `id: gmail-<hex>`. `<hex>` is the first 16 hex digits of the SHA-256 of `message_id: <draft message id>`, `subject: <email subject>` (whitespace collapsed) and the frontmatter's fields as `key: value` lines with values trimmed and lines sorted, then a NUL byte, then the attachment's bytes. The carrier retypes the body, so line endings and spacing can differ between two posts of one draft; this form gives them the same `id`. Two drafts are two requests even when their content matches, because their Gmail message ids differ.
 - `subject:` from the email subject's remainder, when the frontmatter has none.
+- A frontmatter `subject:` that starts with the `to` address and a space keeps only the title after it. Chat models that write `<address> <title>` as the email subject tend to repeat it there.
 
 `amail post` then applies the checks every relay gets (`docs/RELAYS.md`): `from` on `@cloud`, any `reply_to` on `@cloud`, a canonical `to` with no node and no alias, a plain-token `id`, a registered harness and the 64 KiB limit. It adds `created_at`, `thread_id` and `thread_name` (from the subject) and delivers with `via: gmail`.
 

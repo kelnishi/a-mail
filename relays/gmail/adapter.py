@@ -12,7 +12,8 @@ Request fields used here:
   max_bytes        the message size limit
 
 The message is the body's frontmatter block, with `id:` added and `subject:` added when absent,
-followed by the attachment's bytes. Standard library only.
+followed by the attachment's bytes. A frontmatter subject that repeats the destination address, as
+the email subject does, keeps only its title. Standard library only.
 """
 
 from __future__ import annotations
@@ -87,6 +88,19 @@ def frontmatter(body: str) -> Tuple[List[str], Dict[str, str]]:
             raise Reject(f"The relay draft's frontmatter keys are lowercase; found {key!r}.")
         fields[key] = parse_scalar(value)
     return block, fields
+
+
+def without_address(line: str, to: str) -> str:
+    """A frontmatter `subject:` line without a leading copy of the destination address. A chat model
+    writing `<address> <title>` as the email subject tends to repeat it in the frontmatter."""
+    stripped = line.strip()
+    if not stripped.startswith("subject:"):
+        return line
+    parts = parse_scalar(stripped.split(":", 1)[1]).split(None, 1)
+    if len(parts) < 2 or parts[0].lower() != to.lower():
+        return line
+    ending = line[len(line.rstrip("\r\n")) :]
+    return f"subject: {json.dumps(parts[1].strip(), ensure_ascii=False)}{ending}"
 
 
 def message_id(draft_message_id: str, subject: str, fields: Dict[str, str], attachment: bytes) -> str:
@@ -164,8 +178,9 @@ def build_message(request: Dict[str, Any]) -> bytes:
     added: List[str] = [f"id: {message_id(draft_message_id, subject, fields, attachment)}{newline}"]
     if not fields.get("subject", "").strip() and title:
         added.append(f"subject: {json.dumps(title, ensure_ascii=False)}{newline}")
+    inner = [without_address(line, to) for line in block[1:-1]]
     closing = block[-1] if block[-1].endswith("\n") else block[-1] + newline
-    text = "".join([block[0], *added, *block[1:-1], closing])
+    text = "".join([block[0], *added, *inner, closing])
     return text.encode("utf-8") + attachment
 
 
