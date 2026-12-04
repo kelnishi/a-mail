@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -1233,6 +1235,7 @@ class TestAmailCLI(unittest.TestCase):
             ("send", "--help"),
             ("reply", "--help"),
             ("receive", "--help"),
+            ("post", "--help"),
             ("check", "--help"),
             ("list", "--help"),
             ("move", "--help"),
@@ -1529,6 +1532,128 @@ class TestAmailCLI(unittest.TestCase):
         res = self.run_amail("node", "set", "cloud", expect_ok=False)
         self.assertEqual(res.returncode, 1)
         self.assertIn("reserved", res.stderr)
+
+    def post_relay(
+        self, subject: str, body: str, attachment: bytes, name: str = "brief.md", expect_ok: bool = True
+    ) -> subprocess.CompletedProcess:
+        att = Path(self._tmpdir.name) / f"att-{secrets.token_hex(4)}.md"
+        att.write_bytes(attachment)
+        return self.run_amail(
+            "post", "--via", "gmail", "--subject", subject, "--attachment", str(att),
+            "--attachment-name", name, "--file", "-", "--json", stdin_text=body, expect_ok=expect_ok,
+        )
+
+    def test_post_files_gmail_relay_drafts(self) -> None:
+        """`amail post` turns a Gmail Relay draft (frontmatter body + Markdown attachment) into gateway mail."""
+        self.run_amail("init")
+        brief = "# Review\r\n\r\nCheck the parser: `a: b` & <c>.\n".encode("utf-8")
+        body = (
+            "\r\n\r\n"
+            "---\r\n"
+            "from: chat.claude@cloud\r\n"
+            "to: claude/a-mail\r\n"
+            "attachment: brief.md\r\n"
+            "attachment_type: text/markdown\r\n"
+            "---\r\n"
+            "-- \r\nSent from my phone\r\n"
+        )
+        posted = json.loads(self.post_relay("claude/a-mail Review the parser: now", body, brief).stdout)
+        self.assertFalse(posted["duplicate"])
+        self.assertEqual(posted["via"], "gmail")
+        self.assertEqual(posted["agent"], "claude")
+        self.assertRegex(posted["id"], r"^gmail-[0-9a-f]{16}$")
+        # Stored bytes: the block (leading blanks and signature dropped) with id and subject added after
+        # the opening line, in the block's own line endings, then the attachment byte for byte.
+        expected = (
+            "---\r\n"
+            f"id: {posted['id']}\r\n"
+            'subject: "Review the parser: now"\r\n'
+            "from: chat.claude@cloud\r\n"
+            "to: claude/a-mail\r\n"
+            "attachment: brief.md\r\n"
+            "attachment_type: text/markdown\r\n"
+            "---\r\n"
+        ).encode("utf-8") + brief
+        self.assertEqual(Path(posted["path"]).read_bytes(), expected)
+        read = json.loads(self.run_amail("read", posted["id"], "--json").stdout)
+        self.assertEqual(read["frontmatter"]["subject"], "Review the parser: now")
+        self.assertTrue(read["body"].startswith("# Review"))
+
+        # A carrier that retypes the body (LF, extra spaces, other field order) derives the same id.
+        retyped = "---\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
+        again = json.loads(self.post_relay("claude/a-mail Review the parser: now", retyped, brief).stdout)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["id"], posted["id"])
+        # Any change to the attachment is a new message.
+        edited = json.loads(self.post_relay("claude/a-mail Review", retyped, brief + b"More.\n").stdout)
+        self.assertNotEqual(edited["id"], posted["id"])
+        self.assertFalse(edited["duplicate"])
+
+        good = "---\nfrom: chat.chatgpt@cloud\nto: claude\nattachment: brief.md\n---\n"
+        rejects = [
+            ("codex Hi", good, b"x", "brief.md", "subject starts with"),
+            ("", good, b"x", "brief.md", "subject is empty"),
+            ("claude Hi", good, b"x", "other.md", "attachment is"),
+            ("claude Hi", good.replace("to: claude", "to: claude@gpu-box"), b"x", "brief.md", "names a node"),
+            ("claude@gpu-box Hi", good.replace("to: claude", "to: claude@gpu-box"), b"x", "brief.md", "names a node"),
+            ("opus Hi", good.replace("to: claude", "to: opus"), b"x", "brief.md", "alias"),
+            ("claude Hi", good.replace("chat.chatgpt@cloud", "codex"), b"x", "brief.md", "@cloud"),
+            ("claude Hi", good.replace("attachment: brief.md\n", ""), b"x", "brief.md", "missing 'attachment'"),
+            ("claude Hi", good.replace("---\n", "", 1), b"x", "brief.md", "must open"),
+            ("claude Hi", good[:-4], b"x", "brief.md", "not closed"),
+            ("claude Hi", "- from: chat.claude@cloud\n" + good, b"x", "brief.md", "must open"),
+            ("claude Hi", good.replace("attachment: brief.md", "attachment: brief.md\nattachment_type: application/pdf"), b"x", "brief.md", "not accepted"),
+            ("claude Hi", good.replace("attachment: brief.md", "attachment: brief.md\nattachment_sha256: " + "0" * 64), b"x", "brief.md", "attachment_sha256"),
+            ("claude Hi", good, b"\xff\xfe", "brief.md", "UTF-8"),
+            ("nosuch Hi", good.replace("to: claude", "to: nosuch"), b"x", "brief.md", "unregistered"),
+        ]
+        for subject, bad_body, att, name, needle in rejects:
+            res = self.post_relay(subject, bad_body, att, name=name, expect_ok=False)
+            self.assertEqual(res.returncode, 1, f"{needle}: {res.stderr}")
+            self.assertIn(needle, res.stderr)
+
+        # A matching attachment_sha256 is accepted.
+        digest = hashlib.sha256(b"hashed\n").hexdigest()
+        hashed = good.replace("attachment: brief.md", f"attachment: brief.md\nattachment_sha256: {digest.upper()}")
+        self.post_relay("claude Hashed", hashed, b"hashed\n")
+
+        # The 64 KiB limit applies to the assembled message.
+        res = self.post_relay("claude Big", good, b"a" * (64 * 1024 - 40), expect_ok=False)
+        self.assertEqual(res.returncode, 4, res.stderr)
+
+        # Each post removes its claim marker.
+        self.assertEqual(list((self.home / "state" / "posting").iterdir()), [])
+
+    def test_post_claim_markers(self) -> None:
+        self.run_amail("init")
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\n---\n"
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("amail_post_claim", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader("amail_post_claim", loader)
+        assert spec is not None
+        amail = importlib.util.module_from_spec(spec)
+        loader.exec_module(amail)
+        cfg = amail.load_config(self.home)
+        _, msg_id = amail.assemble_relay_message("claude Claimed", body, b"claimed\n", "brief.md", cfg)
+        posting = self.home / "state" / "posting"
+        posting.mkdir(parents=True, exist_ok=True)
+        marker = posting / msg_id
+        marker.write_text("")
+        res = self.post_relay("claude Claimed", body, b"claimed\n", expect_ok=False)
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn("Another carrier", res.stderr)
+        old = time.time() - 3600
+        os.utime(marker, (old, old))
+        posted = json.loads(self.post_relay("claude Claimed", body, b"claimed\n").stdout)
+        self.assertEqual(posted["id"], msg_id)
+        self.assertFalse(marker.exists())
+
+        # Read-only sessions cannot post.
+        self.env["AMAIL_READ_ONLY"] = "1"
+        res = self.post_relay("claude Again", body, b"again\n", expect_ok=False)
+        self.assertNotEqual(res.returncode, 0)
 
     def test_harness_model_scope_routing_and_filtering(self) -> None:
         self.run_amail("init")
