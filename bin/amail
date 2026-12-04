@@ -1153,13 +1153,20 @@ class _StateTableLock:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 os.close(fd)
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError) as exc:
+                # Windows refuses to create a file another process is still deleting, with
+                # EACCES rather than EEXIST, so there a PermissionError also means "held".
+                if isinstance(exc, PermissionError) and os.name != "nt":
+                    raise
                 try:
                     if time.time() - self.path.stat().st_mtime > STATE_LOCK_STALE_SECONDS:
                         self.path.unlink()
                         continue
                 except FileNotFoundError:
                     continue
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
                 if time.time() > deadline:
                     raise AmailTemporaryError(f"Timed out waiting for {self.path}; retry in a moment.")
                 time.sleep(0.02)
