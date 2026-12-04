@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
@@ -2213,7 +2213,22 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         result["request_id"] = request_id
     if ticket_rec is not None:
         result["ticket"] = ticket_rec["id"]
-    if parent_claim is not None and parent_claim.get("endorsement"):
+    elif not is_remote and parent_claim is None:
+        # A plain request that a live endorsement would have covered: say so, spend nothing.
+        available = []
+        for view in list_endorsements_core(home, spender_for=sender):
+            try:
+                if _recipient_reaches_minter(recipient, str(view.get("minter")), cfg):
+                    available.append({k: view[k] for k in ("id", "minter", "words", "tickets_left", "expires_at")})
+            except AmailError:
+                continue
+        if available:
+            result["ticket_available"] = available
+    if (
+        parent_claim is not None
+        and parent_claim.get("endorsement")
+        and caller_is_minter(sender, str(parent_claim.get("minter") or ""), cfg)
+    ):
         touch_endorsement(home, str(parent_claim["endorsement"]))
     return result
 
@@ -3998,6 +4013,12 @@ def cmd_send(args: argparse.Namespace) -> int:
         else:
             route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
             print(f"Sent {result['id']} -> {result['path']}{route_note}")
+            for avail in result.get("ticket_available") or []:
+                print(
+                    f"Note: endorsement {avail['id']} ({avail['minter']}: \"{avail['words']}\", "
+                    f"{avail['tickets_left']} ticket(s) left) covered this sender; this request went without a ticket "
+                    "and waits for the usual approval. Nothing was spent."
+                )
         print(f"Thread: {result.get('thread_name')} ({result.get('thread_id')})")
         if invoke_flag and result.get("invocation"):
             inv = result["invocation"]
@@ -4065,7 +4086,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         e.pop("_sort_ts", None)
 
     undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
-    ticket_spends = get_ticket_spends_for(home, harness, scope, acknowledge=True)
+    ticket_spends = get_ticket_spends_for(home, harness, scope)
     also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope)
 
     limit = max(1, int(args.limit))
@@ -4109,7 +4130,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     def _print_ticket_spends() -> None:
         if not ticket_spends:
             return
-        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name ===")
+        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name (last 24 hours) ===")
         for spend in ticket_spends:
             print(
                 f"  - {spend.get('from')} spent a ticket of {spend.get('endorsement')} (minted by {spend.get('minter')}) "
@@ -4399,6 +4420,11 @@ def deliver_inbound(
         )
     check_inbound_frontmatter(raw_content)
     meta, _ = parse_message_text(raw_content)
+    if via is None and str(meta.get("ticket") or "").strip():
+        raise AmailError(
+            "receive --local refuses a 'ticket' header: a ticket is spent only by `amail send --ticket`, "
+            "from the sender's derived address."
+        )
     msg_id = str(meta.get("id") or "").strip()
     if not msg_id or "/" in msg_id or "\\" in msg_id or ".." in msg_id:
         raise AmailError(f"Inbound message has invalid or missing frontmatter 'id': {msg_id!r}")
@@ -6185,34 +6211,29 @@ def find_claim(home: Path, msg_id: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str], acknowledge: bool = False) -> List[Dict[str, Any]]:
-    """Ticket spends made in the name of this harness and project, for its sessions to see.
+SPEND_NOTICE_SECONDS = 24 * 3600
+
+
+def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str]) -> List[Dict[str, Any]]:
+    """Ticket spends made in the name of this harness and project in the last 24 hours.
 
     Within one machine a session's address is stated, not proven, so every spend is shown to the
-    sessions it names: a spend none of them made is visible, and the owner can revoke."""
+    sessions it names, and reading it clears nothing: a spend none of them made stays visible to
+    each of them, whoever checked first, and the owner can revoke."""
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
+    cutoff = time.time() - SPEND_NOTICE_SECONDS
     found: List[Dict[str, Any]] = []
     for rec in load_endorsements(home).values():
         for claim in rec.get("claims") or []:
-            if not isinstance(claim, dict) or claim.get("acknowledged"):
+            if not isinstance(claim, dict) or float(claim.get("claimed_ts") or 0) < cutoff:
                 continue
             sender = str(claim.get("from") or "")
             if agent_harness(sender, registered_agents=registered) != harness:
                 continue
             if address_scope(sender) != scope:
                 continue
-            found.append({**{k: v for k, v in claim.items() if k != "acknowledged"}, "endorsement": rec.get("id"), "minter": rec.get("minter")})
-    if acknowledge and found:
-        acked = {str(f.get("message_id")) for f in found}
-        path = _endorsements_path(home)
-        with _StateTableLock(path):
-            table = load_endorsements(home)
-            for rec in table.values():
-                for claim in rec.get("claims") or []:
-                    if isinstance(claim, dict) and str(claim.get("message_id")) in acked:
-                        claim["acknowledged"] = True
-            _save_endorsements(home, table)
+            found.append({**{k: v for k, v in claim.items() if k != "claimed_ts"}, "endorsement": rec.get("id"), "minter": rec.get("minter")})
     found.sort(key=lambda f: str(f.get("claimed_at") or ""))
     return found
 
@@ -6278,69 +6299,142 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
     return None
 
 
-def claim_core(home: Path, eid_raw: str, timeout_s: float = 0.0, interval_s: float = 2.0) -> Tuple[Dict[str, Any], int]:
-    """Claim the oldest request that spends a ticket of this endorsement, burning the ticket and
-    moving the message to processing in one step. Waits up to timeout_s, refreshing the heartbeat.
+def caller_is_minter(caller: str, minter: str, cfg: Dict[str, Any]) -> bool:
+    """The caller's derived address is the minter's: same harness and project, and the minter's UI
+    when the minter names one."""
+    registered = set((cfg.get("agents") or {}).keys())
+    local_node = get_local_node(cfg)
+    try:
+        c_agent, c_scope, c_node = parse_address(caller, field="caller")
+        m_agent, m_scope, _ = parse_address(minter, field="minter")
+    except AmailError:
+        return False
+    if c_node and c_node != local_node:
+        return False
+    c_harness, c_ui, c_model = resolve_agent_routing(c_agent, registered_agents=registered)
+    m_harness, m_ui, _ = resolve_agent_routing(m_agent, registered_agents=registered)
+    if c_model or c_harness != m_harness or c_scope != m_scope:
+        return False
+    return m_ui is None or c_ui == m_ui
 
-    Exit codes: 0 claimed, 5 nothing arrived before the timeout, 6 the endorsement has ended.
+
+def claim_core(
+    home: Path,
+    eids_raw: Sequence[str],
+    caller: str,
+    timeout_s: float = 0.0,
+    interval_s: float = 2.0,
+) -> Tuple[Dict[str, Any], int]:
+    """As the minter, claim the oldest request that spends a ticket of one of these endorsements,
+    burning the ticket and moving the message to processing. Waits up to timeout_s, refreshing
+    every listed endorsement's heartbeat.
+
+    With no IDs, the endorsements are every open one this session minted, read again on each poll,
+    so one background wait also covers endorsements minted after it started.
+
+    The claim is recorded before the message moves, so a crash between the two leaves a recorded
+    claim whose message is still in the inbox; the next claim finishes the move without burning a
+    second ticket.
+
+    Exit codes: 0 claimed, 5 nothing arrived before the timeout, 6 every listed endorsement has
+    ended (with no IDs: this session holds no open endorsement).
     """
-    eid = validate_endorsement_id(eid_raw, field="endorsement")
+    eids: List[str] = []
+    for raw in eids_raw:
+        eid = validate_endorsement_id(raw, field="endorsement")
+        if eid not in eids:
+            eids.append(eid)
+    all_mine = not eids
     cfg = load_config(home)
     path = _endorsements_path(home)
     deadline = time.time() + max(0.0, float(timeout_s))
     held: Dict[str, Dict[str, Any]] = {}
+    views: List[Dict[str, Any]] = []
+
+    def _result(event: str, rec: Optional[Dict[str, Any]], **extra: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"event": event, "endorsement": endorsement_view(rec) if rec else (views[0] if views else None)}
+        if all_mine or len(eids) > 1:
+            out["endorsements"] = views
+        out["held"] = list(held.values())
+        out.update(extra)
+        return out
+
     while True:
         with _StateTableLock(path):
             table = load_endorsements(home)
-            rec = table.get(eid)
-            if rec is None:
-                raise AmailError(f"No endorsement {eid} on this bus.")
-            status = endorsement_status(rec)
-            if status in ("revoked", "expired", "spent"):
-                _save_endorsements(home, table)
-                return {"event": status, "endorsement": endorsement_view(rec), "held": list(held.values())}, 6
-            rec["heartbeat_ts"] = time.time()
+            if all_mine:
+                eids = [
+                    eid
+                    for eid, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
+                    if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
+                    and endorsement_status(rec) not in ("revoked", "expired")
+                ]
+                if not eids:
+                    views = []
+                    return _result("ended", None), 6
+            for eid in eids:
+                rec = table.get(eid)
+                if rec is None:
+                    raise AmailError(f"No endorsement {eid} on this bus.")
+                if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg):
+                    raise AmailError(
+                        f"Endorsement {eid} was minted by {rec.get('minter')}; only that session claims it "
+                        f"(this session is {caller})."
+                    )
+            now_ts = time.time()
+            # A spent endorsement still finishes a claim it recorded before a crash.
+            active = [table[eid] for eid in eids if endorsement_status(table[eid], now_ts) not in ("revoked", "expired")]
+            open_recs = [rec for rec in active if endorsement_status(rec, now_ts) != "spent"]
             claimed: Optional[Dict[str, Any]] = None
-            for msg_path, meta, body in _ticketed_candidates(home, rec, cfg):
-                msg_id = str(meta.get("id") or msg_path.stem)
-                refusal = _ticket_refusal(home, rec, meta, cfg)
-                if refusal:
-                    held[msg_id] = {"id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"), "reason": refusal}
-                    continue
-                if claimed is not None:
-                    continue
-                try:
-                    moved = _move_core(home, msg_id, "processing")
-                except AmailError:
-                    continue
-                rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
-                rec.setdefault("claims", []).append(
-                    {
-                        "message_id": msg_id,
-                        "from": str(meta.get("from")),
-                        "subject": str(meta.get("subject") or ""),
-                        "claimed_at": format_iso_timestamp(now_local()),
-                    }
-                )
-                held.pop(msg_id, None)
-                claimed = {
-                    "event": "claimed",
-                    "endorsement": None,
-                    "message": {"path": moved["path"], "frontmatter": meta, "body": body},
-                    "held": None,
-                }
+            claimed_rec: Optional[Dict[str, Any]] = None
+            for rec in active:
+                spent = endorsement_status(rec, now_ts) == "spent"
+                if not spent:
+                    rec["heartbeat_ts"] = now_ts
+                for msg_path, meta, body in _ticketed_candidates(home, rec, cfg):
+                    msg_id = str(meta.get("id") or msg_path.stem)
+                    claims = rec.setdefault("claims", [])
+                    recovering = any(isinstance(c, dict) and c.get("message_id") == msg_id for c in claims)
+                    if spent and not recovering:
+                        continue
+                    refusal = _ticket_refusal(home, rec, meta, cfg)
+                    if refusal:
+                        held[msg_id] = {"id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"), "reason": refusal}
+                        continue
+                    if claimed is not None:
+                        continue
+                    if not recovering:
+                        rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
+                        claims.append(
+                            {
+                                "message_id": msg_id,
+                                "from": str(meta.get("from")),
+                                "subject": str(meta.get("subject") or ""),
+                                "claimed_at": format_iso_timestamp(now_local()),
+                                "claimed_ts": now_ts,
+                            }
+                        )
+                        _save_endorsements(home, table)
+                    try:
+                        moved = _move_core(home, msg_id, "processing")
+                    except AmailError:
+                        if not recovering:
+                            rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
+                            claims.pop()
+                            _save_endorsements(home, table)
+                        continue
+                    held.pop(msg_id, None)
+                    claimed_rec = rec
+                    claimed = {"path": moved["path"], "frontmatter": meta, "body": body}
             _save_endorsements(home, table)
+            views = [endorsement_view(table[eid], now_ts) for eid in eids]
             if claimed is not None:
-                claimed["endorsement"] = endorsement_view(rec)
-                claimed["held"] = list(held.values())
-                return claimed, 0
+                return _result("claimed", claimed_rec, message=claimed), 0
+            if not open_recs:
+                event = views[0]["status"] if len(eids) == 1 and not all_mine else "ended"
+                return _result(event, table[eids[0]] if eids else None), 6
         if time.time() >= deadline:
-            return {
-                "event": "timeout",
-                "endorsement": endorsement_view(rec),
-                "held": list(held.values()),
-                "timeout_seconds": float(timeout_s),
-            }, 5
+            return _result("timeout", None, timeout_seconds=float(timeout_s)), 5
         time.sleep(max(0.2, float(interval_s)))
 
 def _print_endorsement(view: Dict[str, Any]) -> None:
@@ -6378,29 +6472,38 @@ def cmd_endorse(args: argparse.Namespace) -> int:
             for view in revoked:
                 print(f"Revoked {view['id']} ({view['tickets_left']} unclaimed ticket(s) for {view['spender']}).")
         return 0
+    if args.minter:
+        raise AmailError(
+            "An endorsement is minted by this session, at its own address; --minter only filters --list and --revoke-all."
+        )
     missing = [flag for flag, val in (("--for", args.spender), ("--words", args.words), ("--tickets", args.tickets), ("--expires", args.expires)) if val in (None, "")]
     if missing:
         raise AmailError(f"Minting an endorsement needs {', '.join(missing)}.")
-    minter = args.minter or detect_session_identity(home).get("address")
+    minter = detect_session_identity(home).get("address")
     if not minter:
-        raise AmailError("Could not auto-detect this session's address; pass --minter or set AMAIL_AGENT.")
+        raise AmailError("Could not auto-detect this session's address (`amail whoami`); set AMAIL_AGENT.")
     view = endorse_core(home, str(minter), args.spender, args.words, args.tickets, args.expires, args.stale_after)
     if args.json:
         print(json.dumps(view, indent=2))
     else:
         print(f"Endorsed {view['id']}:")
         _print_endorsement(view)
-        print(f"Wait for requests with: amail claim {view['id']} --timeout 7200")
+        print("Wait for requests with: amail claim --timeout 7200 (a wait already running covers this one too)")
     return 0
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    hit, code = claim_core(home, args.endorsement, timeout_s=float(args.timeout), interval_s=float(args.interval))
+    caller = detect_session_identity(home).get("address")
+    if not caller:
+        raise AmailError("Could not auto-detect this session's address (`amail whoami`); only the minter claims.")
+    hit, code = claim_core(
+        home, args.endorsement, str(caller), timeout_s=float(args.timeout), interval_s=float(args.interval)
+    )
     if args.json:
         print(json.dumps(hit, indent=2))
         return code
-    view = hit["endorsement"]
+    view = hit["endorsement"] or {}
     for held in hit.get("held") or []:
         print(f"Held {held['id']} from {held['from']}: {held['reason']} (it waits in the inbox for approval).", file=sys.stderr)
     if hit["event"] == "claimed":
@@ -6411,7 +6514,10 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(wrap_untrusted_body(hit["message"]["body"]))
         print(f"Reply with: amail reply {meta.get('id')} (it goes to {meta.get('from')} only)")
     elif hit["event"] == "timeout":
-        print(f"No request spent a ticket of {view['id']} within {hit['timeout_seconds']:g}s.", file=sys.stderr)
+        names = ", ".join(args.endorsement) or "this session's endorsements"
+        print(f"No request spent a ticket of {names} within {hit['timeout_seconds']:g}s.", file=sys.stderr)
+    elif hit["event"] == "ended":
+        print("No open endorsement is left to claim from.", file=sys.stderr)
     else:
         print(f"Endorsement {view['id']} is {hit['event']}; nothing more will be claimed.", file=sys.stderr)
     return code
@@ -7800,7 +7906,10 @@ def build_parser() -> argparse.ArgumentParser:
             "requests from an address, or list (--list) or revoke (--revoke / --revoke-all) endorsements."
         ),
     )
-    p_endorse.add_argument("--minter", help="Address of the session that will do the work (default: this session).")
+    p_endorse.add_argument(
+        "--minter",
+        help="With --list or --revoke-all, the minter to filter by (default for --revoke-all: this session). A mint always uses this session's own address.",
+    )
     p_endorse.add_argument(
         "--for",
         dest="spender",
@@ -7825,11 +7934,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim = subparsers.add_parser(
         "claim",
         help=(
-            "As the minter, claim the oldest request that spends a ticket of an endorsement: burn the ticket "
-            "and move the message to processing in one step (exit 0 claimed, 5 timeout, 6 endorsement ended)."
+            "As the minter (this session's derived address), claim the oldest request that spends a ticket of "
+            "its endorsements: burn the ticket and move the message to processing (exit 0 claimed, 5 timeout, "
+            "6 every listed endorsement ended)."
         ),
     )
-    p_claim.add_argument("endorsement", help="Endorsement ID (end_...).")
+    p_claim.add_argument(
+        "endorsement",
+        nargs="*",
+        help=(
+            "Endorsement ID(s) (end_...) this session minted. With none, every open endorsement this session "
+            "minted, read again on each poll, so one wait also covers endorsements minted after it started."
+        ),
+    )
     p_claim.add_argument(
         "--timeout",
         type=float,

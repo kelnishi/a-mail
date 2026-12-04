@@ -7,8 +7,8 @@ All notable changes to **a-mail** are documented in this file.
 Approval ahead of time (#19). The owner can endorse work in the session that will do it before the request is written, so a matching request from another session on this machine is acted on and answered without a second visit. Between machines it waits for a transport that offers ticket lookup.
 
 ### Added
-- `amail endorse` mints an endorsement: the owner's words for the work, who may ask (`--for`, an address where a part left out is not compared), a number of single-use tickets (1 to 100) and a required expiry (at most 7 days). `--list` shows endorsements (with `--for`, the live ones an address may spend), `--revoke <id>` and `--revoke-all` end them at once. Minting is refused inside an a-mail subagent.
-- `amail claim <id>` is how the minter waits for and takes a ticketed request: it burns one ticket and moves the message to `processing/` under one lock (exit `0` claimed, `5` timeout, `6` the endorsement ended). Requests it cannot claim (another sender, a recipient other than the minter, mail from another machine or a relay) stay in the inbox for the usual approval.
+- `amail endorse` mints an endorsement at this session's own address (`--minter` is refused when minting): the owner's words for the work, who may ask (`--for`, an address where a part left out is not compared), a number of single-use tickets (1 to 100) and a required expiry (at most 7 days). `--list` shows endorsements (with `--for`, the live ones an address may spend), `--revoke <id>` and `--revoke-all` end them at once. Minting is refused inside an a-mail subagent.
+- `amail claim [<id> ...]` is how the minter waits for and takes a ticketed request: it burns one ticket and moves the message to `processing/` under one lock (exit `0` claimed, `5` timeout, `6` ended). Only the minter's derived address may claim. With no IDs it covers every open endorsement the session minted, re-read on each poll, so one wait covers later mints. The claim is recorded before the move, and the next claim finishes a move a crash interrupted without burning another ticket. Requests it cannot claim (another sender, a recipient other than the minter, mail from another machine or a relay) stay in the inbox for the usual approval.
 - `amail send --ticket <id>` spends a ticket; `--to` defaults to the minter. The sender of a spend is derived, so `--from` is refused with a ticket.
 - An endorsement offers tickets only while its minter waits, claims or replies; after `--stale-after` (default 30 minutes) without one of those, askers see none.
 - MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, and `ticket` on `amail_send`.
@@ -17,8 +17,9 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 ### Changed
 - `SKILL.md` guardrail 2 accepts an endorsement as the owner's approval, given ahead of time, for the work its words describe. Workflow 1 looks for a ticket before sending to a session on this machine and asks the owner before spending one.
 - A request claimed under an endorsement is answered to its sender only: `reply` and `send --in-reply-to` ignore its `reply_to`, refuse any other `to`, and refuse a ticket.
-- `check` lists ticket spends made in the checking session's project name (JSON `ticket_spends`), so a spend none of its sessions made is visible.
-- `receive` and `post` refuse a `ticket` header written twice.
+- `check` lists ticket spends made in the checking session's project name over the last 24 hours (JSON `ticket_spends`); reading them clears nothing, so a spend none of its sessions made stays visible.
+- A plain `send` that a live endorsement would have covered reports it (`ticket_available`) and spends nothing.
+- `receive` and `post` refuse a `ticket` header written twice, and `receive --local` refuses any `ticket` header.
 
 ## [0.7.0] - 2026-12-04
 

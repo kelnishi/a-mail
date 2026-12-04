@@ -90,7 +90,7 @@ A request normally waits until you open the receiving session and approve it. Wh
 
 ```bash
 ~/.a-mail/bin/amail endorse --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h
-~/.a-mail/bin/amail claim <endorsement-id> --timeout 7200      # the minter waits (in a background task)
+~/.a-mail/bin/amail claim --timeout 7200      # the minter waits for any of its endorsements (in a background task)
 ~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
 ```
 

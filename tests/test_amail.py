@@ -974,21 +974,28 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertNotEqual(bad_scope.returncode, 0)
 
-    def _endorse(self, *extra: str) -> dict:
-        out = self.run_amail(
-            "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other",
+    def _as(self, addr: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        """Run as a session whose derived address is addr."""
+        saved = self.env
+        self.env = dict(saved, AMAIL_AGENT=addr)
+        try:
+            return self.run_amail(*args, expect_ok=expect_ok)
+        finally:
+            self.env = saved
+
+    def _endorse(self, *extra: str, minter: str = "cli.claude/a-mail") -> dict:
+        out = self._as(
+            minter, "endorse", "--for", "claude/other",
             "--words", "run the unit tests and report", "--tickets", "2", "--expires", "2h", *extra, "--json",
         )
         return json.loads(out.stdout)
 
     def _spend(self, addr: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
         """Send as a session whose derived address is addr: a ticket spend takes no --from."""
-        saved = self.env
-        self.env = dict(saved, AMAIL_AGENT=addr)
-        try:
-            return self.run_amail("send", *args, expect_ok=expect_ok)
-        finally:
-            self.env = saved
+        return self._as(addr, "send", *args, expect_ok=expect_ok)
+
+    def _claim(self, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        return self._as("cli.claude/a-mail", "claim", *args, expect_ok=expect_ok)
 
     def _edit_endorsement(self, eid: str, **fields) -> None:
         path = self.home / "state" / "endorsements.json"
@@ -1044,7 +1051,10 @@ class TestAmailCLI(unittest.TestCase):
             forged.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{eid}"\ncreated_at:', 1), encoding="utf-8"
         )
 
-        claimed = self.run_amail("claim", eid, "--json")
+        not_minter = self._as("codex/beta", "claim", eid, expect_ok=False)
+        self.assertIn("only that session claims it", not_minter.stderr)
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 0)
+        claimed = self._claim(eid, "--json")
         hit = json.loads(claimed.stdout)
         self.assertEqual(hit["event"], "claimed")
         self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
@@ -1072,13 +1082,14 @@ class TestAmailCLI(unittest.TestCase):
         notice = self.run_amail("check", "desktop.claude/other").stdout
         self.assertIn("1 ticket spend(s) in this project's name", notice)
         self.assertIn(f"t3.claude/other spent a ticket of {eid}", notice)
-        self.assertNotIn("ticket spend", self.run_amail("check", "cli.claude/other").stdout)
+        # Reading the notice clears nothing: the next session of the project sees it too.
+        self.assertIn(f"spent a ticket of {eid}", self.run_amail("check", "cli.claude/other").stdout)
 
         # Nothing left to claim: exit 5. The last ticket spent: exit 6, and send refuses the ticket.
-        self.assertEqual(self.run_amail("claim", eid, expect_ok=False).returncode, 5)
+        self.assertEqual(self._claim(eid, expect_ok=False).returncode, 5)
         self._spend("claude/other", "--ticket", eid, "--subject", "Again", "--body", "y")
-        self.assertEqual(json.loads(self.run_amail("claim", eid, "--json").stdout)["endorsement"]["status"], "spent")
-        self.assertEqual(self.run_amail("claim", eid, expect_ok=False).returncode, 6)
+        self.assertEqual(json.loads(self._claim(eid, "--json").stdout)["endorsement"]["status"], "spent")
+        self.assertEqual(self._claim(eid, expect_ok=False).returncode, 6)
         spent = self._spend("claude/other", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False)
         self.assertIn("is spent", spent.stderr)
         self.assertEqual(spendable("claude/other"), [])
@@ -1091,9 +1102,8 @@ class TestAmailCLI(unittest.TestCase):
         self.run_amail("node", "set", "mac")
 
         def mint_fails(*extra: str) -> str:
-            out = self.run_amail(
-                "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other", "--words", "w",
-                *extra, expect_ok=False,
+            out = self._as(
+                "cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", *extra, expect_ok=False,
             )
             self.assertEqual(out.returncode, 1, out.stderr)
             return out.stderr
@@ -1104,16 +1114,15 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("at least one minute", mint_fails("--tickets", "1", "--expires", "10s"))
         self.assertIn("1 to 100", mint_fails("--tickets", "0", "--expires", "1h"))
         self.assertIn("1 to 100", mint_fails("--tickets", "101", "--expires", "1h"))
-        self.assertIn("another node", self.run_amail(
-            "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other@gpu-box", "--words", "w",
-            "--tickets", "1", "--expires", "1h", expect_ok=False,
-        ).stderr)
+        self.assertIn("another node", mint_fails("--for", "claude/other@gpu-box", "--tickets", "1", "--expires", "1h"))
+        # The minter is the session that mints; it cannot mint for another.
+        self.assertIn("minted by this session", mint_fails("--minter", "claude/elsewhere", "--tickets", "1", "--expires", "1h"))
         # A headless subagent never mints: the endorsement is the owner's, given in chat.
         sub_env = dict(self.env, AMAIL_SUBAGENT_DEPTH="1")
         nested = subprocess.run(
-            [sys.executable, str(AMAIL_BIN), "endorse", "--minter", "cli.claude/a-mail", "--for", "claude/other",
+            [sys.executable, str(AMAIL_BIN), "endorse", "--for", "claude/other",
              "--words", "w", "--tickets", "1", "--expires", "1h"],
-            env=sub_env, capture_output=True, text=True, check=False,
+            env=dict(sub_env, AMAIL_AGENT="cli.claude/a-mail"), capture_output=True, text=True, check=False,
         )
         self.assertEqual(nested.returncode, 1)
         self.assertIn("inside an a-mail subagent", nested.stderr)
@@ -1127,7 +1136,7 @@ class TestAmailCLI(unittest.TestCase):
         send_with(expiring)
         self._edit_endorsement(expiring, expires_ts=time.time() - 1)
         self.assertIn("is expired", send_with(expiring, expect_ok=False).stderr)
-        ended = self.run_amail("claim", expiring, "--json", expect_ok=False)
+        ended = self._claim(expiring, "--json", expect_ok=False)
         self.assertEqual((ended.returncode, json.loads(ended.stdout)["event"]), (6, "expired"))
         self.assertEqual(len(list((self.home / "inbox" / "claude").glob("*.md"))), 1)
 
@@ -1136,7 +1145,7 @@ class TestAmailCLI(unittest.TestCase):
         out = json.loads(self.run_amail("endorse", "--revoke", revoked, "--reason", "done for today", "--json").stdout)
         self.assertEqual(out["revoked"][0]["revoke_reason"], "done for today")
         self.assertIn("is revoked", send_with(revoked, expect_ok=False).stderr)
-        self.assertEqual(self.run_amail("claim", revoked, expect_ok=False).returncode, 6)
+        self.assertEqual(self._claim(revoked, expect_ok=False).returncode, 6)
         first, second = self._endorse()["id"], self._endorse()["id"]
         out = json.loads(self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail", "--json").stdout)
         self.assertEqual(sorted(v["id"] for v in out["revoked"]), sorted([first, second]))
@@ -1147,7 +1156,7 @@ class TestAmailCLI(unittest.TestCase):
         self._edit_endorsement(stale, heartbeat_ts=time.time() - 3600)
         self.assertIn("no waiting minter", send_with(stale, expect_ok=False).stderr)
         self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"], [])
-        self.assertEqual(self.run_amail("claim", stale, expect_ok=False).returncode, 5)
+        self.assertEqual(self._claim(stale, expect_ok=False).returncode, 5)
         send_with(stale)
 
         # Mail from another machine or a relay is never claimed, even with a matching ticket.
@@ -1162,7 +1171,7 @@ class TestAmailCLI(unittest.TestCase):
             "---\n\nBody.\n"
         )
         self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=remote)
-        hit = json.loads(self.run_amail("claim", stale, "--json").stdout)
+        hit = json.loads(self._claim(stale, "--json").stdout)
         self.assertEqual(hit["event"], "claimed")
         self.assertNotEqual(hit["message"]["frontmatter"]["id"], "amail_remote_1")
         self.assertIn("another machine", hit["held"][0]["reason"])
@@ -1172,6 +1181,82 @@ class TestAmailCLI(unittest.TestCase):
         refused = self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=dup_ticket, expect_ok=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("ticket", refused.stderr)
+
+    def test_endorsement_wait_covers_later_mints_and_refuses_forged_paths(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+
+        # A plain send that a live endorsement would have covered says so and spends nothing.
+        first = self._endorse()["id"]
+        plain = json.loads(self._as(
+            "claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain", "--body", "y", "--json"
+        ).stdout)
+        self.assertNotIn("ticket", plain)
+        self.assertEqual([a["id"] for a in plain["ticket_available"]], [first])
+        self.assertIn(f"endorsement {first}", self._as(
+            "claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain 2", "--body", "y"
+        ).stdout)
+        self.assertNotIn("ticket_available", json.loads(self._as(
+            "claude/elsewhere", "send", "--to", "cli.claude/a-mail", "--subject", "Other", "--body", "y", "--json"
+        ).stdout))
+
+        # receive --local refuses a ticket header: tickets are spent only from a derived sender.
+        local = (
+            "---\n"
+            'id: "amail_local_1"\n'
+            'from: "claude/other"\n'
+            'to: "cli.claude/a-mail"\n'
+            f'ticket: "{first}"\n'
+            'subject: "Forged local"\n'
+            'created_at: "2026-12-04T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        )
+        refused = self.run_amail("receive", "--file", "-", "--local", stdin_text=local, expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("refuses a 'ticket' header", refused.stderr)
+
+        # With no IDs, claim covers every open endorsement this session minted, including one minted
+        # after the wait started, and refreshes each one's heartbeat.
+        waiter = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "claim", "--timeout", "20", "--interval", "0.2", "--json"],
+            env=dict(self.env, AMAIL_AGENT="cli.claude/a-mail"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(1.0)
+        later = self._endorse("--for", "codex/other")["id"]
+        self._spend("codex/other", "--ticket", later, "--subject", "Later", "--body", "y")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 0, out)
+        hit = json.loads(out)
+        self.assertEqual((hit["event"], hit["endorsement"]["id"]), ("claimed", later))
+        self.assertEqual(sorted(v["id"] for v in hit["endorsements"]), sorted([first, later]))
+
+        # Several IDs in one wait; an endorsement of another session is refused.
+        other_minter = self._endorse(minter="cli.claude/elsewhere")["id"]
+        mixed = self._claim(first, other_minter, expect_ok=False)
+        self.assertIn("only that session claims it", mixed.stderr)
+        self._spend("claude/other", "--ticket", first, "--subject", "Pair", "--body", "y")
+        pair = json.loads(self._claim(first, later, "--json").stdout)
+        self.assertEqual(pair["endorsement"]["id"], first)
+
+        # A claim recorded before a crash, with its message still in the inbox, is finished by the
+        # next claim without burning a second ticket.
+        sent = json.loads(self._spend("claude/other", "--ticket", first, "--subject", "Crash", "--body", "y", "--json").stdout)
+        path = self.home / "state" / "endorsements.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        table[first]["tickets_left"] -= 1
+        table[first]["claims"].append(
+            {"message_id": sent["id"], "from": "claude/other", "subject": "Crash", "claimed_at": "x", "claimed_ts": time.time()}
+        )
+        path.write_text(json.dumps(table), encoding="utf-8")
+        before = table[first]["tickets_left"]
+        recovered = json.loads(self._claim(first, "--json").stdout)
+        self.assertEqual(recovered["message"]["frontmatter"]["id"], sent["id"])
+        self.assertEqual(recovered["endorsement"]["tickets_left"], before)
+        self.assertEqual(sum(1 for c in recovered["endorsement"]["claims"] if c["message_id"] == sent["id"]), 1)
+
+        # Once nothing this session minted is open, a bare claim exits 6.
+        self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail")
+        self.assertEqual(self._claim(expect_ok=False).returncode, 6)
 
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")

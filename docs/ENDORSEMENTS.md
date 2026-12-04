@@ -15,14 +15,14 @@ Nothing here starts a harness. The work is done by a session the owner already h
 
 | Field | Meaning |
 | :--- | :--- |
-| `minter` | The session that does the work, by default the one running `endorse`. |
+| `minter` | The session that runs `endorse`, by the address a-mail derives for it. `--minter` is refused when minting, so no session mints for another. |
 | `spender` (`--for`) | Who may spend its tickets, as an a-mail address. |
 | `words` (`--words`) | The owner's own description of the endorsed work. |
 | `tickets` (`--tickets`) | How many requests it covers, 1 to 100. Each ticket is single use. |
 | `expires` (`--expires`) | A duration (`30m`, `2h`, `1d`) or an ISO-8601 time, between one minute and 7 days ahead. Required. |
 | `stale_after` (`--stale-after`) | How long the minter may go without waiting, claiming or replying before askers stop seeing its tickets. Default 30 minutes. |
 
-An endorsement is **live** until it is revoked, expires or has no tickets left; each of those ends it for good. While live, it is **stale** whenever its minter has gone longer than `stale_after` without a heartbeat: `amail claim` refreshes the heartbeat on every poll, and so does a reply to a claimed request. A stale endorsement offers nothing, so a minter session that ends without revoking leaves nothing for askers to spend. A request sent to it waits as a plain request.
+An endorsement is **live** until it is revoked, expires or has no tickets left; each of those ends it for good. While live, it is **stale** whenever its minter has gone longer than `stale_after` without a heartbeat. The minter's `amail claim` refreshes the heartbeat on every poll, and so does the minter's reply to a claimed request; no other session can refresh it. A stale endorsement offers nothing, so a minter session that ends without revoking leaves nothing for askers to spend, and a request sent to it waits as a plain request. Work that runs longer than `stale_after` between a claim and its reply makes the endorsement stale until the reply, so set `--stale-after` above the work's expected length.
 
 `endorse` refuses to run inside an a-mail subagent (`AMAIL_SUBAGENT_DEPTH` or `AMAIL_NO_INVOKE` set), because an endorsement is the owner's and a subagent works for mail.
 
@@ -46,11 +46,19 @@ A spender on another node is refused when the endorsement is minted.
 
 Sending spends nothing. `send` refuses a ticket that is revoked, expired, spent or stale, and one whose spender the sender does not match.
 
+A plain `send` (no `--ticket`) that a live endorsement would have covered says so: a note in its output and `ticket_available` in its JSON, with the endorsement's ID, minter, words, tickets left and expiry. It spends nothing, so an asker that skipped the lookup still learns a ticket was there.
+
+`receive --local` refuses a `ticket` header, so a file delivered by hand cannot carry one. Mail from a transport (`--via`) may carry one, and `claim` holds it.
+
 **A spend takes the derived address.** `send --ticket` refuses `--from`, and the MCP tool refuses `from`. a-mail works out the sender from where the session runs (`amail whoami`).
 
 ## Claiming
 
-The minter runs `amail claim <id> --timeout 7200 --json` as a background task (MCP `amail_claim` waits at most 45 seconds). Each poll refreshes the heartbeat and reads the minter's inbox for requests whose `ticket` names the endorsement, oldest first. The first one that passes every check is claimed: the message moves to `processing/` and one ticket burns, under one lock, so two claims never spend one ticket.
+Only the minter claims. `claim` derives the caller's address and refuses an endorsement another session minted, the same derivation a spend uses.
+
+The minter runs `amail claim --timeout 7200 --json` as a background task (MCP `amail_claim` waits at most 45 seconds). With no IDs it covers every open endorsement this session minted and reads that list again on each poll, so one wait started after the first mint also covers later ones. Naming IDs (`amail claim <id> [<id> ...]`) limits it to those. Each poll refreshes the heartbeat of each endorsement it covers and reads the minter's inbox for requests whose `ticket` names one, oldest first. The first that passes every check is claimed: one ticket burns and the message moves to `processing/`, under one lock, so two claims never spend one ticket.
+
+The claim is recorded before the message moves. After a crash between the two, the message is still in the inbox with its claim recorded, and the next `claim` finishes the move without burning another ticket, even when that claim used the last one.
 
 A ticketed request is **held**, left in the inbox for the usual approval, when:
 
@@ -62,7 +70,7 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 | :--- | :--- |
 | `0` | `claimed`: the request, with its frontmatter and untrusted body |
 | `5` | `timeout`: nothing arrived |
-| `6` | `revoked`, `expired` or `spent`: the endorsement has ended |
+| `6` | `revoked`, `expired` or `spent`: the endorsement has ended (`ended` when several are covered and all have ended, or when this session holds no open endorsement) |
 
 ## Replying
 
@@ -78,9 +86,9 @@ Within one machine, an address is stated, not proven. Every session runs as the 
 
 Four things bound what a session that states another address can do:
 
-- **The sender is derived on a spend.** A session cannot name another address with `--from`. One that fakes its working directory or `AMAIL_AGENT` still passes.
+- **Addresses are derived where they matter.** A spend, a mint and a claim each take the address a-mail derives for the session; `--from` and `--minter` are refused there, and `receive --local` refuses a `ticket` header. A session that fakes its working directory or `AMAIL_AGENT` still passes.
 - **The reply goes to the matched address.** A session that spends another project's ticket gets the work done and never sees the answer; that project's sessions do.
-- **Every spend is shown to the project it names.** `amail check` lists each spend made in a project's name to the next session there that checks (JSON `ticket_spends`), so a spend none of them made is visible, and the owner can revoke.
+- **Every spend is shown to the project it names.** For 24 hours, `amail check` lists each spend made in a project's name to every session there that checks (JSON `ticket_spends`). Reading the notice clears nothing, so the session that made a spend cannot hide it, and the owner can revoke.
 - **The work is capped.** One single-use ticket buys work the owner already described to the minter in their own words. A spoofer can burn a ticket and trigger that work; it can neither read the result nor widen the work. The minter compares each brief with the owner's words and holds anything outside them.
 
 Between machines, the sending node is proven by the transport (`receive --expected-from-node`). Until a transport offers ticket lookup, `claim` holds any request with a recorded origin.
@@ -90,9 +98,10 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | Rule | Enforced by |
 | :--- | :--- |
 | Expiry required, at most 7 days; 1 to 100 tickets | `amail endorse` |
-| No minting inside a subagent | `amail endorse` |
+| The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; no tickets on other nodes | `amail send --ticket` |
-| One ticket per claim, under a lock; held requests stay in the inbox | `amail claim` |
+| Only the minter claims; one ticket per claim, under a lock; held requests stay in the inbox | `amail claim` |
+| No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
 | Endorsements come only from the owner in chat; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
 | The asker's owner agrees before a ticket is spent | the asker's agent (`SKILL.md` Workflow 1, step 5) |
