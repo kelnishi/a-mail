@@ -1081,7 +1081,7 @@ sys.exit(1)
         self.assertIn("gmail", {r["name"] for r in relays["relays"]})
         att = Path(self._tmpdir.name) / "brief.md"
         att.write_bytes(b"# Brief\n")
-        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\n---\nRELAY_BODY\necho not-a-command\n"
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\nRELAY_BODY\necho not-a-command\n"
         args = {
             "via": "gmail",
             "params": {"subject": "claude $(echo nope) Run it", "message_id": "m-1"},

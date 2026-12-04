@@ -619,6 +619,24 @@ PYEOF
   fi
 fi
 
+# 6. Chat skills: an enabled relay with a chat skill (relay.json "sender") needs it added to each of
+# the user's chat apps once. A coding agent does that by following the relay's sender.setup
+# instructions, which can track the apps' current menus; the installer builds the files and says so.
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  CHAT_RELAYS="$("$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" relays --json 2>/dev/null \
+    | "$PYTHON_BIN" -c 'import json, sys; print("\n".join(r["name"] + "\t" + r["display_name"] for r in json.load(sys.stdin)["relays"] if r["enabled"] and r.get("sender_setup")))' 2>/dev/null || true)"
+  while IFS=$'\t' read -r chat_relay chat_display; do
+    [[ -n "$chat_relay" ]] || continue
+    echo "==> $chat_display: chat skill"
+    if "$PYTHON_BIN" "$(native_path "$REPO_DIR/bin/amail")" --home "$(native_path "$AMAIL_HOME")" relays package "$chat_relay" >/dev/null; then
+      echo "  [built] $AMAIL_HOME/chat-skills/"
+      echo "  Next: run /a-mail setup $chat_relay in your coding agent (Claude Code, Codex, Antigravity) to add it to your chat apps."
+    else
+      echo "  [warn] could not build the chat skill; run '$AMAIL_HOME/bin/amail relays package $chat_relay'" >&2
+    fi
+  done <<< "$CHAT_RELAYS"
+fi
+
 echo ""
 echo "==> Done! Quick check:"
 echo "    $AMAIL_HOME/bin/amail agents"

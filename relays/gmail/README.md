@@ -64,7 +64,9 @@ Exactly one attached file, UTF-8, no larger than the 64 KiB message limit togeth
 
 ## Sending from a chat session
 
-The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat-side skill, [`sender/SKILL.md`](sender/SKILL.md), which the user adds to each chat app once (a Claude skill, or a ChatGPT or Gemini project's instructions). The draft's `To` is the connected Gmail account's own address with `+a-mail` added; the chat takes it from the connector and never asks the user.
+The user asks in plain words: "send this to my Claude Code", "hand this to Codex for the a-mail repo". The chat infers the address and writes the draft. It learns how from a chat skill, [`a-mail-relay`](a-mail-relay/SKILL.md), added once to each chat account: the user runs `/a-mail setup gmail`, and their coding agent follows [`SETUP.md`](SETUP.md). The agent builds the skill from the installed a-mail (`amail relays package gmail`), so it writes the format this machine reads, and adds it with each app's own skill upload. Chat apps change their menus often, which is why an agent does this rather than a script. A skill install is the only route: pasting the skill into project instructions costs more than the handoff it saves.
+
+The draft body carries `relay_skill: 1`, the format the skill writes. A chat app keeps its skill until the user re-adds it, so the adapter rejects any other value with a message that names the app and `/a-mail setup gmail`. The draft's `To` is the connected Gmail account's own address with `+a-mail` added; the chat takes it from the connector and never asks the user.
 
 The skill holds a closed table of addresses, so a chat never invents a form that `amail post` would reject:
 

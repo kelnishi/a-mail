@@ -10,7 +10,8 @@ All notable changes to **a-mail** are documented in this file.
   - `amail relays [--json]` and the MCP tool `amail_relays` list built-in and user relays, their state and their carrier instructions, reading manifests only. A relay that claims this machine's node is skipped.
   - `relays.<name>.enabled` config keys. Built-in relays default from their manifest; a user relay is off until the user turns it on. `install.sh` shows each relay's explanation and asks; `--enable-relay` / `--disable-relay <name>` decide without asking.
   - `SKILL.md` Workflow 2 starts by carrying every enabled agent-carried relay whose tools the agent has.
-- **Gmail Relay** (`relays/gmail/`), the reference relay: chat sessions on the web or a phone (ChatGPT, Claude, Gemini) send to code sessions through the user's Gmail drafts, written and read only by each app's official Gmail connector. a-mail stores no Google credential. On by default. Its sender skill gives chats a closed table of addresses to infer from plain words.
+- **Gmail Relay** (`relays/gmail/`), the reference relay: chat sessions on the web or a phone (ChatGPT, Claude, Gemini) send to code sessions through the user's Gmail drafts, written and read only by each app's official Gmail connector. a-mail stores no Google credential. On by default. Its chat skill, `a-mail-relay`, gives chats a closed table of addresses to infer from plain words and takes `To` from the connected Gmail account; drafts carry `relay_skill: 1`, and the adapter rejects other formats with an update message.
+- `/a-mail setup [<relay>]` (`SKILL.md` Workflow 5): the coding agent adds a relay's chat skill to the user's chat apps, following the relay's `sender.setup` instructions. `amail relays package <relay>` builds the skill as a ZIP and a `SKILL.md` under `~/.a-mail/chat-skills/`; `install.sh` builds it and points to `/a-mail setup`.
 - `chat` is a UI prefix, so `chat.claude@cloud` resolves to harness `claude`.
 
 ### Changed

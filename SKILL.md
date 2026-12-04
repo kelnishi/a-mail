@@ -8,7 +8,8 @@ description: >-
   another agent replied, wants to reply to/archive/manage a-mail, OR naturally
   delegates a task to another AI model, harness, or UI without saying "a-mail"
   (e.g., "Have Neon review this document", "Ask Opus to do it", "Send this to
-  Claude", "Pass this to t3.agy", "Get a second opinion from Codex").
+  Claude", "Pass this to t3.agy", "Get a second opinion from Codex"), or types
+  /a-mail setup or asks to set up a relay such as the Gmail Relay in their chat apps.
 ---
 
 # a-mail — Multi-Agent Messaging Skill
@@ -57,6 +58,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
 | `/a-mail unsend <thread_name\|id> [reason]` *(or `/a-mail retract ...`, "unsend that a-mail")* | Cancel any background `amail wait` task you started for it, then pull back the unread inbox / unsent outbox message you sent (`amail_retract` or `amail retract` / `amail unsend`; cannot undo a remote gateway forward already in flight). |
 | `/a-mail config` *(or "configure a-mail preferences/aliases")* | Run **Workflow 4: Configure Preferences & Aliases** (`amail config` / `amail aliases`). |
+| `/a-mail setup [<relay>]` *(or "set up the Gmail Relay in my chat apps"; `install.sh` ends by suggesting it)* | Run **Workflow 5: Set Up a Relay in Chat Apps**. |
 
 ## Agent Identity (`<self>`)
 
@@ -506,6 +508,15 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 
 ---
 
+## Workflow 5: Set Up a Relay in Chat Apps
+
+A relay whose senders are chat apps (the Gmail Relay) needs its chat skill added to each chat app
+once per account. Find the relay with `amail_relays` or `~/.a-mail/bin/amail relays --json`: its
+`sender_setup` names the setup instructions. With no relay named, take the relays that have
+`sender_setup`: use the only one, or ask which when there are several. Read that file and follow it; it builds the skill with
+`amail relays package <relay>` and has you add it to each app the user names. If the relay is off,
+ask whether to turn it on (`amail config set relays.<name>.enabled true`) first.
+
 ## CLI Quick Reference
 
 | Command | Purpose |
@@ -525,7 +536,8 @@ work, or wants to customize a-mail defaults or model/harness aliases.
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
 | `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
-| `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier instructions |
+| `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier and setup instructions |
+| `~/.a-mail/bin/amail relays package <relay> [--json]` | Build a relay's chat skill (ZIP and `SKILL.md`) under `~/.a-mail/chat-skills/` (Workflow 5) |
 | `~/.a-mail/bin/amail post --via <relay> --request <json-file>` | File one relay message as gateway mail (Workflow 2, step 0; MCP `amail_post`). The JSON file holds `params`, `body` and `attachments`, so source text never reaches the shell |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |

@@ -166,8 +166,10 @@ HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harn
 [[ "$(relay_enabled)" == "false" ]] || fail "Expected --disable-relay gmail to turn the Gmail Relay off"
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 [[ "$(relay_enabled)" == "false" ]] || fail "Expected a plain re-install to keep the Gmail Relay off"
-HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --enable-relay gmail >/dev/null
+HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load --enable-relay gmail >"$TMP_ROOT/relay-on.log"
 [[ "$(relay_enabled)" == "true" ]] || fail "Expected --enable-relay gmail to turn the Gmail Relay on"
+[[ -f "$FAKE_HOME/.a-mail/chat-skills/a-mail-relay.zip" ]] || fail "Expected the install to build the Gmail Relay chat skill"
+grep -Fq "/a-mail setup gmail" "$TMP_ROOT/relay-on.log" || fail "Expected the install to hand chat setup to the coding agent"
 "$PYTHON_BIN" -c 'import os, stat, sys; sys.exit(0 if stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600 else 1)' "$FAKE_HOME/.a-mail/config.json" \
   || fail "Expected config.json to stay 0600 after the relay setting"
 

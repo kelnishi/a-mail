@@ -4439,6 +4439,8 @@ def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
     sender = raw.get("sender") or {}
     if not isinstance(sender, dict):
         raise ValueError("sender must be an object")
+    if sender.get("setup") is not None and not sender.get("skill"):
+        raise ValueError("sender.setup needs sender.skill")
 
     return {
         "name": name,
@@ -4458,6 +4460,7 @@ def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
             "requires_tools": tools,
         },
         "sender_skill": _relay_file(relay_dir, sender.get("skill"), "sender.skill"),
+        "sender_setup": _relay_file(relay_dir, sender.get("setup"), "sender.setup"),
     }
 
 
@@ -4889,6 +4892,90 @@ def list_relays(home: Path) -> Dict[str, Any]:
         row["install_prompt"] = relay["install_prompt"]
         rows.append(row)
     return {"relays": rows, "problems": problems}
+
+
+CHAT_SKILLS_DIR = "chat-skills"
+CHAT_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _skill_frontmatter_name(skill_md: Path) -> str:
+    try:
+        meta, _ = parse_message_text(skill_md.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, AmailError) as exc:
+        raise AmailError(f"Cannot read the skill's frontmatter in {skill_md}: {exc}") from exc
+    return str(meta.get("name") or "").strip()
+
+
+def build_chat_skill(home: Path, relay: Dict[str, Any]) -> Dict[str, Any]:
+    """Package a relay's sender skill for chat apps: <home>/chat-skills/<name>/ (the folder, for apps
+    that take a SKILL.md) and <home>/chat-skills/<name>.zip (the folder zipped, for apps that take a
+    ZIP). Built from the installed copy, so the chat skill writes the format this a-mail reads."""
+    import zipfile
+
+    if not relay.get("sender_skill"):
+        raise AmailError(f"The {relay['display_name']} has no chat skill to add.")
+    skill_md = Path(relay["sender_skill"])
+    source_dir = skill_md.parent
+    name = _skill_frontmatter_name(skill_md)
+    if not CHAT_SKILL_NAME_RE.match(name) or name != source_dir.name:
+        raise AmailError(
+            f"The skill's name {name!r} must equal its folder's name {source_dir.name!r} (a-z, 0-9 and '-'); "
+            "chat apps reject a skill whose folder and name differ."
+        )
+    files = sorted(
+        f for f in source_dir.rglob("*")
+        if f.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in f.relative_to(source_dir).parts)
+    )
+    out_dir = home / CHAT_SKILLS_DIR
+    folder = out_dir / name
+    try:
+        if folder.is_dir():
+            shutil.rmtree(folder)
+        for f in files:
+            dest = folder / f.relative_to(source_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(dest, f.read_bytes(), mode=0o644)
+        import io
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in files:
+                info = zipfile.ZipInfo(f"{name}/{f.relative_to(source_dir).as_posix()}", date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o644 << 16
+                zf.writestr(info, f.read_bytes())
+        zip_path = out_dir / f"{name}.zip"
+        atomic_write_bytes(zip_path, buffer.getvalue(), mode=0o644)
+    except OSError as exc:
+        raise AmailTemporaryError(f"Failed to build the chat skill in {out_dir}: {exc}") from exc
+    return {
+        "relay": relay["name"],
+        "skill": name,
+        "zip": str(zip_path),
+        "folder": str(folder),
+        "skill_md": str(folder / "SKILL.md"),
+        "setup": relay.get("sender_setup"),
+    }
+
+
+def cmd_relays_package(args: argparse.Namespace) -> int:
+    """Build a relay's chat skill as files a chat app accepts. An agent following the relay's
+    setup instructions (sender.setup) adds them to the user's chat apps."""
+    home = get_amail_home(args.home)
+    relays, _ = discover_relays(home)
+    relay = relays.get(args.name)
+    if relay is None:
+        raise AmailError(f"Unknown relay {args.name!r}. Installed relays: {', '.join(sorted(relays)) or 'none'}.")
+    package = build_chat_skill(home, relay)
+    if args.json:
+        print(json.dumps(package, indent=2))
+        return 0
+    print(f"Built the {package['skill']} skill for the {relay['display_name']}:")
+    print(f"  ZIP:      {package['zip']}")
+    print(f"  SKILL.md: {package['skill_md']}")
+    if package["setup"]:
+        print(f"Run /a-mail setup {relay['name']} in your coding agent to add it to your chat apps ({package['setup']}).")
+    return 0
 
 
 def cmd_relays(args: argparse.Namespace) -> int:
@@ -7137,6 +7224,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_relays = subparsers.add_parser("relays", help="List the relays a-mail knows and whether each is on.")
     p_relays.add_argument("--json", action="store_true", help="Output JSON.")
     p_relays.set_defaults(func=cmd_relays)
+    relays_sub = p_relays.add_subparsers(dest="relays_cmd")
+    p_relays_package = relays_sub.add_parser(
+        "package",
+        help="Build a relay's chat skill (a ZIP and its SKILL.md folder) under ~/.a-mail/chat-skills/.",
+    )
+    p_relays_package.add_argument("name", help="Relay name (e.g. gmail).")
+    p_relays_package.add_argument("--json", action="store_true", help="Output JSON.")
+    p_relays_package.set_defaults(func=cmd_relays_package)
 
     # node
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
@@ -7196,6 +7291,7 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         cmd_retract: "retract a message",
         cmd_receive: "receive mail",
         cmd_post: "post relay mail",
+        cmd_relays_package: "package a relay's chat skill",
     }
     if func in writes:
         return writes[func]

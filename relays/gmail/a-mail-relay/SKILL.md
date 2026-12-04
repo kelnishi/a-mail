@@ -44,6 +44,7 @@ from: chat.<app>@cloud
 to: <address>
 subject: <title>
 attachment: brief.md
+relay_skill: 1
 ---
 ```
 

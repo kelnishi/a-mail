@@ -1583,6 +1583,7 @@ class TestAmailCLI(unittest.TestCase):
             "to: claude/a-mail\r\n"
             "attachment: brief.md\r\n"
             "attachment_type: text/markdown\r\n"
+            "relay_skill: 1\r\n"
             "---\r\n"
             "-- \r\nSent from my phone\r\n"
         )
@@ -1602,6 +1603,7 @@ class TestAmailCLI(unittest.TestCase):
             "to: claude/a-mail\r\n"
             "attachment: brief.md\r\n"
             "attachment_type: text/markdown\r\n"
+            "relay_skill: 1\r\n"
             "---\r\n"
         ).encode("utf-8") + brief
         self.assertEqual(self.strip_thread_fields(stored), expected)
@@ -1615,7 +1617,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn(posted["id"], self.run_amail("read", "review-the-parser-now").stdout)
 
         # A carrier that retypes the draft (LF, extra spaces, other field order) derives the same id.
-        retyped = "---\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
+        retyped = "---\nrelay_skill: 1\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
         again = json.loads(self.post_relay("claude/a-mail  Review the parser: now", retyped, brief).stdout)
         self.assertTrue(again["duplicate"])
         self.assertEqual(again["id"], posted["id"])
@@ -1630,7 +1632,7 @@ class TestAmailCLI(unittest.TestCase):
             other = json.loads(self.post_relay(subject, retyped, att).stdout)
             self.assertFalse(other["duplicate"])
 
-        good = "---\nfrom: chat.chatgpt@cloud\nto: claude\nattachment: brief.md\n---\n"
+        good = "---\nfrom: chat.chatgpt@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\n"
         rejects = [
             ("codex Hi", good, b"x", "brief.md", "subject starts with"),
             ("", good, b"x", "brief.md", "subject is empty"),
@@ -1648,6 +1650,10 @@ class TestAmailCLI(unittest.TestCase):
             ("nosuch Hi", good.replace("to: claude", "to: nosuch"), b"x", "brief.md", "unregistered"),
             ("claude Hi", good.replace("to: claude", "id: chosen\nto: claude"), b"x", "brief.md", "must not set 'id'"),
             ("claude Hi", good.replace("from:", "From:"), b"x", "brief.md", "lowercase"),
+            # A chat app keeps its skill until the user re-adds it, so an old format names the fix.
+            ("claude Hi", good.replace("relay_skill: 1\n", ""), b"x", "brief.md", "outdated a-mail skill in ChatGPT"),
+            ("claude Hi", good.replace("relay_skill: 1", "relay_skill: 0"), b"x", "brief.md", "/a-mail setup gmail"),
+            ("claude Hi", good.replace("relay_skill: 1", "relay_skill: 2"), b"x", "brief.md", "newer a-mail skill"),
             # Replies follow reply_to, so a draft cannot point one at another machine.
             ("claude Hi", good.replace("to: claude", "to: claude\nreply_to: claude@evilbox"), b"x", "brief.md", "reply_to"),
         ]
@@ -1696,7 +1702,7 @@ class TestAmailCLI(unittest.TestCase):
         import importlib.util
 
         self.run_amail("init")
-        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\n---\n"
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\n"
         att = Path(self._tmpdir.name) / "claimed.md"
         att.write_bytes(b"claimed\n")
         spec = importlib.util.spec_from_file_location(
@@ -1743,6 +1749,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(gmail["carrier"]["kind"], "agent")
         self.assertTrue(Path(gmail["carrier"]["instructions"]).is_file())
         self.assertTrue(Path(gmail["sender_skill"]).is_file())
+        self.assertTrue(Path(gmail["sender_setup"]).is_file())
         self.assertEqual(self.run_amail("config", "get", "relays.gmail.enabled").stdout.strip(), "true")
 
         # A user relay is off until the user turns it on, whatever its manifest says.
@@ -1830,6 +1837,46 @@ class TestAmailCLI(unittest.TestCase):
 
         res = self.run_amail("post", "--via", "nosuch", "--file", "-", stdin_text="x", expect_ok=False)
         self.assertIn("Unknown relay", res.stderr)
+
+    def test_relay_chat_skill_package(self) -> None:
+        """`relays package` builds the chat skill from the installed copy: one ZIP and one SKILL.md that
+        an agent following the relay's setup instructions adds to each chat app."""
+        import zipfile
+
+        self.run_amail("init")
+        package = json.loads(self.run_amail("relays", "package", "gmail", "--json").stdout)
+        self.assertEqual(package["skill"], "a-mail-relay")
+        zip_path = Path(package["zip"])
+        self.assertEqual(zip_path, self.home / "chat-skills" / "a-mail-relay.zip")
+        source = (AMAIL_BIN.parent.parent / "relays" / "gmail" / "a-mail-relay" / "SKILL.md").read_bytes()
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertEqual(zf.namelist(), ["a-mail-relay/SKILL.md"])
+            self.assertEqual(zf.read("a-mail-relay/SKILL.md"), source)
+        self.assertEqual(Path(package["skill_md"]).read_bytes(), source)
+        self.assertTrue(Path(package["setup"]).is_file())
+        # The skill writes the draft format the adapter reads.
+        self.assertIn(b"relay_skill: 1", source)
+        # Rebuilding gives the same bytes.
+        first = zip_path.read_bytes()
+        out = self.run_amail("relays", "package", "gmail").stdout
+        self.assertEqual(zip_path.read_bytes(), first)
+        self.assertIn("/a-mail setup gmail", out)
+
+        # A chat skill whose folder and name differ is refused: chat apps reject it.
+        d = self.home / "relays" / "partner"
+        (d / "skill").mkdir(parents=True)
+        (d / "skill" / "SKILL.md").write_text("---\nname: other\ndescription: x\n---\nx\n", encoding="utf-8")
+        (d / "relay.json").write_text(json.dumps({
+            "name": "partner", "nodes": ["partner"], "direction": "inbound", "sender": {"skill": "skill/SKILL.md"},
+        }), encoding="utf-8")
+        res = self.run_amail("relays", "package", "partner", "--json", expect_ok=False)
+        self.assertIn("must equal its folder's name", res.stderr)
+        res = self.run_amail("relays", "package", "nosuch", expect_ok=False)
+        self.assertIn("Unknown relay", res.stderr)
+
+        self.env["AMAIL_READ_ONLY"] = "1"
+        res = self.run_amail("relays", "package", "gmail", "--json", expect_ok=False)
+        self.assertNotEqual(res.returncode, 0)
 
     def test_relay_ids_and_provenance(self) -> None:
         """Relay ids are plain tokens, an id taken by another message is never merged, and concurrent

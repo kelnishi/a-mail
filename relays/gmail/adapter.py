@@ -23,6 +23,10 @@ import sys
 from typing import Any, Dict, List, Tuple
 
 ATTACHMENT_TYPES = frozenset({"text/markdown", "text/plain"})
+# The draft format the chat skill (a-mail-relay/SKILL.md) writes, as its `relay_skill:` line.
+# Bump both together when the format changes; a chat app keeps its skill until the user re-adds it.
+RELAY_SKILL_FORMAT = 1
+APP_NAMES = {"claude": "Claude", "chatgpt": "ChatGPT", "gemini": "Gemini"}
 
 
 class Reject(Exception):
@@ -117,6 +121,20 @@ def build_message(request: Dict[str, Any]) -> bytes:
     for required in ("from", "to", "attachment"):
         if not fields.get(required, "").strip():
             raise Reject(f"The relay draft's frontmatter is missing '{required}'.")
+    skill_format = fields.get("relay_skill", "").strip()
+    if skill_format != str(RELAY_SKILL_FORMAT):
+        app = fields["from"].split("@", 1)[0].split(".", 1)[-1].lower()
+        where = APP_NAMES.get(app, "the chat app")
+        if skill_format.isdigit() and int(skill_format) > RELAY_SKILL_FORMAT:
+            raise Reject(
+                f"This draft comes from a newer a-mail skill (relay_skill {skill_format}) than this a-mail "
+                f"reads ({RELAY_SKILL_FORMAT}); update a-mail on this machine."
+            )
+        raise Reject(
+            f"This draft comes from an outdated a-mail skill in {where} (relay_skill "
+            f"{skill_format or 'missing'}, expected {RELAY_SKILL_FORMAT}). Run /a-mail setup gmail in your "
+            f"coding agent to add the current skill to {where}."
+        )
     to = fields["to"].strip()
 
     subject = " ".join(str(params.get("subject") or "").split())

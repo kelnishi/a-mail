@@ -9,7 +9,8 @@ a-mail moves files on one machine. A **relay** carries mail between that bus and
 | `relay.json` | Yes | The manifest: what the relay is, which nodes it owns, how it is carried. |
 | adapter (e.g. `adapter.py`) | No | An executable that turns the transport's input into one a-mail message. A relay whose transport already carries complete a-mail messages needs none. |
 | carrier instructions (e.g. `CARRIER.md`) | For agent carriers | The steps an agent follows to move mail from the transport into `amail post`. |
-| sender skill (e.g. `sender/SKILL.md`) | No | Instructions for whatever writes into the transport, such as a chat app. |
+| sender skill (e.g. `a-mail-relay/SKILL.md`) | No | A skill for whatever writes into the transport, such as a chat app. Its folder is named after the skill, as chat apps require. |
+| setup instructions (e.g. `SETUP.md`) | With a sender skill | The steps an agent follows, on `/a-mail setup <relay>`, to add the sender skill to the user's apps. |
 | `README.md` | No | The relay's own design note. |
 
 Built-in relays live in the repository's `relays/`; a user's live in `~/.a-mail/relays/<name>/`. A user relay may not take a built-in relay's name, and no relay may claim this machine's own node. `amail relays` (MCP `amail_relays`) lists both, with any manifest it skipped and why.
@@ -28,7 +29,7 @@ Built-in relays live in the repository's `relays/`; a user's live in `~/.a-mail/
   "install_prompt": ["Lines install.sh shows before asking whether to keep the relay on."],
   "adapter": {"command": ["{python}", "adapter.py"]},
   "carrier": {"kind": "agent", "instructions": "CARRIER.md", "requires_tools": ["list_drafts"]},
-  "sender": {"skill": "sender/SKILL.md"}
+  "sender": {"skill": "a-mail-relay/SKILL.md", "setup": "SETUP.md"}
 }
 ```
 
@@ -43,7 +44,8 @@ Built-in relays live in the repository's `relays/`; a user's live in `~/.a-mail/
 | `install_prompt` | The explanation `install.sh` shows before asking. |
 | `adapter.command` | The adapter's argv. `{python}` becomes the Python running a-mail; a part naming a file in the relay's directory becomes its absolute path; any other part, such as a program on `PATH`, passes as written. No part may be an absolute path, start with `~` or contain `..`. Runs with the relay's directory as its working directory. |
 | `carrier.kind` | `agent`: an agent session carries the relay by following `carrier.instructions` when it checks mail, if it has every tool in `requires_tools`. `process`: a program the relay provides carries it. |
-| `sender.skill` | Instructions for the sending side. |
+| `sender.skill` | The sending side's skill. `amail relays package <name>` builds it into `~/.a-mail/chat-skills/<skill>.zip` and `~/.a-mail/chat-skills/<skill>/`, from the installed copy. |
+| `sender.setup` | Agent instructions for adding that skill to the user's apps, run by `/a-mail setup <name>`. They state the goal and the limits; the agent supplies each app's current steps. |
 
 Paths in the manifest must name files inside the relay's directory. Reading a manifest runs no code: `amail relays`, `amail config` and the MCP server only read JSON.
 
