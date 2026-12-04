@@ -90,7 +90,7 @@ The carrier runs when an agent checks mail (a bare `/a-mail`, `amail check`), if
 
 For each draft:
 
-1. List drafts with `list_drafts`, query `in:drafts to:<you>+a-mail@gmail.com` (from `gmail_relay.address`), view `DRAFT_VIEW_FULL`. This gives each draft's ID, message ID, subject, recipients and plain-text body.
+1. List drafts with `list_drafts`, query `to:a-mail`, view `DRAFT_VIEW_FULL`. This gives each draft's ID, message ID, sender, subject, recipients and plain-text body. Keep only drafts addressed to the sender's own plus address (see Configuration).
 2. Find the attachment's name. `get_draft` with `messageFormat: RAW` returns the MIME message, which names each attachment. If that call is refused, `download_gmail_attachment` with the message ID and no file name replies with a numbered list of the draft's attachments.
 3. Download the attachment with `download_gmail_attachment` (message ID and file name). The connector saves it to a local file and returns the path.
 4. Run `amail post --via gmail --subject "<email subject>" --attachment <path> --attachment-name <name> --file -`, with the draft's plain-text body on stdin.
@@ -135,14 +135,18 @@ amail [--home <dir>] post --via gmail --subject <text> --attachment <path> --att
 
 ## Configuration
 
-```json
-"gmail_relay": {
-  "enabled": false,
-  "address": "<you>+a-mail@gmail.com"
-}
-```
+One key, `gmail_relay.enabled`, default `true`. `amail config set` stores it, and `amail` itself does not act on it: the `/a-mail` skill reads it to decide whether to carry.
 
-`amail config set` stores both keys, and `amail` acts on neither. The `/a-mail` skill reads them to decide whether to carry and which drafts to list.
+`install.sh` asks whether to keep the relay on. The question explains what the relay does: it lets the user send from a chat on the web or a phone (ChatGPT, Claude, Gemini) to their code sessions; it uses each app's official Gmail connector and stores no Google credential; drafts are never sent; and it needs the Gmail connector in a code session and the chat-side skill in each chat app. Enter keeps it on.
+
+| Install | Behavior |
+| :--- | :--- |
+| Interactive, no flag | Asks; Enter keeps the relay on. |
+| `--gmail-relay` / `--no-gmail-relay` | Sets the key without asking. |
+| Non-interactive (stdin is not a terminal), or `--dry-run` | Does not ask; a new config gets the default, `true`. |
+| Re-install over a config that has the key | Keeps the user's value unless a flag is given. |
+
+No email address is stored. The carrier finds relay drafts with Gmail's search `to:a-mail` and keeps those whose recipient is the account's own address with `+a-mail` added: `<local>+a-mail@<domain>`, where `<local>@<domain>` is the draft's `sender`.
 
 ## Limits
 
