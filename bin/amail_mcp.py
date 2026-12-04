@@ -623,6 +623,23 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "amail_pending",
+        "description": (
+            "What this session is waiting on, read from the bus: endorsements it minted that are still open "
+            "('expecting'), subagent runs on mail it sent that are still running ('runs'), and requests it sent "
+            "with rsvp 'yes' that are neither closed nor answered ('awaiting_reply'). Use it to answer "
+            "'Are you waiting on any mail?'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Optional session address; defaults to auto-identified self."},
+                "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
+            },
+        },
+        "annotations": {"title": "What am I waiting on", "readOnlyHint": True, "openWorldHint": False},
+    },
+    {
         "name": "amail_tickets",
         "description": (
             "List the live endorsements this session may spend a ticket of: who minted each, the owner's "
@@ -1332,6 +1349,12 @@ def _dispatch_tool(
                 + "A person can also answer it from any app that reads a-mail."
             )
         return hit
+
+    if name == "amail_pending":
+        self_addr = arguments.get("agent") or sess_id.resolve(core, home, cwd=cwd_arg).get("address")
+        if not self_addr:
+            raise core.AmailError("Could not auto-identify this session; pass 'agent' or set AMAIL_AGENT.")
+        return core.pending_core(home, str(self_addr))
 
     if name == "amail_tickets":
         sender_raw = arguments.get("from") or sess_id.resolve(core, home, cwd=cwd_arg).get("address")

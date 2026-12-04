@@ -90,7 +90,7 @@ A request normally waits until you open the receiving session and approve it. Wh
 
 > Be ready: Claude in my-repo will ask you to run the test suite once its fix lands. Go ahead when it does.
 
-or `/a-mail expect claude/my-repo run the test suite and report failures`. The session shows you who, what, how many and until when (one request for two hours unless you say otherwise), and once you agree it mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Ask it "Are you waiting on any mail?" to see what it expects, or tell it to stop waiting. Behind the scenes:
+or `/a-mail expect claude/my-repo run the test suite and report failures`. The session shows you who, what, how many and until when (one request for two hours unless you say otherwise), and once you agree it mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Ask any session "Are you waiting on any mail?" (or "Is there any outstanding mail?") to see what it expects, the subagent runs it started, and the requests it sent that still await a reply (`amail pending`); tell it to stop waiting to end one. Behind the scenes:
 
 ```bash
 ~/.a-mail/bin/amail expect --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h

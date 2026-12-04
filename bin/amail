@@ -6641,6 +6641,106 @@ def cmd_claim(args: argparse.Namespace) -> int:
     return code
 
 
+def pending_core(home: Path, self_addr: str) -> Dict[str, Any]:
+    """What this session is waiting on, read from the bus rather than from the session's memory:
+    endorsements it minted that are still open, subagent runs on mail it sent that are still
+    running, and requests it sent with rsvp 'yes' that are neither closed nor answered."""
+    cfg = load_config(home)
+    agent, scope, _ = parse_address(self_addr, field="agent")
+    me = format_address(agent, scope)
+    current = now_local()
+
+    expecting = list_endorsements_core(home, minter=me)
+
+    replied_to: set = set()
+    open_sent: List[Tuple[str, Path, Dict[str, Any]]] = []
+    for state_label, path in iter_state_files(home, state="all"):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        if meta.get("in_reply_to"):
+            replied_to.add(str(meta["in_reply_to"]))
+        if state_label.startswith("archive"):
+            continue
+        if caller_is_minter(str(meta.get("from") or ""), me, cfg):
+            open_sent.append((state_label, path, meta))
+
+    awaiting: List[Dict[str, Any]] = []
+    sent_ids = set()
+    for state_label, path, meta in open_sent:
+        msg_id = str(meta.get("id") or path.stem)
+        sent_ids.add(msg_id)
+        if str(meta.get("rsvp") or "").lower() != "yes" or msg_id in replied_to:
+            continue
+        where = "unread" if state_label.startswith("inbox") else (
+            "being worked on" if state_label == "processing" else f"queued for {state_label.split('/', 1)[-1]}"
+        )
+        awaiting.append(
+            {
+                "id": msg_id,
+                "thread_name": meta.get("thread_name"),
+                "to": meta.get("to"),
+                "subject": meta.get("subject"),
+                "state": where,
+                "age": format_age(parse_created_at(meta, path), ref=current),
+            }
+        )
+
+    runs: List[Dict[str, Any]] = []
+    jobs_dir = home / "state" / "invocations"
+    if jobs_dir.is_dir():
+        for job_path in sorted(jobs_dir.glob("*.json")):
+            job = _load_invocation_job(home, job_path.stem)
+            if not job or str(job.get("target_id")) not in sent_ids and not _sent_by(home, job, me, cfg):
+                continue
+            job = _refresh_invocation_job(home, job)
+            if job.get("status") == "running":
+                runs.append(_invocation_status_view(home, job))
+
+    return {"agent": me, "expecting": expecting, "runs": runs, "awaiting_reply": awaiting}
+
+
+def _sent_by(home: Path, job: Dict[str, Any], me: str, cfg: Dict[str, Any]) -> bool:
+    """Whether a run's message (wherever it is now) was sent by this session."""
+    try:
+        _, _, meta, _ = find_message(home, str(job.get("target_id") or ""))
+    except AmailError:
+        return False
+    return caller_is_minter(str(meta.get("from") or ""), me, cfg)
+
+
+def cmd_pending(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    self_addr = args.agent or detect_session_identity(home).get("address")
+    if not self_addr:
+        raise AmailError("Could not auto-detect this session's address; pass it (e.g. 'amail pending cli.claude/my-repo').")
+    out = pending_core(home, str(self_addr))
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    if not (out["expecting"] or out["runs"] or out["awaiting_reply"]):
+        print(f"{out['agent']} is not waiting on any mail.")
+        return 0
+    if out["expecting"]:
+        print(f"Expecting ({len(out['expecting'])}):")
+        for view in out["expecting"]:
+            code = ", spend code" if view.get("requires_spend_code") else ""
+            print(
+                f"  {view['id']}  from {view['spender']}: \"{view['words']}\"  "
+                f"{view['tickets_left']} left, until {view['expires_at']} [{view['status']}{code}]"
+            )
+    if out["runs"]:
+        print(f"Subagent runs ({len(out['runs'])}):")
+        for run in out["runs"]:
+            print(f"  {run['target_id']}  [{run.get('thread_name')}]  {run.get('harness')} running since {run.get('started_at')}")
+    if out["awaiting_reply"]:
+        print(f"Awaiting replies ({len(out['awaiting_reply'])}):")
+        for item in out["awaiting_reply"]:
+            print(f"  {item['id']}  [{item.get('thread_name')}]  to {item['to']}: {item['subject']}  ({item['state']}, {item['age']})")
+    return 0
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
     home = get_amail_home(args.home)
@@ -8088,6 +8188,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2.0).")
     p_claim.add_argument("--json", action="store_true", help="Output JSON.")
     p_claim.set_defaults(func=cmd_claim)
+
+    p_pending = subparsers.add_parser(
+        "pending",
+        help=(
+            "Show what this session is waiting on: endorsements it minted that are open, subagent runs on mail "
+            "it sent that are running, and requests it sent with rsvp 'yes' that are neither closed nor answered."
+        ),
+    )
+    p_pending.add_argument("agent", nargs="?", help="Session address (default: auto-detected via whoami).")
+    p_pending.add_argument("--json", action="store_true", help="Output JSON.")
+    p_pending.set_defaults(func=cmd_pending)
 
     p_wait = subparsers.add_parser(
         "wait",

@@ -1132,6 +1132,9 @@ sys.exit(1)
              "expires": "1h", "spend_codes": True},
         )
         self.assertEqual(len(coded["spend_codes"]), 1)
+        # The minter's pending lists the open endorsement; the asker's lists its unanswered request.
+        self.assertEqual([e["id"] for e in self.call_tool("amail_pending", {"cwd": str(minter_repo)})["expecting"]], [coded["id"]])
+        self.assertEqual(self.call_tool("amail_pending", {"cwd": str(asker_repo)})["expecting"], [])
         no_code = self.rpc("tools/call", {"name": "amail_send", "arguments": {
             "cwd": str(asker_repo), "ticket": coded["id"], "subject": "Run", "body": "Please."}})
         self.assertTrue(no_code["result"].get("isError"))

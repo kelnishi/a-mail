@@ -1313,6 +1313,47 @@ class TestAmailCLI(unittest.TestCase):
             "claude/other", "--ticket", plain, "--spend-code", codes[1], "--subject", "x", "--body", "y", expect_ok=False
         ).stderr)
 
+    def test_pending_lists_endorsements_runs_and_unanswered_requests(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        me = "cli.claude/a-mail"
+
+        def pending() -> dict:
+            return json.loads(self._as(me, "pending", "--json").stdout)
+
+        self.assertIn("is not waiting on any mail", self._as(me, "pending").stdout)
+        self.assertEqual(pending(), {"agent": me, "expecting": [], "runs": [], "awaiting_reply": []})
+
+        eid = self._endorse()["id"]
+        send = lambda subject, rsvp, frm=me: json.loads(self._as(
+            frm, "send", "--to", "codex/a-mail", "--subject", subject, "--body", "x", "--rsvp", rsvp, "--json"
+        ).stdout)
+        waiting = send("Review auth", "yes")
+        send("FYI", "no")
+        answered = send("Answered", "yes")
+        closed = send("Closed", "yes")
+        send("Not mine", "yes", frm="cli.claude/elsewhere")
+        self._as("codex/a-mail", "reply", answered["id"], "--body", "done")
+        self.run_amail("close", closed["id"])
+        running = send("Run it", "yes")
+        jobs = self.home / "state" / "invocations"
+        jobs.mkdir(parents=True, exist_ok=True)
+        (jobs / f"{running['id']}.json").write_text(json.dumps({
+            "target_id": running["id"], "thread_name": running["thread_name"], "harness": "codex", "status": "running",
+            "worker_pid": os.getpid(), "started_ts": time.time(), "started_at": "now", "hard_timeout": 600,
+        }), encoding="utf-8")
+
+        out = pending()
+        self.assertEqual([e["id"] for e in out["expecting"]], [eid])
+        self.assertEqual([r["target_id"] for r in out["runs"]], [running["id"]])
+        self.assertEqual(sorted(a["id"] for a in out["awaiting_reply"]), sorted([waiting["id"], running["id"]]))
+        self.assertEqual({a["state"] for a in out["awaiting_reply"]}, {"unread"})
+        text = self._as(me, "pending").stdout
+        for heading in ("Expecting (1):", "Subagent runs (1):", "Awaiting replies (2):"):
+            self.assertIn(heading, text)
+        # Another UI's session in the same project sees none of it.
+        self.assertIn("is not waiting on any mail", self._as("desktop.claude/a-mail", "pending").stdout)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")

@@ -23,7 +23,7 @@ harnesses through a shared local bus at `~/.a-mail/`.
   `amail_check`, `amail_send`, `amail_invoke`, `amail_wait`,
   `amail_invocation`, `amail_reply`, `amail_close`, `amail_retract`,
   `amail_reject`, `amail_move`, `amail_read`, `amail_list`, `amail_agents`,
-  `amail_tickets`, `amail_endorse`, `amail_claim`) are
+  `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending`) are
   available in your toolset, **use them directly** (~2ms persistent local
   server, zero shell or sandbox overhead). The MCP server auto-identifies `<self>` (harness +
   enclosing git project `/<scope>`) from `AMAIL_AGENT`, MCP `clientInfo`, and
@@ -59,7 +59,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
 | `/a-mail unsend <thread_name\|id> [reason]` *(or `/a-mail retract ...`, "unsend that a-mail")* | Cancel any background `amail wait` task you started for it, then pull back the unread inbox / unsent outbox message you sent (`amail_retract` or `amail retract` / `amail unsend`; cannot undo a remote gateway forward already in flight). |
 | `/a-mail expect <who> <what>` *(alias `/a-mail endorse`; or the owner saying a request is coming and approving it: "Be ready: Claude in my-repo will ask you to run the tests; go ahead when it does")* | Run **Workflow 6: Expect Work**. |
-| "Are you waiting on any mail?" / "Stop waiting on <who>" | List or revoke this session's open endorsements (**Workflow 6**). |
+| "Are you waiting on any mail?" / "Is there any outstanding mail?" / "Stop waiting on <who>" | Report what this session is waiting on with `amail_pending` (`amail pending`), or stop waiting (**Workflow 6**). |
 | `/a-mail config` *(or "configure a-mail preferences/aliases")* | Run **Workflow 4: Configure Preferences & Aliases** (`amail config` / `amail aliases`). |
 | `/a-mail setup [<relay>]` *(or "set up the Gmail Relay in my chat apps"; `install.sh` ends by suggesting it)* | Run **Workflow 5: Set Up a Relay in Chat Apps**. |
 
@@ -618,17 +618,23 @@ when Z asks".
 9. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
    `expired`, `revoked` or `ended`.
 
-**Asked "Are you waiting on any mail?"** List this session's open
-endorsements (`amail_endorse` with `action: "list"` and this session as
-`minter`; CLI `amail expect --list --minter <self>`): who, the owner's words,
-tickets left and expiry. Add any `amail wait` you started on a thread you
-sent. Say "nothing" when there is neither.
+**Asked "Are you waiting on any mail?" or "Is there any outstanding mail?"**
+Call `amail_pending` (CLI `amail pending --json`), which reads the bus rather
+than your memory, and report its three parts: what this session expects
+(open endorsements: who, the owner's words, tickets left, expiry), subagent
+runs still going on mail it sent, and requests it sent with `rsvp: yes` that
+are neither closed nor answered (unread, being worked on, or queued for
+another node). Say "nothing" when all three are empty.
 
-**Asked to stop expecting** ("stop waiting on Claude", "cancel that", "never
-mind the test run"): revoke the endorsement it names (`action: "revoke"`;
-CLI `amail expect --revoke <id>`). When several are open and the owner's
-words fit more than one, ask which. "Stop waiting on any mail" revokes all
-of this session's (`revoke_all`; `--revoke-all`).
+**Asked to stop waiting** ("stop waiting on Claude", "cancel that", "never
+mind the test run"): for an endorsement, revoke it (`action: "revoke"`; CLI
+`amail expect --revoke <id>`); for a sent request, stop any background
+`amail wait` you started on it, and offer to unsend it if it is still unread
+(`amail_retract`, as for `/a-mail unsend`); for a subagent run, offer to stop it
+(`amail invocation <id> --stop`). When the owner's words fit more than one,
+ask which. "Stop waiting on any mail" revokes all of this session's
+endorsements (`revoke_all`; `--revoke-all`) and asks before touching sent
+requests or runs.
 
 **Wrapping up.** When the owner ends the session or says they are done,
 offer to revoke what is still open rather than leaving it to go stale.
@@ -650,6 +656,7 @@ offer to revoke what is still open rather than leaving it to go stale.
 | `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--background] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (mail you did not send needs `--approved`, only after Workflow 2 review and explicit human approval), inspect denials, and auto-reply + archive (exit `8` + `post_error` if the run succeeded but the reply could not be posted; `--background` returns at once) |
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --tickets <n> --expires <2h\|1d\|ISO> [--spend-codes] [--stale-after 30m] [--json]` *(alias: `endorse`)* | Workflow 6: approve work ahead of time from this session (the minter), minting single-use tickets (at most 100, expiring within 7 days) |
 | `~/.a-mail/bin/amail expect --list [--for <address>] [--minter <address>] [--all] [--json]` \| `--revoke <id>` \| `--revoke-all` | List endorsements (with `--for`, the live ones that address may spend; with `--minter`, one session's), or revoke them; unclaimed tickets stop at once |
+| `~/.a-mail/bin/amail pending [<self>] [--json]` | What this session is waiting on: open endorsements it minted, subagent runs on mail it sent, and its `rsvp: yes` requests that are neither closed nor answered |
 | `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `5` timeout, `6` ended) |
 | `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter, `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
 | `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
