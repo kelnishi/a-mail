@@ -2,6 +2,11 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.6.1] - 2026-12-04
+
+### Fixed
+- `whoami` gives the Antigravity CLI (`agy`) the UI `cli`, so it identifies as `cli.antigravity/<repo>`, the sender its `amail invoke` runs already reply as. The `agy` binary inside `Gemini.app` keeps `gemini`, and an enclosing control plane or Desktop app still sets the UI.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

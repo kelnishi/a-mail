@@ -3025,9 +3025,43 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(p_harness, "claude")
         self.assertEqual(mock_run.call_count, 1)
 
+        # 6b. The agy binary's path decides the Antigravity UI: the CLI is 'cli', the copy inside
+        #     Gemini.app is 'gemini', and an enclosing control plane still wins.
+        def ancestry(ps_text, leaf, **kw):
+            proc = subprocess.CompletedProcess(args=["ps"], returncode=0, stdout=ps_text, stderr="")
+            with (
+                mock.patch.object(amail_mod.os, "name", "posix"),
+                mock.patch.object(amail_mod.os, "getppid", return_value=leaf),
+                mock.patch.object(amail_mod.subprocess, "run", return_value=proc),
+            ):
+                return amail_mod._detect_from_process_ancestry({}, **kw)
+
+        agy_cli_ps = "2001 1 /bin/zsh\n2002 2001 /Users/u/.local/bin/agy\n2003 2002 /bin/zsh\n"
+        self.assertEqual(ancestry(agy_cli_ps, 2003), ("cli", "proc:agy", "antigravity", "proc:agy"))
+        self.assertEqual(ancestry(agy_cli_ps, 2003, need_harness=False)[:2], ("cli", "proc:agy"))
+        gemini_ps = (
+            "3001 1 /Applications/Gemini.app/Contents/MacOS/Gemini\n"
+            "3002 3001 /Applications/Gemini.app/Contents/Helpers/agy\n"
+            "3003 3002 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(gemini_ps, 3003)[0], "gemini")
+        cursor_ps = (
+            "4001 1 /Applications/Cursor.app/Contents/MacOS/Cursor\n"
+            "4002 4001 /bin/zsh\n"
+            "4003 4002 /opt/homebrew/bin/agy\n"
+            "4004 4003 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(cursor_ps, 4004)[0], "cursor")
+        # whoami composes it: the harness env var gives no UI, so the agy parent supplies 'cli'.
+        with mock.patch.object(
+            amail_mod, "_detect_from_process_ancestry", return_value=("cli", "proc:agy", None, None)
+        ):
+            who_agy = amail_mod.detect_session_identity(self.home, env={"ANTIGRAVITY_AGENT": "1"})
+        self.assertEqual(who_agy["agent"], "cli.antigravity")
+
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.6.0")
+        self.assertEqual(ver_out, "amail 0.6.1")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)

@@ -68,6 +68,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
    - **MCP:** call `amail_whoami` (or omit `agent` / `from` and let the server compose `<ui>.<harness>/<scope>` automatically, e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`).
    - **CLI:** run `~/.a-mail/bin/amail whoami --provider <your-harness>` (for example `amail whoami --provider antigravity`, `claude`, or `codex`).
      - Antigravity IDE / Gemini app → `gemini.antigravity/<repo>`
+     - Antigravity CLI (`agy`) → `cli.antigravity/<repo>`
      - Claude Desktop → `desktop.claude/<repo>`
      - Claude Code CLI → `cli.claude/<repo>`
      - Antigravity inside T3 Code → `t3.antigravity/<repo>`
@@ -77,7 +78,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
 
 | Harness | Native App / CLI | Inside T3 Code |
 | :--- | :--- | :--- |
-| Antigravity | `gemini.antigravity` | `t3.antigravity` |
+| Antigravity | `gemini.antigravity` (IDE, Gemini app) / `cli.antigravity` (`agy` CLI) | `t3.antigravity` |
 | Claude | `desktop.claude` (Desktop) / `cli.claude` (CLI) | `t3.claude` |
 | Codex | `desktop.codex` (Desktop) / `cli.codex` (CLI) | `t3.codex` |
 

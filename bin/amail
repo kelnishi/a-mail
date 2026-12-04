@@ -26,7 +26,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Tuple
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -6348,6 +6348,11 @@ def _detect_from_process_ancestry(
     found_ui_src: Optional[str] = None
     found_harness: Optional[str] = None
     found_harness_src: Optional[str] = None
+    # The Antigravity CLI and the Gemini app's Antigravity mode run the same `agy` binary,
+    # so its path decides the UI: `cli`, or `gemini` inside Gemini.app. An enclosing
+    # control plane or Desktop app found further up still wins.
+    agy_ui: Optional[str] = None
+    agy_ui_src: Optional[str] = None
 
     ui_targets = CONTROL_PLANE_UIS | {"desktop"}
     pid = os.getppid()
@@ -6369,6 +6374,14 @@ def _detect_from_process_ancestry(
         ):
             found_ui = "desktop"
             found_ui_src = f"proc:{base_name}"
+        if base_name.lower() == "agy":
+            if not agy_ui:
+                in_gemini_app = "/gemini.app/" in lower_comm
+                agy_ui = "gemini" if in_gemini_app else "cli"
+                agy_ui_src = "proc:Gemini.app/agy" if in_gemini_app else "proc:agy"
+            if not found_harness:
+                found_harness = "antigravity"
+                found_harness_src = "proc:agy"
         for needle, agent_id in PROCESS_ANCESTRY_PATTERNS:
             if needle in lower_comm:
                 if agent_id in ui_targets:
@@ -6384,6 +6397,8 @@ def _detect_from_process_ancestry(
         if (not need_ui or found_ui) and (not need_harness or found_harness):
             break
         pid = next_pid
+    if not found_ui and agy_ui:
+        found_ui, found_ui_src = agy_ui, agy_ui_src
     return found_ui, found_ui_src, found_harness, found_harness_src
 
 
@@ -6480,6 +6495,7 @@ def detect_session_identity(
 
     Examples:
       - Antigravity IDE / Gemini app -> 'gemini.antigravity/a-mail'
+      - Antigravity CLI (agy)        -> 'cli.antigravity/a-mail'
       - Claude Desktop               -> 'desktop.claude/a-mail'
       - Claude Code CLI              -> 'cli.claude/a-mail'
       - T3 Code + Claude             -> 't3.claude/a-mail'
