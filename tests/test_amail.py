@@ -537,6 +537,10 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn(sent["id"], hso["additionalContext"])
         self.assertIn("Round-trip ping", hso["additionalContext"])
         self.assertNotIn("SECRET_UNTRUSTED_BODY_TOKEN_DO_NOT_LEAK", hso["additionalContext"])
+        # Codex reads the same hookSpecificOutput shape from a SessionStart hook.
+        self.assertEqual(
+            json.loads(self.run_amail("hook-check", "claude", "--format", "codex").stdout), claude_hook
+        )
 
         # Deliver one to antigravity too and verify Antigravity hook format
         self.run_amail(
@@ -4220,7 +4224,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.10.2")
+        self.assertEqual(ver_out, "amail 0.11.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)

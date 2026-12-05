@@ -93,7 +93,7 @@ Each code works once, with one request, so a code that shows up in a transcript 
 
 ## Claiming
 
-`claim` writes the endorsement table and moves mail under `~/.a-mail/`, so a harness that sandboxes shell commands has to run it outside the sandbox, or let the sandbox write there (Claude Code: `sandbox.filesystem.allowWrite`, which `install.sh --sandbox-write` sets). A refused write exits `3` and names the sandbox.
+`claim` writes the endorsement table and moves mail under `~/.a-mail/`, so a harness that sandboxes shell commands has to run it outside the sandbox, or let the sandbox write there (Claude Code: `sandbox.filesystem.allowWrite`; Codex: `sandbox_workspace_write.writable_roots`; `install.sh --sandbox-write` sets both). A refused write exits `3` and names the sandbox.
 
 Only the minting session claims. An address names a project and a UI, and every later session there derives the same one, so an address alone would hand one session's endorsements to the next. Each endorsement is therefore **branded** at mint with the session that minted it: the harness process that both the session's MCP server and its shell commands run under, by process ID and start time. `AMAIL_SESSION_ID` sets the brand where the process list is not available. `claim` and `extend` act only on endorsements with the caller's address and brand. Where neither the endorsement nor the caller has a brand, the address alone decides, because it is the only identity left; on Windows no session has a process brand, so there the address decides unless `AMAIL_SESSION_ID` is set.
 

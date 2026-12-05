@@ -62,10 +62,10 @@ fault. The MCP server runs outside the sandbox, so its tools are not affected.
 | Identifying the session | Reading the process list | `session_unknown` |
 
 When you see one of these signs, run the step outside the sandbox (or through
-the MCP tool) before telling the user anything is down or broken. In Claude
-Code, the user can let the sandbox write to the bus with
-`sandbox.filesystem.allowWrite: ["~/.a-mail"]` in `~/.claude/settings.json`
-(`install.sh --sandbox-write` adds it). Any sandboxed command can then write
+the MCP tool) before telling the user anything is down or broken. The user can let the sandbox write to the bus: in Claude Code with
+`sandbox.filesystem.allowWrite: ["~/.a-mail"]` in `~/.claude/settings.json`,
+in Codex with `sandbox_workspace_write.writable_roots` in `~/.codex/config.toml`
+(`install.sh --sandbox-write` adds both). Any sandboxed command can then write
 mail, so that choice is theirs, not yours.
 
 ## Command Routing (`/a-mail ...`)

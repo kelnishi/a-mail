@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.10.2"
+VERSION = "0.11.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -8726,7 +8726,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             ]
         }
         print(json.dumps(payload))
-    elif fmt in ("claude", "gemini"):
+    elif fmt in ("claude", "codex", "gemini"):
         payload = {
             "hookSpecificOutput": {
                 "hookEventName": args.event,
@@ -9853,7 +9853,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("agent", help="Agent ID to check (e.g. antigravity, claude, codex).")
     p_hook.add_argument(
         "--format",
-        choices=("antigravity", "claude", "gemini", "text"),
+        choices=("antigravity", "claude", "codex", "gemini", "text"),
         default="text",
         help="Output JSON/text format for the target harness hook contract.",
     )
@@ -10078,7 +10078,7 @@ def _sandbox_refusal_reason(home: Path, exc: OSError) -> str:
         f"a-mail could not write {path} ({exc.strerror or 'permission denied'}). A sandbox around this shell "
         f"is the usual cause: run this command outside the sandbox, use the a-mail MCP tools (their server "
         f"runs outside it), or let the sandbox write to {home} (Claude Code: sandbox.filesystem.allowWrite; "
-        f"install.sh --sandbox-write)."
+        f"Codex: sandbox_workspace_write.writable_roots; install.sh --sandbox-write sets both)."
     )
 
 

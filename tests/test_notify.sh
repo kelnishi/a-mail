@@ -154,6 +154,13 @@ else
   echo "  [skip] LaunchAgent checks (non-macOS)"
 fi
 
+# Codex: one a-mail block with the MCP server and the hook, and no writable root without --sandbox-write
+CODEX_TOML="$FAKE_HOME/.codex/config.toml"
+[[ "$(grep -c '^# >>> a-mail' "$CODEX_TOML")" == "1" ]] || fail "Expected one a-mail block in $CODEX_TOML"
+grep -Fq '[mcp_servers.a-mail]' "$CODEX_TOML" || fail "Expected the a-mail MCP server in $CODEX_TOML"
+grep -Fq 'hook-check codex --format codex' "$CODEX_TOML" || fail "Expected the a-mail SessionStart hook in $CODEX_TOML"
+! grep -Fq 'writable_roots' "$CODEX_TOML" || fail "Expected no writable root without --sandbox-write"
+
 # Verify install.sh is idempotent on second run
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harnesses --notifier-mode watchpaths --no-load >/dev/null
 
@@ -264,6 +271,7 @@ PYEOF
 
 echo "[8/8] Verify uninstall.sh cleans up cleanly while preserving 0600 permissions and existing entries"
 HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$UNINSTALL_BIN" >/dev/null
+! grep -Fq 'a-mail' "$FAKE_HOME/.codex/config.toml" 2>/dev/null || fail "Expected uninstall to remove a-mail's Codex block"
 "$PYTHON_BIN" - "$FAKE_HOME/.claude.json" "$FAKE_HOME/.gemini/config/mcp_config.json" "$FAKE_HOME/.t3/userdata/settings.json" <<'PYEOF'
 import json, stat, sys
 from pathlib import Path

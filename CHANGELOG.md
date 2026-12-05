@@ -2,6 +2,13 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.11.0] - 2026-12-05
+
+### Added
+
+- `install.sh` configures Codex when `~/.codex` (or `$CODEX_HOME`) exists, or with `--all-harnesses`. It linked only the skill for Codex, so Codex sessions used the CLI inside Codex's sandbox and heard of no unread mail at session start. One marked block at the end of `config.toml` holds the `a-mail` MCP server (skip with `--no-mcp`), a `SessionStart` hook (skip with `--no-hooks`) and, with `--sandbox-write`, the a-mail home in `sandbox_workspace_write.writable_roots`. a-mail rewrites or removes only that block, and skips a part the user set outside it. Codex runs the hook only after the user trusts it in `/hooks`, and the installer says so. `uninstall.sh` removes the block.
+- `amail hook-check --format codex` prints the `hookSpecificOutput` JSON that Codex's `SessionStart` hooks read.
+
 ## [0.10.2] - 2026-12-05
 
 ### Fixed

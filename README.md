@@ -220,10 +220,11 @@ The notifier is macOS-only and is skipped. If Git converted line endings on chec
 | `~/.gemini/config/mcp_config.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
 | `~/.claude.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
 | `~/.claude/settings.json` | Only with `--sandbox-write`: adds `~/.a-mail` to `sandbox.filesystem.allowWrite`, so Claude Code's Bash sandbox lets CLI calls write to the bus |
+| `~/.codex/config.toml` (or `$CODEX_HOME/`) | If `~/.codex` exists or `--all-harnesses`: one marked `a-mail` block at the end of the file with the `a-mail` MCP server (skip with `--no-mcp`), a `SessionStart` hook (skip with `--no-hooks`) and, with `--sandbox-write`, the a-mail home in `sandbox_workspace_write.writable_roots`. Codex runs the hook only after you trust it in `/hooks`. A part you configured yourself outside the block is skipped |
 | `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/`) | Only if that folder exists: merges an `a-mail` MCP server entry with `AMAIL_UI=t3` for T3 Code agent sessions (skip with `--no-mcp`) |
 | `~/Library/LaunchAgents/io.github.kelnishi.amail.notifier.plist` | Installs & loads passive macOS notifier (macOS only; skip with `--no-notifier`) |
 
-Every JSON config edit preserves existing file permissions (such as `0600` on `~/.claude.json`), creates new files as `0600`, and saves a one-time `0600` `<file>.a-mail.bak` backup before the first edit.
+Every config edit preserves existing file permissions (such as `0600` on `~/.claude.json`), creates new files as `0600`, and saves a one-time `0600` `<file>.a-mail.bak` backup before the first edit. In Codex's TOML config, a-mail rewrites or removes only its own block, between `# >>> a-mail` and `# <<< a-mail`, and leaves the rest of the file byte for byte; with Python 3.11 or later it checks that the result parses before writing.
 
 #### Installer Options
 
@@ -235,7 +236,7 @@ Every JSON config edit preserves existing file permissions (such as `0600` on `~
 - `--no-load`: Write the LaunchAgent plist without calling `launchctl bootstrap`.
 - `--no-hooks`: Skip configuring Tier 2 `SessionStart` hooks.
 - `--no-mcp`: Skip registering the `a-mail` stdio MCP server.
-- `--sandbox-write`: Let Claude Code's Bash sandbox write to the a-mail home. Without it, sandboxed CLI calls that write to the bus (`check`'s housekeeping, `claim`, `send`, a background `wait`) are refused; the MCP tools are unaffected. With it, any sandboxed command can write mail on the bus.
+- `--sandbox-write`: Let Claude Code's and Codex's sandboxes write to the a-mail home. Without it, sandboxed CLI calls that write to the bus (`check`'s housekeeping, `claim`, `send`, a background `wait`) are refused; the MCP tools are unaffected. With it, any sandboxed command can write mail on the bus.
 - `--dry-run`: Print planned changes without modifying the filesystem.
 
 #### Uninstalling

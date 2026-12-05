@@ -45,9 +45,9 @@ Options:
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
-  --sandbox-write             Let Claude Code's Bash sandbox write to the a-mail home, so sandboxed
-                              CLI calls (check, claim, send, a background wait) work. Any sandboxed
-                              command can then write mail on the bus.
+  --sandbox-write             Let Claude Code's and Codex's sandboxes write to the a-mail home, so
+                              sandboxed CLI calls (check, claim, send, a background wait) work. Any
+                              sandboxed command can then write mail on the bus.
   --enable-relay <name>       Turn a relay on without asking (repeatable; e.g. gmail)
   --disable-relay <name>      Turn a relay off without asking (repeatable)
   --dry-run                   Show what would be done without modifying anything
@@ -545,6 +545,42 @@ if [[ "$INSTALL_MCP" -eq 1 ]]; then
   fi
 fi
 
+
+# 4d. Codex: one a-mail block in config.toml holds its MCP server, its SessionStart hook and,
+# with --sandbox-write, the a-mail home as a writable root. The block holds what this install
+# asked for; uninstall.sh removes it.
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+if [[ "$ALL_HARNESSES" -eq 1 || -d "$CODEX_DIR" ]]; then
+  echo "==> Configuring Codex ($CODEX_DIR/config.toml)"
+  CODEX_ARGS=()
+  if [[ "$INSTALL_MCP" -eq 1 ]]; then
+    if [[ "$IS_WINDOWS" -eq 1 ]]; then
+      CODEX_ARGS+=(--mcp-cmd "$(native_path "$PYTHON_BIN")" --script "$(native_path "$REPO_DIR/bin/amail")")
+    else
+      CODEX_ARGS+=(--mcp-cmd "$AMAIL_HOME/bin/amail")
+    fi
+  fi
+  if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
+    CODEX_ARGS+=(--hook-cmd "$(native_path "$AMAIL_HOME/bin/amail")")
+  fi
+  if [[ "$SANDBOX_WRITE" -eq 1 ]]; then
+    CODEX_ARGS+=(--sandbox-write "$(native_path "$AMAIL_HOME")")
+  fi
+  if [[ "${#CODEX_ARGS[@]}" -eq 0 ]]; then
+    echo "  [skip] Codex (--no-mcp and --no-hooks, without --sandbox-write)"
+  elif [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "  [dry-run] write a-mail's block in $CODEX_DIR/config.toml: ${CODEX_ARGS[*]}"
+  else
+    TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-codex "$CODEX_DIR/config.toml" "${CODEX_ARGS[@]}"
+    echo "  [configured] Codex a-mail block in $CODEX_DIR/config.toml (sessions pick it up when they next start)"
+    if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
+      echo "    Codex runs a new hook only after you trust it: open /hooks in Codex and trust a-mail's SessionStart hook."
+    fi
+    if [[ "$SANDBOX_WRITE" -ne 1 ]]; then
+      echo "    Codex's sandbox cannot write to the a-mail home; rerun with --sandbox-write to allow it."
+    fi
+  fi
+fi
 # 5. Install passive macOS LaunchAgent notifier
 if [[ "$INSTALL_NOTIFIER" -eq 1 ]]; then
   if [[ "$(uname -s)" != "Darwin" ]]; then
