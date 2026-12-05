@@ -27,6 +27,8 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - The MCP server notices when its own code changes on disk while it runs, and adds `server_stale` to each tool result until it is reconnected.
 - `SKILL.md`: the skill loads for ticket requests ("Mint a ticket for /my-repo"); a spender given as a bare project takes this session's harness; a purpose with no task is general-purpose.
 - `amail check` and `amail_check` report endorsements under `endorsements`: `inherited` (an ended session's, revoked by the check) and `holding` (this session's open ones), so the first `/a-mail` of a new session reports tickets left behind. `amail_check` also returns `ticket_spends`, as the CLI does.
+- A bare `/<scope>` address takes the caller's own harness wherever an address is taken (`send --to` and `--reply-to`, `expect --for`, `check`, `list`, `count`, and their MCP tools): `/my-repo` from Claude Code is `claude/my-repo`.
+- `claim` keeps waiting on this session's own endorsements when it disposes of inherited ones, and reports them with the result it ends on; an ended wait names the endorsement that expired, was revoked or was spent.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

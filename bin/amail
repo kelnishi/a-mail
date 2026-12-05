@@ -504,6 +504,20 @@ def parse_address(raw: str, field: str = "address") -> Tuple[str, Optional[str],
     return agent, scope, node
 
 
+def expand_bare_scope(raw: Optional[str], self_raw: Optional[str]) -> Optional[str]:
+    """A bare '/<scope>[@<node>]' names a session of the caller's own harness, UI-unqualified:
+    '/my-repo' from 'cli.claude/a-mail' is 'claude/my-repo'. Anything else is returned as given."""
+    text = str(raw or "").strip()
+    if not text.startswith("/") or not self_raw:
+        return raw
+    self_agent, _, _ = parse_address(str(self_raw), field="self")
+    return self_agent.rsplit(".", 1)[-1] + text
+
+
+def _self_address(home: Path) -> Optional[str]:
+    return detect_session_identity(home).get("address")
+
+
 def format_address(agent: str, scope: Optional[str] = None, node: Optional[str] = None) -> str:
     base = f"{agent}/{scope}" if scope else agent
     return f"{base}@{node}" if node else base
@@ -1605,6 +1619,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     model: Optional[str] = None
     scope: Optional[str] = None
     if args.agent:
+        if str(args.agent).startswith("/"):
+            args.agent = expand_bare_scope(args.agent, _self_address(home))
         agent, scope, _ = parse_address(args.agent, field="agent")
         harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     state = args.state
@@ -1925,6 +1941,10 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
         )
     sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
+    if args.to:
+        args.to = expand_bare_scope(args.to, sender_raw)
+    if getattr(args, "reply_to", None):
+        args.reply_to = expand_bare_scope(args.reply_to, sender_raw)
     priority = args.priority.strip().lower()
     if priority not in VALID_PRIORITIES:
         raise AmailError(
@@ -2966,7 +2986,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     registered = set((cfg.get("agents") or {}).keys())
     subagent_cfg = load_subagent_config(cfg)
 
-    recipient_raw: Optional[str] = args.to
+    recipient_raw: Optional[str] = expand_bare_scope(args.to, args.sender or _self_address(home))
     in_reply_to: Optional[str] = getattr(args, "in_reply_to", None)
     if not recipient_raw and in_reply_to:
         try:
@@ -4081,6 +4101,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         raise AmailError(
             "Could not auto-detect session identity; pass an agent (e.g. 'amail check gemini.antigravity/my-repo') or set AMAIL_AGENT."
         )
+    agent_raw = expand_bare_scope(str(agent_raw), _self_address(home)) if str(agent_raw).startswith("/") else agent_raw
     agent, scope, _ = parse_address(str(agent_raw), field="agent")
     harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     display_addr = format_address(agent, scope)
@@ -6339,6 +6360,7 @@ def endorse_core(
     check_mint_pin(home, mint_pin)
     cfg = load_config(home)
     m_agent, m_scope, _, _ = _local_address_parts(minter_raw, "minter", cfg, expand_alias=False)
+    spender_raw = expand_bare_scope(spender_raw, minter_raw) or spender_raw
     p_agent, p_scope, _, _ = _local_address_parts(spender_raw, "spender", cfg, expand_alias=True)
     minter = format_address(m_agent, m_scope)
     spender = format_address(p_agent, p_scope)
@@ -6811,7 +6833,8 @@ def claim_core(
     second ticket.
 
     Only endorsements this session minted (its brand) are claimed. With no IDs, open endorsements
-    an ended session at the same address left behind are revoked and returned as 'inherited'.
+    an ended session at the same address left behind are revoked and returned as 'inherited' (at
+    once when this session holds none of its own; otherwise with the result the wait ends on).
 
     Exit codes: 0 claimed, 4 an endorsement entered its expiry warning (once per expiry), 5 nothing
     arrived before the timeout, 6 every listed endorsement has ended (with no IDs: this session holds
@@ -6829,6 +6852,8 @@ def claim_core(
     deadline = time.time() + max(0.0, float(timeout_s))
     held: Dict[str, Dict[str, Any]] = {}
     views: List[Dict[str, Any]] = []
+    seen: List[str] = []  # with no IDs: every endorsement this wait has covered, to name the one that ended
+    inherited: List[Dict[str, Any]] = []
 
     def _result(event: str, rec: Optional[Dict[str, Any]], **extra: Any) -> Dict[str, Any]:
         # Without a specific endorsement, report the first open one rather than the oldest, which
@@ -6839,6 +6864,8 @@ def claim_core(
         if all_mine or len(eids) > 1:
             out["endorsements"] = views
         out["held"] = list(held.values())
+        if inherited:
+            out["inherited"] = inherited
         out.update(extra)
         return out
 
@@ -6859,19 +6886,18 @@ def claim_core(
                 left = _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
                 if left:
                     _save_endorsements(home, table)
+                    inherited.extend(endorsement_view(rec, now_ts) for rec in left)
+                eids = [eid for eid, rec in at_address if owned_by_session(rec, brand) and rec not in left]
+                for eid in eids:
+                    if eid not in seen:
+                        seen.append(eid)
+                if left and not eids:
+                    # Nothing of this session's own to wait on: the owner's word comes first.
                     views = []
-                    return (
-                        {
-                            "event": "inherited",
-                            "endorsement": None,
-                            "inherited": [endorsement_view(rec, now_ts) for rec in left],
-                            "held": [],
-                        },
-                        9,
-                    )
-                eids = [eid for eid, rec in at_address if owned_by_session(rec, brand)]
+                    return _result("inherited", None), 9
                 if not eids:
-                    views = []
+                    # Name what ended (expired, revoked or spent), not just that nothing is left.
+                    views = [endorsement_view(table[eid], now_ts) for eid in seen if eid in table]
                     return _result("ended", None), 6
             for eid in eids:
                 rec = table.get(eid)
@@ -6973,7 +6999,13 @@ def _print_endorsement(view: Dict[str, Any]) -> None:
 def cmd_endorse(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     if args.list:
-        views = list_endorsements_core(home, spender_for=args.spender, minter=args.minter, include_ended=args.all)
+        me = _self_address(home)
+        views = list_endorsements_core(
+            home,
+            spender_for=expand_bare_scope(args.spender, me),
+            minter=expand_bare_scope(args.minter, me),
+            include_ended=args.all,
+        )
         if args.json:
             print(json.dumps({"endorsements": views}, indent=2))
         elif not views:
@@ -7076,10 +7108,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(wrap_untrusted_body(hit["message"]["body"]))
         print(f"Reply with: amail reply {meta.get('id')} (it goes to {meta.get('from')} only)")
     elif hit["event"] == "inherited":
-        print("An earlier session at this address left endorsements behind. They are revoked; none was claimed:")
-        for old in hit.get("inherited") or []:
-            _print_endorsement(old)
-        print("Tell the owner, and ask whether to mint them again in this session. Then start the wait again.")
+        print("This session holds no open endorsement of its own, so nothing was claimed.")
     elif hit["event"] == "expiring":
         print(
             f"Endorsement {view['id']} ({tickets_label(view)}, \"{view['words']}\") expires at {view['expires_at']}. "
@@ -7090,9 +7119,15 @@ def cmd_claim(args: argparse.Namespace) -> int:
         names = ", ".join(args.endorsement) or "this session's endorsements"
         print(f"No request spent a ticket of {names} within {hit['timeout_seconds']:g}s.", file=sys.stderr)
     elif hit["event"] == "ended":
-        print("No open endorsement is left to claim from.", file=sys.stderr)
+        ended = ", ".join(f"{v['id']} ({v['status']})" for v in hit.get("endorsements") or []) if not args.endorsement else ""
+        print(f"No open endorsement is left to claim from{': ' + ended if ended else ''}.", file=sys.stderr)
     else:
         print(f"Endorsement {view['id']} is {hit['event']}; nothing more will be claimed.", file=sys.stderr)
+    if hit.get("inherited"):
+        print("An earlier session at this address left endorsements behind. They are revoked; none was claimed:")
+        for old in hit["inherited"]:
+            _print_endorsement(old)
+        print("Tell the owner, and ask whether to mint them again in this session.")
     return code
 
 
@@ -7710,6 +7745,8 @@ def cmd_count(args: argparse.Namespace) -> int:
     if args.agent:
         cfg = load_config(home)
         registered = set((cfg.get("agents") or {}).keys())
+        if str(args.agent).startswith("/"):
+            args.agent = expand_bare_scope(args.agent, _self_address(home))
         agent, scope, _ = parse_address(args.agent, field="agent")
         harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
         display_addr: Optional[str] = format_address(agent, scope)

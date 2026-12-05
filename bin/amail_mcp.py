@@ -1083,6 +1083,8 @@ def _dispatch_tool(
         model = None
         scope = None
         if agent_raw:
+            if str(agent_raw).startswith("/"):
+                agent_raw = core.expand_bare_scope(str(agent_raw), sess_id.resolve(core, home, cwd=cwd_arg).get("address"))
             agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
             harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
         state = str(arguments.get("state") or "inbox")
@@ -1178,6 +1180,8 @@ def _dispatch_tool(
             raise core.AmailError(
                 "Could not auto-identify agent; pass 'agent' (e.g. 'gemini.antigravity/my-repo' or 'claude/my-repo') or set AMAIL_AGENT."
             )
+        if str(agent_raw).startswith("/"):
+            agent_raw = core.expand_bare_scope(str(agent_raw), sess_id.resolve(core, home, cwd=cwd_arg).get("address"))
         agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
         harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
         display_addr = core.format_address(agent, scope)
@@ -1415,11 +1419,12 @@ def _dispatch_tool(
     if name == "amail_endorse":
         action = str(arguments.get("action") or "list").strip().lower()
         if action == "list":
+            me = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
             return {
                 "endorsements": core.list_endorsements_core(
                     home,
-                    spender_for=_str_or_none(arguments.get("for")),
-                    minter=_str_or_none(arguments.get("minter")),
+                    spender_for=core.expand_bare_scope(_str_or_none(arguments.get("for")), me),
+                    minter=core.expand_bare_scope(_str_or_none(arguments.get("minter")), me),
                     include_ended=bool(arguments.get("all", False)),
                 )
             }

@@ -1570,6 +1570,24 @@ class TestAmailCLI(unittest.TestCase):
         gone = self._as(minter, "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
         self.assertIn("is revoked", gone.stderr)
 
+    def test_bare_scope_takes_the_callers_harness_everywhere(self) -> None:
+        self.run_amail("init")
+        me = "cli.claude/a-mail"
+        sent = json.loads(self._as(me, "send", "--to", "/other-repo", "--thread-name", "bare", "--subject", "s",
+                                   "--body", "b", "--reply-to", "/a-mail", "--json").stdout)
+        self.assertEqual(sent["to"], "claude/other-repo")
+        self.assertEqual(sent["reply_to"], "claude/a-mail")
+        end = json.loads(self._as(me, "expect", "--for", "/other-repo", "--words", "General-purpose requests",
+                                  "--tickets", "1", "--expires", "2h", "--json").stdout)
+        self.assertEqual(end["spender"], "claude/other-repo")
+        listed = json.loads(self._as(me, "expect", "--list", "--for", "/other-repo", "--json").stdout)["endorsements"]
+        self.assertEqual([e["id"] for e in listed], [end["id"]])
+        checked = json.loads(self._as("cli.claude/other-repo", "check", "/other-repo", "--json").stdout)
+        self.assertEqual(checked["agent"], "claude/other-repo")
+        self.assertEqual(checked["total_unread"], 1)
+        listing = self._as(me, "list", "/other-repo").stdout
+        self.assertIn("bare", listing)
+
     def test_endorsements_are_branded_with_their_session_and_never_inherited(self) -> None:
         self.run_amail("init")
         minter, asker = "cli.claude/a-mail", "cli.claude/other"
@@ -1631,6 +1649,24 @@ class TestAmailCLI(unittest.TestCase):
         text = as_session("live-sibling", "check").stdout
         self.assertIn("open endorsement(s) this session minted", text)
         self.assertIn(sibling["id"], text)
+
+        # A session that holds its own endorsement keeps waiting past an inherited one, and
+        # reports it with the result the wait ends on.
+        own = mint("third-session", "write the notes")
+        gone = mint("old-session", "tidy the inbox")
+        self._edit_endorsement(gone["id"], heartbeat_ts=time.time() - 3600)
+        waited = as_session("third-session", "claim", "--timeout", "0.5", "--interval", "0.1", "--json", expect_ok=False)
+        self.assertEqual(waited.returncode, 5)
+        body = json.loads(waited.stdout)
+        self.assertEqual([e["id"] for e in body["inherited"]], [gone["id"]])
+        self.assertEqual(body["endorsement"]["id"], own["id"])
+        # When the last of its own expires mid-wait, the result names it.
+        self._edit_endorsement(own["id"], expires_ts=time.time() + 1)
+        ended = as_session("third-session", "claim", "--timeout", "10", "--interval", "0.2", "--json", expect_ok=False)
+        self.assertEqual(ended.returncode, 6)
+        body = json.loads(ended.stdout)
+        self.assertEqual(body["endorsement"]["id"], own["id"])
+        self.assertEqual(body["endorsement"]["status"], "expired")
 
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")

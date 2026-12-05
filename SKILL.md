@@ -96,6 +96,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
   - Mail addressed to a specific UI (e.g. `t3.claude/a-mail`, `desktop.claude/a-mail`, `gemini.antigravity/a-mail`) is **only** visible to that UI (other UIs hide it).
   - Mail addressed to a bare harness (e.g. `claude/a-mail` from `/a-mail Opus ...`) has no UI pinned, so by default (`routing.receive_unqualified_ui: true`) whichever UI for that harness checks `/a-mail` sees it — and its reply pins the thread to its `<ui>.<harness>/<scope>`. Set `routing.receive_unqualified_ui: false` for strict UI-only checking (which surfaces an `also_unread` hint instead).
 - **Scoped session (same machine)**: `[<ui>.]<harness>/<scope>` (e.g., `desktop.claude/my-repo`, `t3.antigravity/my-repo`) — checking a scoped address shows unscoped mail plus matching-scope mail (hiding other scopes); checking bare `<harness>` shows all mail in `inbox/<harness>/`.
+- **Bare `/<scope>`**: an address with no harness (`/my-repo`, `/my-repo@gpu-box`) takes the caller's own harness, UI-unqualified: `/my-repo` from `cli.claude/a-mail` is `claude/my-repo`. It works wherever an address is taken (`send`, `--reply-to`, `expect --for`, `check`, `list`).
 - **Auto-expanding omitted `/<scope>`**: When sending from a scoped session (e.g., `gemini.antigravity/a-mail`) and the user omits `/<scope>` on the recipient (e.g., `/a-mail t3.claude ...` or `/a-mail claude@gpu-box ...`), assume the same project scope (`t3.claude/a-mail`, `claude/a-mail@gpu-box`). Controlled by `routing.inherit_scope` (default: `true`; override per message with `--broadcast` / `broadcast: true`).
 - **UI prefix (`t3.` / `desktop.` / `gemini.` vs auto-inherit)**: By default (`routing.inherit_ui: false`), bare recipients like `claude` or `Opus` stay UI-unqualified (`claude/<scope>`), while `t3.claude`, `desktop.opus`, or `gemini.agy` explicitly target a specific UI. Users who work primarily inside one UI can enable `routing.inherit_ui: true` so bare recipients inherit `<ui>.` automatically (with `--any-ui` / `any_ui: true` to send UI-unqualified mail).
 - **Model, harness & UI aliases**: Built-in and user-configured aliases (`amail aliases`) expand automatically on `send` and attach `requested_model` to the message header when applicable:
@@ -634,7 +635,9 @@ when Z asks".
    and claim with the CLI, and tell the owner to reconnect a-mail. If no wait is running, start
    `~/.a-mail/bin/amail claim --timeout 7200 --json` as a background task:
    with no IDs it covers every open endorsement this session minted,
-   including ones minted later, so one wait is enough. Tell the owner, in one
+   including ones minted later, so one wait is enough. `claim` writes to
+   `~/.a-mail/state/`, so where your harness sandboxes shell commands, run it
+   outside the sandbox (it exits `3` with `Operation not permitted` inside one). Tell the owner, in one
    line, what you are watching for and until when. With spend codes, show the
    owner every code in the result: they are not shown again, the owner hands
    one to each asking session, and they never go in mail. Askers see the
@@ -667,7 +670,7 @@ when Z asks".
 10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
     `expired`, `revoked` or `ended`.
 
-**When `claim` or a mail check reports `inherited`** (`claim` exits `9`): an earlier session at this
+**When `claim` or a mail check reports `inherited`** (`claim` exits `9` when this session holds no endorsement of its own; otherwise it keeps waiting and lists them with the result it ends on): an earlier session at this
 address, which has ended, minted those endorsements, and the owner never gave
 them to you. a-mail has already revoked them and claimed nothing. Tell the
 owner what was left behind: for each, who could spend it, the owner's words,

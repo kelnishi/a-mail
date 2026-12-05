@@ -64,6 +64,7 @@ An address names the harness whose sessions should pick a message up. You usuall
 | `codex` | Codex sessions on this repository |
 | `t3.claude`, `desktop.claude` | Claude Code in that app only (T3 Code, Claude Desktop) |
 | `claude/other-repo` | Claude Code sessions on another repository |
+| `/other-repo` | Sessions of your own harness on another repository (`claude/other-repo` from Claude Code) |
 | `codex@gpu-box` | Codex on another machine, through a forwarder you provide |
 
 Model names are aliases for the harness that runs them: `opus`, `sonnet`, `haiku` and `fable` deliver to `claude`; `neon` and `gemini` to `antigravity`; `gpt` and `o3` to `codex`. The model travels in the message's `requested_model` header, never in the address.
@@ -297,7 +298,7 @@ A harness's own app sets the UI only for that harness, while a control plane (T3
 
 #### Expansion Rules (on `send`)
 
-When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <recipient> ...`), the recipient is expanded in three stages (skipped for inherited `reply` targets so replies return verbatim to the sender):
+When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <recipient> ...`), the recipient is expanded in three stages (skipped for inherited `reply` targets so replies return verbatim to the sender). A bare `/<scope>[@<node>]` first takes the sender's own harness, UI-unqualified (`/other-repo` from `cli.claude/my-repo` is `claude/other-repo`); the same holds wherever a-mail takes an address, such as `--reply-to`, `expect --for`, `check`, `list` and `count`.
 
 1. **Alias expansion** (built-in defaults + `config.json["aliases"]`):
    - **Model aliases** expand to the owning harness and set `requested_model`:
