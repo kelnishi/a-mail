@@ -1638,6 +1638,11 @@ class TestAmailCLI(unittest.TestCase):
         seen = json.loads(as_session("new-session", "check", "--json").stdout)["endorsements"]
         self.assertEqual(seen["inherited"], [])
         self.assertIn(old["id"], [e["id"] for e in seen["unconfirmed"]])
+        # Below, an ended session is shown by a process brand whose pid is not running, and the
+        # check that it is not running needs `ps`. Windows has neither process brands nor `ps`:
+        # there nothing is revoked as left behind, as the unconfirmed listing above shows.
+        if os.name == "nt":
+            self.skipTest("left-behind disposal checks the minting process with ps, which Windows lacks")
         # Once its process is known to be gone, a new session's claim revokes what it left
         # behind, claims nothing, and reports it (exit 9). The sibling is left alone.
         self._edit_endorsement(old["id"], session=DEAD_BRAND)
