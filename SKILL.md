@@ -598,7 +598,7 @@ when Z asks".
    | Field | Default |
    | :--- | :--- |
    | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). |
-   | **What** | The owner's words, quoted as given. Briefs are compared with them, so do not paraphrase. |
+   | **What** | The owner's words, quoted as given. Briefs are compared with them, so do not paraphrase. When the owner asks only for tickets and names no work ("give Claude in my-repo a ticket"), use `General-purpose requests from <who>` and say so on the card: these tickets cover any request that sender makes, held only by the safety rules. |
    | **How many** | 1. **Standing** (no count, `standing: true`, `--standing`) when they say "any", "all", "whatever comes" or cannot say how many, as for a reviewer session ("review anything Claude in my-repo sends you today"). |
    | **Until** | 2 hours, or the end of the day when they said "today"; at most 7 days. |
    | **Spend code** | Off. Suggest it when **who** is broad, or when they want only a session they choose to spend it ("only that session"). |
@@ -606,7 +606,10 @@ when Z asks".
 3. **Confirm the card in one question** with your harness's multiple-choice
    dialog: *"I'll take 1 request from Claude in a-mail-receive to 'run the
    test suite once its fix lands', until 4:30 pm. Expect it?"* with
-   **Expect**, **Edit** and **Cancel**. Mint only on **Expect**.
+   **Expect**, **Edit** and **Cancel**. Mint only on **Expect**. For
+   general-purpose tickets, the card says so plainly: *"I'll take 1
+   general-purpose request from Claude in a-mail-receive (any task it asks
+   for), until 4:30 pm. Expect it?"*
 4. **Mint, then wait.** Call `amail_endorse` with `action: "mint"` (CLI
    `amail expect --for <address> --words "<owner's words>" --tickets <n>
    --expires <2h|1d|ISO-8601>`, `--spend-codes` when chosen). The minter is

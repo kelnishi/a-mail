@@ -111,7 +111,7 @@ class TestAmailCLI(unittest.TestCase):
             "--json",
         )
         sent = json.loads(proc.stdout)
-        self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{4}$")
+        self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{8}$")
         self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{6}$")
         self.assertIsNone(sent["in_reply_to"])
         self.assertEqual(sent["from"], "antigravity")

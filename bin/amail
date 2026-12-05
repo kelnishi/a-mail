@@ -959,8 +959,10 @@ def derive_thread_name(subject: str, max_words: int = 4, max_len: int = 28) -> s
 
 
 def generate_message_id(dt: datetime.datetime) -> str:
+    # 32 random bits per second; 16 bits let two messages written in the same second collide.
+    # Readers take any suffix length, so IDs with 4 hex digits stay valid.
     stamp = dt.strftime("%Y%m%d_%H%M%S")
-    suffix = secrets.token_hex(2)
+    suffix = secrets.token_hex(4)
     return f"amail_{stamp}_{suffix}"
 
 

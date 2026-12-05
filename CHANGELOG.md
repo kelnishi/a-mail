@@ -22,6 +22,8 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - Standing endorsements: `amail expect --standing` (MCP `standing: true`) covers any number of matching requests until it expires, instead of a ticket count.
 - Expiry warnings: an open endorsement's minter `claim` returns `expiring` (exit `4`) once per expiry, `--warn-before` ahead (default 30 minutes), and `amail expect --extend <id> --expires <...>` (MCP `action: "extend"`) moves the expiry later, as the minter only and within 7 days of now.
 - Endorsements are branded with the session that minted them (the harness process both its MCP server and shell commands run under; `AMAIL_SESSION_ID` overrides), and only that session claims or extends them. A new session at the same address no longer inherits them: its `claim` revokes the ones an ended session left behind and returns `inherited` (exit `9`) so the agent can tell the owner and offer to mint them again. `--revoke-all` and `pending` cover only the calling session's own.
+- Message IDs carry 8 random hex digits instead of 4 (`amail_<YYYYMMDD>_<HHMMSS>_<8 hex>`), so two messages written in the same second no longer risk the same ID. IDs with 4 hex digits stay valid everywhere.
+- `SKILL.md` Workflow 6: when the owner asks only for tickets and names no work, the card says they are for general-purpose requests (`General-purpose requests from <who>`).
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed
