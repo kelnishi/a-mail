@@ -2,6 +2,28 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.10.1] - 2026-12-04
+
+### Fixed
+
+- A request naming an endorsement that had ended (no tickets left, expired or revoked) was left in the inbox with no reason, and `claim` listed nothing in `held`. `claim` lists it in `held` with the reason, whether or not it names the endorsement. ([#25](https://github.com/kelnishi/a-mail/issues/25))
+
+### Added
+
+- `check` gives each ticketed request a `ticket_status`: the endorsement's status, `unknown` when no endorsement with that id is on the bus, and the reason it was not claimed.
+
+## [0.10.0] - 2026-12-04
+
+### Changed
+
+- Outside a git repo, CLI commands name a session after its folder, as the MCP server does, so a ticket minted over MCP is claimed by the background `amail claim`. Before, the CLI gave plain `<ui>.<harness>` there and refused to claim it. Home, `/` and temporary folders name no project. A session that ran the CLI from a non-git folder gets a new address; endorsements it minted under the old one are claimed by setting `AMAIL_AGENT` to it, or minted again. ([#26](https://github.com/kelnishi/a-mail/issues/26))
+- Workflow 6: for a spender on another machine with no project named, the minting session asks which project, or any, instead of assuming its own. A guessed project that does not match the sender is never spent.
+
+### Added
+
+- `claim` with no IDs reports `none_found` (exit `6`) when this session's address never minted an endorsement, instead of `ended`. It names the `address` it checked, and `nearby` lists open endorsements minted at another project of the same harness.
+- `check` lists unread mail in the same harness inbox addressed to another project under `also_unread`, with `kind: other_project`. A scoped check hides that mail, and a sender may have guessed the project.
+
 ## [0.9.1] - 2026-12-04
 
 ### Changed

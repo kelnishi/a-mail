@@ -256,7 +256,7 @@ Every `a-mail` address follows a single canonical grammar:
 | :--- | :--- | :--- |
 | `<ui>.` | No | Frontend or multi-agent control plane (`gemini`, `desktop`, `cli`, `t3`, `conductor`, `cursor`, `windsurf`, `opencode`). Shorthands `t3code` and `t3-code` normalize to `t3`. |
 | `<harness>` | Yes | Underlying AI harness that owns the inbox directory `~/.a-mail/inbox/<harness>/` (`antigravity`, `claude`, `codex`, or custom agents added with `amail agents add`). |
-| `/<scope>` | No | Project or repository slug (auto-detected from the enclosing `.git` root, or workspace env vars like `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`). |
+| `/<scope>` | No | Project or repository slug: the enclosing `.git` root, else a workspace env var like `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`, else the folder's own name. Home, `/` and temporary folders name no project. |
 | `@<node>` | No | Target machine name for multi-machine forwarding (see [Multi-Machine Forwarding](#multi-machine-forwarding-node)). In an endorsement's spender only, `@any` means every node. |
 
 Model preferences (such as `Opus` or `Gemini Neon`) travel in the `requested_model` frontmatter header rather than in the address, and are set automatically by model aliases or `--requested-model`.
