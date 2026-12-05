@@ -115,7 +115,7 @@ A claimed request is answered to its sender only. `reply` and `send --in-reply-t
 
 An owner who expects requests but cannot say how many (a session set up to review whatever another sends it, say) mints a **standing** endorsement: `amail expect --for <address> --words "..." --standing --expires 8h`. It covers any number of matching requests until it expires, is revoked, or goes stale; its claims are counted (`requests_claimed`) but never spend it. Spend codes are one per ticket, so they need `--tickets`.
 
-The bound on the work is time and the owner's words rather than a count. Each claimed request still gets the minter's comparison with the words, a reply only to its sender, and a spend notice to the project it names.
+The bound on the work is time and the owner's words rather than a count. An owner who wants a count as well adds `--max-requests <n>`: after `n` claims the endorsement is spent, as a counted one is when its last ticket goes. Without it, nothing limits how many requests a session stating the spender's address gets claimed before the endorsement expires, and `--extend` can move that expiry up to 7 days ahead each time. Each claimed request still gets the minter's comparison with the words, a reply only to its sender, and a spend notice to the project it names.
 
 ## Expiry warnings and extending
 
@@ -136,7 +136,7 @@ Four things bound what a session that states another address can do:
 - **Addresses are derived where they matter.** A spend, a mint and a claim each take the address a-mail derives for the session; `--from` and `--minter` are refused there, and `receive --local` refuses a `ticket` header. A session that fakes its working directory or `AMAIL_AGENT` still passes.
 - **The reply goes to the matched address.** A session that spends another project's ticket gets the work done and never sees the answer; that project's sessions do.
 - **Every spend is shown to the project it names.** For 24 hours, `amail check` lists each spend made in a project's name to every session there that checks (JSON `ticket_spends`). Reading the notice clears nothing, so the session that made a spend cannot hide it, and the owner can revoke.
-- **The work is capped.** One single-use ticket buys work the owner already described to the minter in their own words. A spoofer can burn a ticket and trigger that work; it can neither read the result nor widen the work. The minter compares each brief with the owner's words and holds anything outside them.
+- **The work is capped.** One single-use ticket buys work the owner already described to the minter in their own words. A standing endorsement has no tickets: time and the owner's words bound it, and a count only when it was minted with `--max-requests`. A spoofer can burn a ticket and trigger that work; it can neither read the result nor widen the work. The minter compares each brief with the owner's words and holds anything outside them.
 
 Between machines, the sending node is proven by the transport (`receive --expected-from-node`). Until a transport offers ticket lookup, `claim` holds any request with a recorded origin.
 

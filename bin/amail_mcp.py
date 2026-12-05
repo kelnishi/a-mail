@@ -696,6 +696,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "With mint: no ticket count; any number of matching requests until it expires.",
                 },
+                "max_requests": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "description": "With mint and standing: the most requests it covers before it is spent (no cap when omitted).",
+                },
                 "warn_before": {
                     "type": "string",
                     "description": "With mint: how long before expiry amail_claim reports 'expiring' (default '30m').",
@@ -1485,6 +1491,7 @@ def _dispatch_tool(
             mint_pin=_str_or_none(arguments.get("mint_pin")),
             standing=standing,
             warn_before=_str_or_none(arguments.get("warn_before")),
+            max_requests=_int_or_none(core, arguments.get("max_requests"), "max_requests"),
         )
 
     if name == "amail_claim":

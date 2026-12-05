@@ -1524,6 +1524,19 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("Spend codes are one per ticket", coded.stderr)
         neither = mint(expect_ok=False)
         self.assertIn("--tickets or --standing", neither.stderr)
+        self.assertIn("caps a standing", mint("--tickets", "2", "--max-requests", "3", expect_ok=False).stderr)
+        self.assertIn("--max-requests must be", mint("--standing", "--max-requests", "0", expect_ok=False).stderr)
+
+        # An optional cap: a standing endorsement with --max-requests is spent after that many claims.
+        capped = json.loads(mint("--standing", "--max-requests", "2").stdout)
+        self.assertEqual(capped["max_requests"], 2)
+        for n in range(2):
+            self._spend(asker, "--ticket", capped["id"], "--to", minter, "--subject", f"Capped {n}", "--body", "x", "--rsvp", "yes")
+            self.assertEqual(self._claim(capped["id"], "--json").returncode, 0)
+        self.assertIn("standing, 2/2 requests", self._as(minter, "expect", "--list", "--all").stdout)
+        self.assertIn("is spent", self._spend(asker, "--ticket", capped["id"], "--to", minter, "--subject", "Third",
+                                              "--body", "x", expect_ok=False).stderr)
+        self._as(minter, "expect", "--revoke", capped["id"])
 
         # An older counted endorsement, spent, stays in the claim's set (it can still finish a recovery).
         used = json.loads(mint("--tickets", "1").stdout)["id"]

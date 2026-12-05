@@ -30,6 +30,7 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - A bare `/<scope>` address takes the caller's own harness wherever an address is taken (`send --to` and `--reply-to`, `expect --for`, `check`, `list`, `count`, and their MCP tools): `/my-repo` from Claude Code is `claude/my-repo`.
 - `claim` keeps waiting on this session's own endorsements when it disposes of inherited ones, and reports them with the result it ends on; an ended wait names the endorsement that expired, was revoked or was spent.
 - An endorsement is revoked as left behind only when its minting process is known to be gone. One whose session cannot be checked is listed as `unconfirmed` and left alone, and a caller with no brand (a sandboxed shell cannot read the process list) claims, extends and lists no branded endorsement and reports `session_unknown` with the reason.
+- `--max-requests <n>` (MCP `max_requests`) caps a standing endorsement: it is spent after `n` claims. It is optional; without it, time and the owner's words bound a standing endorsement.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

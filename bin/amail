@@ -6217,7 +6217,11 @@ def endorsement_status(rec: Dict[str, Any], now_ts: Optional[float] = None) -> s
         return "revoked"
     if now_ts >= float(rec.get("expires_ts") or 0):
         return "expired"
-    if not rec.get("standing") and int(rec.get("tickets_left") or 0) <= 0:
+    if rec.get("standing"):
+        cap = rec.get("max_requests")
+        if cap and len(rec.get("claims") or []) >= int(cap):
+            return "spent"
+    elif int(rec.get("tickets_left") or 0) <= 0:
         return "spent"
     if now_ts - float(rec.get("heartbeat_ts") or 0) > float(rec.get("stale_after") or ENDORSEMENT_DEFAULT_STALE_SECONDS):
         return "stale"
@@ -6247,6 +6251,7 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         view["warn_at"] = _ts_iso(float(rec["warn_ts"]))
     if rec.get("standing"):
         view["requests_claimed"] = len(rec.get("claims") or [])
+        view["max_requests"] = rec.get("max_requests")
     if rec.get("codes"):
         view["spend_codes_unused"] = sum(
             1 for c in rec["codes"] if isinstance(c, dict) and not c.get("reserved_by") and not c.get("used")
@@ -6261,11 +6266,14 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
 def tickets_label(view: Dict[str, Any]) -> str:
     """'standing' for an endorsement with no count, else 'left/total'."""
     if view.get("standing"):
+        if view.get("max_requests"):
+            return f"standing, {view.get('requests_claimed') or 0}/{view['max_requests']} requests"
         return "standing"
     return f"{view.get('tickets_left')}/{view.get('tickets')}"
 
 
 ENDORSEMENT_DEFAULT_WARN_SECONDS = 30 * 60
+ENDORSEMENT_MAX_REQUESTS = 1000
 
 
 def _warn_ts(expires_ts: float, now_ts: float, warn_before: Optional[float]) -> float:
@@ -6359,9 +6367,10 @@ def endorse_core(
     mint_pin: Optional[str] = None,
     standing: bool = False,
     warn_before: Optional[str] = None,
+    max_requests: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Mint an endorsement: a fixed number of single-use tickets, or (standing) any number of
-    requests until it expires. Both expire within 7 days and go stale without a watcher."""
+    requests until it expires, up to max_requests when given. Both expire within 7 days and go stale without a watcher."""
     _refuse_endorsing_in_subagent()
     check_mint_pin(home, mint_pin)
     cfg = load_config(home)
@@ -6380,6 +6389,12 @@ def endorse_core(
             raise AmailError("A standing endorsement has no ticket count; give --standing or --tickets, not both.")
         if spend_codes:
             raise AmailError("Spend codes are one per ticket, so they need --tickets; a standing endorsement has no count.")
+        if max_requests is not None and (
+            isinstance(max_requests, bool) or not isinstance(max_requests, int) or not 1 <= max_requests <= ENDORSEMENT_MAX_REQUESTS
+        ):
+            raise AmailError(f"--max-requests must be a whole number from 1 to {ENDORSEMENT_MAX_REQUESTS}.")
+    elif max_requests is not None:
+        raise AmailError("--max-requests caps a standing endorsement; with --tickets, the ticket count is the cap.")
     elif isinstance(tickets, bool) or not isinstance(tickets, int) or not 1 <= tickets <= ENDORSEMENT_MAX_TICKETS:
         raise AmailError(
             f"--tickets must be a whole number from 1 to {ENDORSEMENT_MAX_TICKETS} (or use --standing for any number)."
@@ -6407,6 +6422,7 @@ def endorse_core(
         "standing": bool(standing),
         "tickets": None if standing else tickets,
         "tickets_left": None if standing else tickets,
+        "max_requests": max_requests if standing else None,
         "created_at": format_iso_timestamp(now_dt),
         "expires_ts": expires_ts,
         "expires_at": _ts_iso(expires_ts),
@@ -7135,6 +7151,7 @@ def cmd_endorse(args: argparse.Namespace) -> int:
         mint_pin=args.mint_pin,
         standing=bool(args.standing),
         warn_before=args.warn_before,
+        max_requests=args.max_requests,
     )
     if args.json:
         print(json.dumps(view, indent=2))
@@ -8868,6 +8885,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--standing",
         action="store_true",
         help="No ticket count: any number of matching requests until it expires (instead of --tickets).",
+    )
+    p_endorse.add_argument(
+        "--max-requests",
+        type=int,
+        help="With --standing: the most requests it covers before it is spent (no cap when omitted).",
     )
     p_endorse.add_argument(
         "--warn-before",
