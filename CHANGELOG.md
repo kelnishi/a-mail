@@ -11,7 +11,7 @@ All notable changes to **a-mail** are documented in this file.
 
 ### Added
 
-- `claim` with no IDs reports `none_found` (exit `6`) when this session's address never minted an open endorsement, instead of `ended`. It names the `address` it checked, and `nearby` lists open endorsements minted at another project of the same harness.
+- `claim` with no IDs reports `none_found` (exit `6`) when this session's address never minted an endorsement, instead of `ended`. It names the `address` it checked, and `nearby` lists open endorsements minted at another project of the same harness.
 - `check` lists unread mail in the same harness inbox addressed to another project under `also_unread`, with `kind: other_project`. A scoped check hides that mail, and a sender may have guessed the project.
 
 ## [0.9.1] - 2026-12-04

@@ -5933,7 +5933,7 @@ emit({"status": "SUCCESS", "response": "too late"})
         self.assertEqual([n["id"] for n in hit["nearby"]], [eid])
         self.assertEqual(hit["nearby"][0]["minter"], "cli.claude/test")
         text = self._as("cli.claude", "claim", expect_ok=False)
-        self.assertIn("minted no open endorsement", text.stderr)
+        self.assertIn("minted no endorsement here", text.stderr)
         self.assertIn(eid, text.stderr)
         # Another harness's endorsement is not nearby.
         other = json.loads(self._as("cli.codex", "claim", "--json", expect_ok=False).stdout)
@@ -5942,6 +5942,9 @@ emit({"status": "SUCCESS", "response": "too late"})
         self._as("cli.claude/test", "expect", "--revoke", eid)
         ended = json.loads(self._as("cli.claude/test", "claim", eid, "--json", expect_ok=False).stdout)
         self.assertEqual(ended["event"], "revoked")
+        # With no IDs, a session whose only endorsement was revoked hears 'ended', not 'none_found'.
+        gone = self._as("cli.claude/test", "claim", "--json", expect_ok=False)
+        self.assertEqual((gone.returncode, json.loads(gone.stdout)["event"]), (6, "ended"))
 
         # check names unread mail for another project of the same harness, which it hides.
         self._as("cli.codex/x", "send", "--to", "claude/izakaya", "--subject", "s", "--body", "b",

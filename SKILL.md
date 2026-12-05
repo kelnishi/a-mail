@@ -685,7 +685,7 @@ when Z asks".
    refused under step 1. Then start the wait again.
 10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
     `expired`, `revoked` or `ended`. `none_found` means this session's
-    address never minted an open endorsement: nothing ended. Its `nearby` lists
+    address never minted an endorsement: nothing ended. Its `nearby` lists
     open endorsements minted at another project of the same harness, usually
     this session under another name; tell the owner the address `claim` checked
     (`address`) and which endorsement is nearby.

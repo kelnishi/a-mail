@@ -119,7 +119,7 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 | `4` | `expiring`: an open endorsement entered its warning window; reported once per expiry |
 | `9` | `inherited`: endorsements an ended session at this address left behind were revoked; the result lists them |
 | `5` | `timeout`: nothing arrived |
-| `6` | `revoked`, `expired` or `spent`: the endorsement has ended (`ended` when several are covered and all have ended). `none_found` when this session's address never minted an open endorsement, with `nearby` listing open ones minted at another project of the same harness |
+| `6` | `revoked`, `expired` or `spent`: the endorsement has ended (`ended` when several are covered and all have ended). `none_found` when this session's address never minted an endorsement, with `nearby` listing open ones minted at another project of the same harness |
 
 ## Replying
 

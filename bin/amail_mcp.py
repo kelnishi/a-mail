@@ -757,7 +757,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "outside them), 'inherited' (endorsements an ended session at this address left behind: they are "
             "revoked and listed; tell the owner and ask whether to mint them again here), 'expiring' (once per expiry, when an endorsement enters its warning window: tell the "
             "owner and extend it only on their yes), 'timeout', or the end ('revoked', 'expired', 'spent', or "
-            "'ended' when none is open), or 'none_found' when this session's address never minted an open "
+            "'ended' when none is open), or 'none_found' when this session's address never minted an "
             "endorsement ('nearby' lists open ones minted at another project of the same harness: usually "
             "the session was named differently where it minted). Requests "
             "it cannot claim are listed under 'held' and wait in the inbox for the usual approval."
