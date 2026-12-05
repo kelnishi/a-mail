@@ -219,6 +219,7 @@ The notifier is macOS-only and is skipped. If Git converted line endings on chec
 | `~/.claude/settings.json` | Merges passive `SessionStart` hook (skip with `--no-hooks`) |
 | `~/.gemini/config/mcp_config.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
 | `~/.claude.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
+| `~/.claude/settings.json` | Only with `--sandbox-write`: adds `~/.a-mail` to `sandbox.filesystem.allowWrite`, so Claude Code's Bash sandbox lets CLI calls write to the bus |
 | `~/.t3/userdata/settings.json` (or `$T3CODE_HOME/userdata/`) | Only if that folder exists: merges an `a-mail` MCP server entry with `AMAIL_UI=t3` for T3 Code agent sessions (skip with `--no-mcp`) |
 | `~/Library/LaunchAgents/io.github.kelnishi.amail.notifier.plist` | Installs & loads passive macOS notifier (macOS only; skip with `--no-notifier`) |
 
@@ -234,6 +235,7 @@ Every JSON config edit preserves existing file permissions (such as `0600` on `~
 - `--no-load`: Write the LaunchAgent plist without calling `launchctl bootstrap`.
 - `--no-hooks`: Skip configuring Tier 2 `SessionStart` hooks.
 - `--no-mcp`: Skip registering the `a-mail` stdio MCP server.
+- `--sandbox-write`: Let Claude Code's Bash sandbox write to the a-mail home. Without it, sandboxed CLI calls that write to the bus (`check`'s housekeeping, `claim`, `send`, a background `wait`) are refused; the MCP tools are unaffected. With it, any sandboxed command can write mail on the bus.
 - `--dry-run`: Print planned changes without modifying the filesystem.
 
 #### Uninstalling

@@ -9,7 +9,9 @@ transitions between inbox/, processing/, and archive/YYYY-MM/.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import errno
 import hashlib
 import hmac
 import json
@@ -4241,12 +4243,28 @@ def cmd_check(args: argparse.Namespace) -> int:
     for e in entries:
         e.pop("_sort_ts", None)
 
-    undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
+    # A check that cannot write to the bus (a sandbox around this shell, usually) still shows the mail.
+    # It skips what writes: marking undeliverable notices seen and revoking endorsements an ended
+    # session left behind, and says so.
+    read_only: Optional[Dict[str, Any]] = None
+    try:
+        undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
+    except OSError as exc:
+        if not _is_permission_error(exc):
+            raise
+        read_only = _read_only_check_note(home, exc)
+        undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=False)
     ticket_spends = get_ticket_spends_for(home, harness, scope)
     also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope) + collect_other_scope_hints(
         home, cfg, harness, ui, scope
     )
-    endorsements = endorsement_check_core(home, display_addr)
+    try:
+        endorsements = endorsement_check_core(home, display_addr, read_only=read_only is not None)
+    except OSError as exc:
+        if not _is_permission_error(exc):
+            raise
+        read_only = read_only or _read_only_check_note(home, exc)
+        endorsements = endorsement_check_core(home, display_addr, read_only=True)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -4270,11 +4288,15 @@ def cmd_check(args: argparse.Namespace) -> int:
                     "ticket_spends": ticket_spends,
                     "endorsements": endorsements,
                     "also_unread": also_unread,
+                    **({"read_only": read_only} if read_only else {}),
                 },
                 indent=2,
             )
         )
         return 0
+
+    if read_only:
+        print(f"Note: {read_only['reason']}")
 
     def _print_also_unread() -> None:
         for hint in also_unread:
@@ -6505,9 +6527,10 @@ def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Pa
         return out
     if proc.returncode != 0:
         first = (proc.stdout or proc.stderr or "").strip().splitlines()
-        out["reason"] = (
-            f"the ticket lookup exited {proc.returncode}" + (f": {first[0][:200]}" if first else "") + TICKET_LOOKUP_SANDBOX_HINT
-        )
+        said = first[0][:200] if first else ""
+        # A transport that names the sandbox itself needs no second hint.
+        hint = "" if "sandbox" in said.lower() else TICKET_LOOKUP_SANDBOX_HINT
+        out["reason"] = f"the ticket lookup exited {proc.returncode}" + (f": {said}" if said else "") + hint
         return out
     try:
         answer = json.loads(proc.stdout)
@@ -7447,16 +7470,19 @@ def _dispose_left_behind_locked(
     return left
 
 
-def endorsement_check_core(home: Path, caller: str) -> Dict[str, Any]:
+def endorsement_check_core(home: Path, caller: str, read_only: bool = False) -> Dict[str, Any]:
     """The endorsement part of a mail check: 'inherited' lists what an ended session at caller's
     address left behind (revoked now, so the owner can decide whether to mint it again here), and
-    'holding' lists the open endorsements this session minted."""
+    'holding' lists the open endorsements this session minted.
+
+    read_only reads the table without its lock and revokes nothing, for a check that cannot write
+    to the bus; what an ended session left behind waits for a check that can."""
     cfg = load_config(home)
     brand = session_brand()
     now_ts = time.time()
-    with _StateTableLock(_endorsements_path(home)):
+    with (contextlib.nullcontext() if read_only else _StateTableLock(_endorsements_path(home))):
         table = load_endorsements(home)
-        left = _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
+        left = [] if read_only else _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
         if left:
             _save_endorsements(home, table)
         at_address = [
@@ -10040,6 +10066,30 @@ def _worker_argv(argv: List[str]) -> Optional[Tuple[Optional[str], str]]:
     return None
 
 
+def _is_permission_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or exc.errno in (errno.EPERM, errno.EACCES)
+
+
+def _sandbox_refusal_reason(home: Path, exc: OSError) -> str:
+    """One explanation for every command whose write to the bus is refused: a sandbox around the
+    shell is the usual cause, and an agent that reads only the errno blames something else."""
+    path = exc.filename or str(home)
+    return (
+        f"a-mail could not write {path} ({exc.strerror or 'permission denied'}). A sandbox around this shell "
+        f"is the usual cause: run this command outside the sandbox, use the a-mail MCP tools (their server "
+        f"runs outside it), or let the sandbox write to {home} (Claude Code: sandbox.filesystem.allowWrite; "
+        f"install.sh --sandbox-write)."
+    )
+
+
+def _read_only_check_note(home: Path, exc: OSError) -> Dict[str, Any]:
+    return {
+        "reason": "this check could not write to the bus, so it read the mail without marking undeliverable "
+        "notices seen or revoking endorsements an ended session left behind. " + _sandbox_refusal_reason(home, exc),
+        "path": exc.filename,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -10071,6 +10121,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"amail error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
+        home = get_amail_home(getattr(args, "home", None))
+        if _is_permission_error(exc) and str(exc.filename or "").startswith(str(home)):
+            reason = _sandbox_refusal_reason(home, exc)
+            if getattr(args, "json", False):
+                print(json.dumps({"error": "sandbox", "path": exc.filename, "reason": reason}, indent=2))
+            print(f"amail error: {reason}", file=sys.stderr)
+            return 3
         print(f"amail error: {exc}", file=sys.stderr)
         return 3
     except _SubagentTerminated as exc:

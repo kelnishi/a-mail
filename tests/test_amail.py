@@ -1596,6 +1596,9 @@ mode, node, _flag, addr = sys.argv[1:5]
 if mode == "fail":
     print("gateway is not running")
     sys.exit(1)
+if mode == "sandboxed":
+    print("Could not reach the gateway (EPERM). A sandbox around this shell can block it.")
+    sys.exit(1)
 if mode == "slow":
     time.sleep(5)
 if mode == "garbage":
@@ -1695,6 +1698,12 @@ print(json.dumps(answer))
             self.assertIn(reason, got["reason"], mode)
             # A failure or timeout may be a sandbox blocking the transport, which a-mail cannot tell apart.
             self.assertEqual("run it outside the sandbox" in got["reason"], mode in ("fail", "slow"), mode)
+        # A transport that names the sandbox itself gets no second hint.
+        set_hook("sandboxed")
+        got = json.loads(as_box("expect", "--list", "--node", "mac", "--json").stdout)
+        self.assertIn("A sandbox around this shell", got["reason"])
+        self.assertNotIn("run it outside the sandbox", got["reason"])
+        set_hook("garbage")
         lookup_failed = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Plain 2", "--body", "b",
                                           "--json").stdout)
         self.assertNotIn("ticket_available", lookup_failed)
@@ -5965,6 +5974,33 @@ emit({"status": "SUCCESS", "response": "too late"})
             [h for h in json.loads(self.run_amail("check", "claude", "--json").stdout)["also_unread"] if h.get("kind")], []
         )
 
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs a POSIX permission bit that the user cannot override")
+    def test_refused_bus_writes_name_the_sandbox_and_check_reads_anyway(self) -> None:
+        # A sandboxed shell can read the bus and not write to it. check still lists the mail;
+        # a command that must write fails with one error that names the sandbox.
+        self.run_amail("init")
+        sent = json.loads(self.run_amail(
+            "send", "--from", "cli.codex/sb", "--to", "claude/sb", "--subject", "Still readable",
+            "--body", "b", "--json",
+        ).stdout)
+        state = self.home / "state"
+        mode = state.stat().st_mode
+        state.chmod(0o555)
+        try:
+            checked = self.run_amail("check", "claude/sb", "--json")
+            got = json.loads(checked.stdout)
+            self.assertEqual([m["frontmatter"]["id"] for m in got["shown"]], [sent["id"]])
+            self.assertIn("sandbox", got["read_only"]["reason"])
+            self.assertIn("Note: this check could not write", self.run_amail("check", "claude/sb").stdout)
+            claimed = self.run_amail("claim", "--timeout", "0", "--json", expect_ok=False)
+            self.assertEqual(claimed.returncode, 3)
+            self.assertEqual(json.loads(claimed.stdout)["error"], "sandbox")
+            self.assertIn("A sandbox around this shell", claimed.stderr)
+        finally:
+            state.chmod(mode)
+        self.assertNotIn("read_only", json.loads(self.run_amail("check", "claude/sb", "--json").stdout))
 
     def test_requests_on_ended_endorsements_are_held_with_a_reason(self) -> None:
         self.run_amail("init")

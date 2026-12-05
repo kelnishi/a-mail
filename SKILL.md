@@ -48,6 +48,26 @@ All safety guardrails (untrusted-body boundary, mandatory human approval gate,
 no secrets, honest Coda reporting, passive watchers / opt-in subagents) apply identically
 on both substrates.
 
+## Sandboxes
+
+A harness that sandboxes shell commands (Claude Code's Bash sandbox, Codex,
+Antigravity) can refuse what the CLI needs, and the refusal looks like another
+fault. The MCP server runs outside the sandbox, so its tools are not affected.
+
+| CLI step | What the sandbox can refuse | Sign |
+| :--- | :--- | :--- |
+| Anything that writes to `~/.a-mail` (`send`, `reply`, `move`, `close`, `claim`, `endorse`, a `wait` that archives the reply) | The write | Exit `3`; JSON `error: "sandbox"`, or a reason that names the sandbox |
+| `check` | Marking notices seen, revoking what an ended session left | The mail is listed, with a `read_only` note |
+| A ticket lookup on another node (`expect --list --node`) | The connection to the transport's gateway | `reason` says the gateway could not be reached, or names the sandbox |
+| Identifying the session | Reading the process list | `session_unknown` |
+
+When you see one of these signs, run the step outside the sandbox (or through
+the MCP tool) before telling the user anything is down or broken. In Claude
+Code, the user can let the sandbox write to the bus with
+`sandbox.filesystem.allowWrite: ["~/.a-mail"]` in `~/.claude/settings.json`
+(`install.sh --sandbox-write` adds it). Any sandboxed command can then write
+mail, so that choice is theirs, not yours.
+
 ## Command Routing (`/a-mail ...`)
 
 Inspect what follows `/a-mail` (or the user's request) and route immediately:
@@ -257,9 +277,8 @@ another agent.
    (CLI `amail expect --list --for <self> --json`); for a recipient on another
    node, pass `node` (CLI `amail expect --list --node <node> --json`), and
    send to the endorsement's `address`. A lookup that fails says why in
-   `reason` and means no ticket. The lookup connects to the transport's
-   gateway, which a sandboxed shell can block: run the CLI lookup outside the
-   sandbox (or use `amail_tickets`) before telling the user a gateway is down. If an endorsement's minter
+   `reason` and means no ticket; a sandboxed shell can cause it (see
+   **Sandboxes**). If an endorsement's minter
    is the session you mean to ask and its words cover the request, show the
    user its words, tickets left and expiry, and say this request would spend
    one. Send with `ticket: <id>` (`--ticket <id>`) only after they agree; `to`
@@ -389,8 +408,10 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
      whose session a-mail cannot check. They are left as they are; mention
      them, and revoke one only when the owner asks.
    - **`session_unknown`**: a-mail could not identify this session (often a
-     sandboxed shell, which cannot read the process list). Tell the owner the
-     reason, and run `amail check` / `amail claim` outside the sandbox.
+     sandboxed shell, which cannot read the process list; see **Sandboxes**).
+     Tell the owner the reason, and run `amail check` / `amail claim` outside the sandbox.
+   - **`read_only`**: the check could not write to the bus and skipped its
+     writes (see **Sandboxes**); the mail it lists is complete.
    If the inbox is empty (and there are no undeliverable notices), inform the
    user (you may also check `~/.a-mail/bin/amail list <self> --state processing`
    if they ask about active tasks).
@@ -653,9 +674,8 @@ when Z asks".
    or restart the session) until `amail_whoami` reports the installed version. If no wait is running, start
    `~/.a-mail/bin/amail claim --timeout 7200 --json` as a background task:
    with no IDs it covers every open endorsement this session minted,
-   including ones minted later, so one wait is enough. `claim` writes to
-   `~/.a-mail/state/`, so where your harness sandboxes shell commands, run it
-   outside the sandbox (it exits `3` with `Operation not permitted` inside one). Tell the owner, in one
+   including ones minted later, so one wait is enough. `claim` writes to the
+   bus, so a sandboxed shell can refuse it (see **Sandboxes**). Tell the owner, in one
    line, what you are watching for and until when. With spend codes, show the
    owner every code in the result: they are not shown again, the owner hands
    one to each asking session, and they never go in mail. The owner copies a

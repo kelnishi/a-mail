@@ -80,6 +80,20 @@ class HookTests(unittest.TestCase):
         amail_json_cfg.main(["unset-claude-hook", str(self.claude_settings)])
         self.assertEqual(self.claude_cmds(), ["echo existing"])
 
+    def test_sandbox_write_merges_once_and_unsets_only_its_own_entry(self):
+        data = json.loads(self.claude_settings.read_text(encoding="utf-8"))
+        data["sandbox"] = {"filesystem": {"allowWrite": ["~/.kube"]}, "network": {"allowLocalBinding": True}}
+        self.claude_settings.write_text(json.dumps(data), encoding="utf-8")
+        for _ in range(2):
+            amail_json_cfg.main(["set-claude-sandbox-write", str(self.claude_settings), "~/.a-mail"])
+        sandbox = json.loads(self.claude_settings.read_text(encoding="utf-8"))["sandbox"]
+        self.assertEqual(sandbox["filesystem"]["allowWrite"], ["~/.kube", "~/.a-mail"])
+        self.assertEqual(sandbox["network"], {"allowLocalBinding": True})
+        self.assertEqual(self.claude_cmds(), ["echo existing"])
+        amail_json_cfg.main(["unset-claude-sandbox-write", str(self.claude_settings), "~/.a-mail"])
+        sandbox = json.loads(self.claude_settings.read_text(encoding="utf-8"))["sandbox"]
+        self.assertEqual(sandbox["filesystem"]["allowWrite"], ["~/.kube"])
+
     def test_windows_and_space_paths_are_quoted_and_unset_cleanly(self):
         for cmd_path in (
             "C:/Users/alice/.a-mail/bin/amail",
