@@ -116,7 +116,7 @@ class TestAmailMCP(unittest.TestCase):
             self.assertNotIn("server_stale", whoami(1))
             later = time.time() + 60
             os.utime(copy_bin / "amail", (later, later))
-            self.assertIn("reconnect the a-mail MCP server", whoami(2)["server_stale"])
+            self.assertIn("restart the a-mail MCP server", whoami(2)["server_stale"])
         finally:
             assert proc.stdin is not None
             proc.stdin.close()
@@ -1182,6 +1182,26 @@ sys.exit(1)
         remote = self.call_tool("amail_tickets", {"cwd": str(asker_repo), "node": "gpu-box"})
         self.assertEqual((remote["node"], remote["endorsements"]), ("gpu-box", []))
         self.assertIn("transport.ticket_lookup", remote["reason"])
+        # With no config key, the transport holding the lease answers: the lookup the MCP server runs
+        # is the same one the CLI and a send run.
+        fake = Path(self._tmpdir.name) / "fake_lookup.py"
+        fake.write_text(
+            "import json, sys\n"
+            "print(json.dumps({'node': sys.argv[1], 'reason': None, 'endorsements': [{"
+            "'id': 'end_20261205-002333_999d3c89', 'minter': 'cli.claude/test', 'words': 'review', "
+            "'standing': False, 'tickets_left': 1, 'expires_at': '2099-01-01T00:00:00-08:00', "
+            "'requires_spend_code': False}]}))\n"
+        )
+        taken = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "transport", "take", "--name", "izakaya", "--lookup",
+             json.dumps([sys.executable, str(fake)]), "--json"],
+            capture_output=True, text=True, env=self.env, check=False,
+        )
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+        leased = self.call_tool("amail_tickets", {"cwd": str(asker_repo), "node": "gpu-box"})
+        self.assertEqual([e["id"] for e in leased["endorsements"]], ["end_20261205-002333_999d3c89"], leased)
+        who = self.call_tool("amail_whoami", {"cwd": str(asker_repo)})
+        self.assertRegex(who["version"], r"^\d+\.\d+\.\d+$")
 
     def test_mcp_post_and_relays(self) -> None:
         """Carriers post relay mail through amail_post, with draft text as arguments, never a shell."""

@@ -2,6 +2,26 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.10.2] - 2026-12-05
+
+### Fixed
+
+- MCP `amail_tickets` with `node` ran the ticket lookup without the bus, so it saw only `transport.ticket_lookup` in config and never the lookup the transport holding the lease offers. With Izakaya's gateway on the lease it answered "no transport.ticket_lookup is configured", while a send to the same node reported `ticket_available` for the ticket. It runs the same lookup as the CLI and a send.
+
+- A ticket lookup that fails or times out says in its `reason` that a sandboxed shell can block the lookup's connection to the transport's gateway. Inside Claude Code's sandbox, Izakaya's lookup reported its gateway as not running while it ran. When the transport's own message names the sandbox, a-mail adds no second hint.
+
+- A command whose write to the bus was refused printed a bare `[Errno 1] Operation not permitted`, which agents read as a broken install. Every such refusal exits `3` with one reason that names a sandbox as the usual cause and the ways around it; with `--json` it also prints `{"error": "sandbox", "path", "reason"}`.
+
+- `check` in a sandboxed shell failed before listing any mail, because it locks the endorsement table. It lists the mail anyway, skips marking undeliverable notices seen and revoking what an ended session left behind, and says so in `read_only`.
+
+### Added
+
+- MCP `amail_whoami` reports the server's `version`, so a session can tell a long-running server from the installed CLI. The stale-server notice asks the user to confirm that version after restarting the server.
+
+- `install.sh --sandbox-write` adds the a-mail home to Claude Code's `sandbox.filesystem.allowWrite`, so sandboxed CLI calls can write to the bus. It is opt-in: any sandboxed command can then write mail. Without it the installer says what is refused. `uninstall.sh` removes the entry.
+
+- SKILL.md has a **Sandboxes** section: which CLI steps a sandbox can refuse, how each refusal shows, and what to do before telling the user something is down.
+
 ## [0.10.1] - 2026-12-04
 
 ### Fixed

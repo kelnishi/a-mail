@@ -164,6 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     p_unset_mcp = sub.add_parser("unset-mcp")
     p_unset_mcp.add_argument("path")
 
+    p_sw = sub.add_parser("set-claude-sandbox-write", help="Let Claude Code's sandbox write to a directory.")
+    p_sw.add_argument("path")
+    p_sw.add_argument("dir")
+
+    p_usw = sub.add_parser("unset-claude-sandbox-write")
+    p_usw.add_argument("path")
+    p_usw.add_argument("dir")
+
     args = parser.parse_args(argv)
     target = Path(args.path).expanduser()
 
@@ -280,6 +288,32 @@ def main(argv: list[str] | None = None) -> int:
             return True
 
         update_json_file(target, mutate, create_if_missing=True)
+        return 0
+
+    if args.action == "set-claude-sandbox-write":
+        def mutate(data: Dict[str, Any]) -> bool:
+            fs = data.setdefault("sandbox", {}).setdefault("filesystem", {})
+            allow = fs.setdefault("allowWrite", [])
+            if not isinstance(allow, list):
+                raise SystemExit(f"sandbox.filesystem.allowWrite in {target} is not a list; left unchanged")
+            if args.dir in allow:
+                return False
+            allow.append(args.dir)
+            return True
+
+        update_json_file(target, mutate, create_if_missing=True)
+        return 0
+
+    if args.action == "unset-claude-sandbox-write":
+        def mutate(data: Dict[str, Any]) -> bool:
+            allow = ((data.get("sandbox") or {}).get("filesystem") or {}).get("allowWrite")
+            if not isinstance(allow, list) or args.dir not in allow:
+                return False
+            allow.remove(args.dir)
+            return True
+
+        if update_json_file(target, mutate, create_if_missing=False):
+            print(f"[removed] {args.dir} from sandbox.filesystem.allowWrite in {target}")
         return 0
 
     if args.action == "unset-mcp":

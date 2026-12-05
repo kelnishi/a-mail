@@ -101,6 +101,8 @@ done
 if [[ -f "$JSON_CFG_HELPER" && -n "$PYTHON_BIN" ]]; then
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-agy-hook "$HOME/.gemini/config/hooks.json" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-claude-hook "$HOME/.claude/settings.json" || true
+  if [[ "$AMAIL_HOME" == "$HOME/.a-mail" ]]; then SANDBOX_DIR="~/.a-mail"; else SANDBOX_DIR="$AMAIL_HOME"; fi
+  TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-claude-sandbox-write "$HOME/.claude/settings.json" "$SANDBOX_DIR" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.gemini/config/mcp_config.json" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "$HOME/.claude.json" || true
   TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" unset-mcp "${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json" || true

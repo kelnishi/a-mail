@@ -17,6 +17,7 @@ INSTALL_NOTIFIER=1
 LOAD_NOTIFIER=1
 INSTALL_HOOKS=1
 INSTALL_MCP=1
+SANDBOX_WRITE=0        # let Claude Code's sandbox write to the bus (--sandbox-write)
 ALL_HARNESSES=0
 DRY_RUN=0
 ENABLE_RELAYS=()       # relays turned on without asking (--enable-relay)
@@ -44,6 +45,9 @@ Options:
   --no-load                   Write the LaunchAgent plist without loading it via launchctl
   --no-hooks                  Skip installing Tier 2 SessionStart hooks for Antigravity/Claude Code
   --no-mcp                    Skip registering the a-mail stdio MCP server in Antigravity/Claude Code
+  --sandbox-write             Let Claude Code's Bash sandbox write to the a-mail home, so sandboxed
+                              CLI calls (check, claim, send, a background wait) work. Any sandboxed
+                              command can then write mail on the bus.
   --enable-relay <name>       Turn a relay on without asking (repeatable; e.g. gmail)
   --disable-relay <name>      Turn a relay off without asking (repeatable)
   --dry-run                   Show what would be done without modifying anything
@@ -83,6 +87,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-mcp)
       INSTALL_MCP=0
+      shift
+      ;;
+    --sandbox-write)
+      SANDBOX_WRITE=1
       shift
       ;;
     --enable-relay|--disable-relay)
@@ -464,6 +472,30 @@ if [[ "$INSTALL_HOOKS" -eq 1 ]]; then
       TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-claude-hook "$CLAUDE_SETTINGS" "$AMAIL_CMD"
       echo "  [configured] Claude Code SessionStart hook in $CLAUDE_SETTINGS"
     fi
+  fi
+fi
+
+# 4b2. Claude Code's Bash sandbox refuses writes outside the project, so a sandboxed CLI call
+# cannot write to the bus. Allowing it is the user's choice: any sandboxed command could then
+# write mail, which the sandbox otherwise prevents.
+if [[ "$ALL_HARNESSES" -eq 1 || -d "$HOME/.claude" ]]; then
+  CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+  if [[ "$AMAIL_HOME" == "$HOME/.a-mail" ]]; then
+    SANDBOX_DIR="~/.a-mail"
+  else
+    SANDBOX_DIR="$AMAIL_HOME"
+  fi
+  if [[ "$SANDBOX_WRITE" -eq 1 ]]; then
+    echo "==> Letting Claude Code's sandbox write to $SANDBOX_DIR"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  [dry-run] add $SANDBOX_DIR to sandbox.filesystem.allowWrite in $CLAUDE_SETTINGS"
+    else
+      TMPDIR=/tmp "$PYTHON_BIN" "$JSON_CFG_HELPER" set-claude-sandbox-write "$CLAUDE_SETTINGS" "$SANDBOX_DIR"
+      echo "  [configured] sandbox.filesystem.allowWrite in $CLAUDE_SETTINGS"
+    fi
+  else
+    echo "==> Claude Code's sandbox cannot write to $SANDBOX_DIR; sandboxed CLI calls that write to the bus"
+    echo "    fail; the MCP tools are unaffected. Rerun with --sandbox-write to allow it."
   fi
 fi
 
