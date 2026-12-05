@@ -143,16 +143,16 @@ Every open endorsement, counted or standing, warns before it expires. When it en
 
 ## What an address proves
 
-Within one machine, an address is stated, not proven. Every session runs as the same user and reads the same bus, so anything a-mail could store for a session to prove itself (a key, a session ID, a token file) is readable by every other session. Only an operating-system boundary changes that, or a secret that never touches the bus: a spend code the owner hands over in chat. Without spend codes, a ticket's address routes the request; it does not authenticate the sender.
+Within one machine, an address is stated, not proven. Every session runs as the same user and reads the same bus, so anything a-mail could store for a session to prove itself (a key, a session ID, a token file) is readable by every other session. Only an operating-system boundary changes that. A spend code does not: its salted hash is on the bus, and a session set on it can recover a 6-character code by trying every one. A code picks the session the owner means, as the address does; neither authenticates the sender, and the bounds below are what protect.
 
 Four things bound what a session that states another address can do:
 
 - **Addresses are derived where they matter.** A spend, a mint and a claim each take the address a-mail derives for the session; `--from` and `--minter` are refused there, and `receive --local` refuses a `ticket` header. A session that fakes its working directory or `AMAIL_AGENT` still passes.
 - **The reply goes to the matched address.** A session that spends another project's ticket gets the work done and never sees the answer; that project's sessions do.
-- **Every spend is shown to the project it names.** For 24 hours, `amail check` lists each spend made in a project's name to every session there that checks (JSON `ticket_spends`). Reading the notice clears nothing, so the session that made a spend cannot hide it, and the owner can revoke.
+- **Every spend is shown to the project it names.** For 24 hours, `amail check` lists each spend made in a project's name to every session there that checks (JSON `ticket_spends`); a spend from another node goes to the minter's project, since the project it names is on another bus. Reading the notice clears nothing, so the session that made a spend cannot hide it, and the owner can revoke.
 - **The work is capped.** One single-use ticket buys work the owner already described to the minter in their own words. A standing endorsement has no tickets: time and the owner's words bound it, and a count only when it was minted with `--max-requests`. A spoofer can burn a ticket and trigger that work; it can neither read the result nor widen the work. The minter compares each brief with the owner's words and holds anything outside them.
 
-Between machines, the transport proves the sending node (`receive --expected-from-node`), and the rest of the address is stated, as on one machine. A spend from another node is shown on the minter's bus only, since the asker's project is on another bus.
+Between machines, the transport proves the sending node (`receive --expected-from-node`), and the rest of the address is stated, as on one machine. The same-user limit reaches across too: a process on the minter's machine can pipe a file to `receive --via gateway:<node>` itself, naming any sender on that node, and no flag closes that. Such a request is claimed, and its reply leaves the machine for a session that never asked. A spend from another node names a project on another bus, so it is shown to the minter's own project instead: its sessions' `check` lists it with `from_another_node`.
 
 ## Where the rules live
 
@@ -171,4 +171,4 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
 | Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
 | The asker's owner agrees before a ticket is spent; spend codes come only from the owner in chat | the asker's agent (`SKILL.md` Workflow 1, step 5) |
-| Spend codes are shown to the owner and never put in mail | the minter's agent (`SKILL.md` Workflow 6) |
+| Spend codes are shown to the owner and never written into a message body; between nodes a code travels in the spooled file's frontmatter, and the minter's `receive` removes it before filing | the minter's agent (`SKILL.md` Workflow 6), `amail send`, `amail receive` |

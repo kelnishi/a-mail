@@ -1709,6 +1709,10 @@ print(json.dumps(answer))
         hit = json.loads(self._claim(on_box["id"], "--json").stdout)
         self.assertEqual(hit["event"], "claimed")
         self.assertEqual(hit["message"]["frontmatter"]["id"], spent["id"])
+        # The spend names a project on another bus, so the minter's project is shown it.
+        spends = json.loads(self.run_amail("check", "desktop.claude/a-mail", "--json").stdout)["ticket_spends"]
+        self.assertEqual([(s["from"], s.get("from_another_node")) for s in spends], [("cli.claude/other@gpu-box", True)])
+        self.assertEqual(json.loads(self.run_amail("check", "cli.claude/other", "--json").stdout)["ticket_spends"], [])
 
         # Its reply goes to the sender's node, and to no other address.
         refused = self.run_amail("reply", spent["id"], "--from", minter, "--to", "codex/third@gpu-box", "--body", "done",

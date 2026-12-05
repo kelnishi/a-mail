@@ -4269,7 +4269,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         _print_endorsements()
         if not ticket_spends:
             return
-        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name (last 24 hours) ===")
+        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name or of its endorsements from another node (last 24 hours) ===")
         for spend in ticket_spends:
             print(
                 f"  - {spend.get('from')} spent a ticket of {spend.get('endorsement')} (minted by {spend.get('minter')}) "
@@ -6645,6 +6645,8 @@ def reserve_spend_code(home: Path, eid: str, code: str, msg_id: str) -> None:
         table = load_endorsements(home)
         rec = table.get(eid)
         entry = _find_spend_code(rec, code) if rec else None
+        if entry is not None and entry.get("reserved_by") == msg_id and not entry.get("used"):
+            return  # the same request delivered again: already bound
         if entry is None or entry.get("reserved_by") or entry.get("used"):
             raise AmailError(f"That spend code is not valid for endorsement {eid}, or it was already used.")
         entry["reserved_by"] = msg_id
@@ -7055,11 +7057,13 @@ SPEND_NOTICE_SECONDS = 24 * 3600
 
 
 def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str]) -> List[Dict[str, Any]]:
-    """Ticket spends made in the name of this harness and project in the last 24 hours.
+    """Ticket spends made in the name of this harness and project in the last 24 hours, and spends
+    from another node of endorsements this project minted.
 
     Within one machine a session's address is stated, not proven, so every spend is shown to the
     sessions it names, and reading it clears nothing: a spend none of them made stays visible to
-    each of them, whoever checked first, and the owner can revoke."""
+    each of them, whoever checked first, and the owner can revoke. A spend from another node names
+    a project on another bus, which never sees it, so the minter's project is shown it instead."""
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     cutoff = time.time() - SPEND_NOTICE_SECONDS
@@ -7069,11 +7073,21 @@ def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str]) -> Lis
             if not isinstance(claim, dict) or float(claim.get("claimed_ts") or 0) < cutoff:
                 continue
             sender = str(claim.get("from") or "")
-            if agent_harness(sender, registered_agents=registered) != harness:
+            try:
+                _, _, s_node = parse_address(sender, field="from")
+            except AmailError:
                 continue
-            if address_scope(sender) != scope:
+            remote = bool(s_node and s_node != get_local_node(cfg))
+            minter = str(rec.get("minter") or "")
+            if remote:
+                if agent_harness(minter, registered_agents=registered) != harness or address_scope(minter) != scope:
+                    continue
+            elif agent_harness(sender, registered_agents=registered) != harness or address_scope(sender) != scope:
                 continue
-            found.append({**{k: v for k, v in claim.items() if k != "claimed_ts"}, "endorsement": rec.get("id"), "minter": rec.get("minter")})
+            entry = {**{k: v for k, v in claim.items() if k != "claimed_ts"}, "endorsement": rec.get("id"), "minter": minter}
+            if remote:
+                entry["from_another_node"] = True
+            found.append(entry)
     found.sort(key=lambda f: str(f.get("claimed_at") or ""))
     return found
 

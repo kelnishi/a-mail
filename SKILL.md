@@ -270,7 +270,8 @@ another agent.
    the other side. A plain send that a ticket would have covered reports
    `ticket_available`; tell the user, and nothing was spent. A plain send to
    another node may instead report `ticket_lookup` with the reason no ticket
-   was found; tell the user only if they expected one.
+   was found; tell the user only if they expected one. Both notes arrive after
+   the message has gone, so look up before sending rather than relying on them.
 6. **Send confirmation policy (default: immediate for local mail)**:
    - **Local mail (default `routing.confirm_local_send: false`)**: The user's
      request is the imperative — **send immediately** without asking for a
