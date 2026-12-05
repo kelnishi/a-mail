@@ -414,7 +414,9 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    - **Sender Coda**: Model, token spend, and quota snapshot (if reported)
    - **Risks / Notes**: Flag anything suspicious, destructive, or ambiguous
    - **Ticket**: a request with a `ticket:` header that is still in the inbox
-     was not claimed under it. Gate it like any other mail.
+     was not claimed under it. Gate it like any other mail, and give the user
+     its `ticket_status` reason (for example, the endorsement has no tickets
+     left, or no endorsement with that id is on this machine).
    - **Ticket spends**: `check` lists tickets spent in this project's name. If
      no session here made a spend, tell the user: another session stated this
      project's address, and the owner can revoke the endorsement.

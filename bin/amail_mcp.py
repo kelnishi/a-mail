@@ -1201,6 +1201,7 @@ def _dispatch_tool(
         origins = core.load_origins(home)
         current = core.now_local()
         entries = []
+        ticket_table = None
         for state_label, path in files:
             try:
                 meta, body = core.parse_message_file(path)
@@ -1224,6 +1225,10 @@ def _dispatch_tool(
                 "frontmatter": meta,
                 "_sort_ts": created_dt.timestamp(),
             }
+            if meta.get("ticket"):
+                if ticket_table is None:
+                    ticket_table = core.load_endorsements(home)
+                item["ticket_status"] = core.ticket_status_for(ticket_table, meta)
             if not headers_only:
                 item["untrusted_body"] = core.wrap_untrusted_body(body)
             entries.append(item)

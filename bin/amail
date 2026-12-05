@@ -28,7 +28,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -4206,6 +4206,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     current = now_local()
 
     entries: List[Dict[str, Any]] = []
+    ticket_table: Optional[Dict[str, Any]] = None
     for state_label, path in files:
         try:
             meta, body = parse_message_file(path)
@@ -4221,17 +4222,20 @@ def cmd_check(args: argparse.Namespace) -> int:
         ):
             continue
         created_dt = parse_created_at(meta, path)
-        entries.append(
-            {
-                "state": state_label,
-                "path": str(path),
-                "age": format_age(created_dt, ref=current),
-                "via": get_message_via(home, meta.get("id"), origins=origins),
-                "frontmatter": meta,
-                "body": body,
-                "_sort_ts": created_dt.timestamp(),
-            }
-        )
+        entry = {
+            "state": state_label,
+            "path": str(path),
+            "age": format_age(created_dt, ref=current),
+            "via": get_message_via(home, meta.get("id"), origins=origins),
+            "frontmatter": meta,
+            "body": body,
+            "_sort_ts": created_dt.timestamp(),
+        }
+        if meta.get("ticket"):
+            if ticket_table is None:
+                ticket_table = load_endorsements(home)
+            entry["ticket_status"] = ticket_status_for(ticket_table, meta)
+        entries.append(entry)
 
     entries.sort(key=lambda e: e["_sort_ts"])
     for e in entries:
@@ -4332,7 +4336,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             if e.get("via"):
                 print(f"Origin:     via {e['via']}")
             if meta.get("ticket"):
-                print(f"Ticket:     {meta.get('ticket')} (only its minter's `amail claim` acts on it; otherwise approve as usual)")
+                tstat = e.get("ticket_status") or {}
+                why = tstat.get("reason") or "only its minter's `amail claim` acts on it"
+                print(f"Ticket:     {meta.get('ticket')} ({why}; otherwise approve as usual)")
             print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
             rsvp_label = format_rsvp_label(meta.get("rsvp"))
             if rsvp_label:
@@ -7171,6 +7177,51 @@ def check_ticket_for_send(
     return rec
 
 
+_ENDED_TICKET_REASONS = {
+    "spent": "has no tickets left",
+    "expired": "has expired",
+    "revoked": "was revoked",
+}
+
+
+def ticket_status_for(table: Dict[str, Any], meta: Dict[str, Any], now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """What became of the endorsement a message's `ticket:` names, so a session reading the request
+    learns why it was not claimed: ended, unknown on this bus, or open (only its minter's claim acts)."""
+    eid = str(meta.get("ticket") or "").strip()
+    if not eid:
+        return None
+    rec = table.get(eid)
+    if rec is None:
+        return {"id": eid, "status": "unknown", "reason": "no endorsement with this id is on this bus"}
+    status = endorsement_status(rec, now_ts)
+    if status in _ENDED_TICKET_REASONS:
+        return {"id": eid, "status": status, "reason": f"the endorsement {_ENDED_TICKET_REASONS[status]}"}
+    return {"id": eid, "status": status, "reason": "open: only its minter's `amail claim` acts on it"}
+
+
+def _hold_requests_on_ended(
+    home: Path, cfg: Dict[str, Any], recs: Sequence[Dict[str, Any]], now_ts: float, held: Dict[str, Dict[str, Any]]
+) -> None:
+    """List requests in the inbox that name an ended endorsement as held, with the reason. They are
+    not claimed and wait for the owner's approval; without this a claim ended with nothing in held."""
+    for rec in recs:
+        status = endorsement_status(rec, now_ts)
+        if status not in _ENDED_TICKET_REASONS:
+            continue
+        recorded = {c.get("message_id") for c in rec.get("claims") or [] if isinstance(c, dict)}
+        for msg_path, meta, _ in _ticketed_candidates(home, rec, cfg):
+            msg_id = str(meta.get("id") or msg_path.stem)
+            if msg_id in recorded:
+                continue  # a claim recorded before a crash: the claim loop finishes it
+            held[msg_id] = {
+                "id": msg_id,
+                "from": meta.get("from"),
+                "subject": meta.get("subject"),
+                "reason": f"endorsement {rec.get('id')} {_ENDED_TICKET_REASONS[status]}, so this request "
+                "is not claimed; it waits for the owner's approval",
+            }
+
+
 def _ticketed_candidates(home: Path, rec: Dict[str, Any], cfg: Dict[str, Any]) -> List[Tuple[Path, Dict[str, Any], str]]:
     registered = set((cfg.get("agents") or {}).keys())
     harness = agent_harness(str(rec.get("minter")), registered_agents=registered)
@@ -7550,16 +7601,18 @@ def claim_core(
                     # Nothing of this session's own to wait on: the owner's word comes first.
                     views = []
                     return _result("inherited", None), 9
+                # Endorsements this session minted that were revoked or expired: their requests are
+                # held with the reason, and they show the session did mint here.
+                ended_mine = [
+                    rec for rec in table.values()
+                    if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
+                    and owned_by_session(rec, brand)
+                    and rec not in left
+                    and endorsement_status(rec, now_ts) in ("revoked", "expired")
+                ]
+                _hold_requests_on_ended(home, cfg, ended_mine, now_ts, held)
                 if not eids and not seen:
-                    # Endorsements this session minted that were revoked or expired before the wait
-                    # began have ended; only a session that never minted here hears 'none_found'.
-                    ended_mine = [
-                        rec for rec in table.values()
-                        if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
-                        and owned_by_session(rec, brand)
-                        and rec not in left
-                        and endorsement_status(rec, now_ts) in ("revoked", "expired")
-                    ]
+                    # Only a session that never minted here hears 'none_found'.
                     if ended_mine:
                         views = [endorsement_view(rec, now_ts) for rec in ended_mine]
                         return _result("ended", None), 6
@@ -7592,6 +7645,10 @@ def claim_core(
                         "not claim it. Tell the owner, who can revoke it or mint a new one here."
                     )
             now_ts = time.time()
+            _hold_requests_on_ended(
+                home, cfg, [table[eid] for eid in eids if endorsement_status(table[eid], now_ts) in ("revoked", "expired")],
+                now_ts, held,
+            )
             # A spent endorsement still finishes a claim it recorded before a crash.
             active = [table[eid] for eid in eids if endorsement_status(table[eid], now_ts) not in ("revoked", "expired")]
             open_recs = [rec for rec in active if endorsement_status(rec, now_ts) != "spent"]
@@ -7606,6 +7663,11 @@ def claim_core(
                     claims = rec.setdefault("claims", [])
                     recovering = any(isinstance(c, dict) and c.get("message_id") == msg_id for c in claims)
                     if spent and not recovering:
+                        held[msg_id] = {
+                            "id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"),
+                            "reason": f"endorsement {rec.get('id')} {_ENDED_TICKET_REASONS['spent']}, so this request "
+                            "is not claimed; it waits for the owner's approval",
+                        }
                         continue
                     refusal = _ticket_refusal(home, rec, meta, cfg)
                     if refusal:

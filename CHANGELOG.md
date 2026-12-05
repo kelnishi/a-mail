@@ -2,6 +2,16 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.10.1] - 2026-12-04
+
+### Fixed
+
+- A request naming an endorsement that had ended (no tickets left, expired or revoked) was left in the inbox with no reason, and `claim` listed nothing in `held`. `claim` lists it in `held` with the reason, whether or not it names the endorsement. ([#25](https://github.com/kelnishi/a-mail/issues/25))
+
+### Added
+
+- `check` gives each ticketed request a `ticket_status`: the endorsement's status, `unknown` when no endorsement with that id is on the bus, and the reason it was not claimed.
+
 ## [0.10.0] - 2026-12-04
 
 ### Changed

@@ -111,7 +111,10 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 - its `from` names a node other than the one the transport delivered it from, or names another node with no transport at all;
 - its `from` does not match the spender;
 - its `to` does not reach the minter;
-- the endorsement needs a spend code and none is bound to it.
+- the endorsement needs a spend code and none is bound to it;
+- the endorsement has ended (no tickets left, expired or revoked). The request is listed with that reason whenever its minter claims, whether or not the claim names the endorsement.
+
+`amail check` gives each ticketed request a `ticket_status`: the endorsement's status (`live`, `stale`, `spent`, `expired`, `revoked`, or `unknown` when no endorsement with that id is on the bus) and the reason it was not claimed. The session reading the request learns why without running `claim`.
 
 | Exit | Event |
 | :--- | :--- |

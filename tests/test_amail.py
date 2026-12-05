@@ -4209,7 +4209,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.10.0")
+        self.assertEqual(ver_out, "amail 0.10.1")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
@@ -5962,6 +5962,58 @@ emit({"status": "SUCCESS", "response": "too late"})
         self.assertEqual(
             [h for h in json.loads(self.run_amail("check", "claude", "--json").stdout)["also_unread"] if h.get("kind")], []
         )
+
+
+    def test_requests_on_ended_endorsements_are_held_with_a_reason(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        one = self._endorse("--tickets", "1")["id"]
+        # Two requests on a single ticket: the first is claimed, the second names a spent endorsement.
+        self._spend("cli.claude/other", "--ticket", one, "--subject", "first", "--body", "b")
+        self._spend("cli.claude/other", "--ticket", one, "--subject", "second", "--body", "b")
+        first = json.loads(self._claim("--json").stdout)
+        self.assertEqual(first["event"], "claimed")
+        ended = self._claim("--json", expect_ok=False)
+        self.assertEqual(ended.returncode, 6)
+        body = json.loads(ended.stdout)
+        self.assertEqual(body["event"], "ended")
+        self.assertEqual([h["subject"] for h in body["held"]], ["second"])
+        self.assertIn("has no tickets left", body["held"][0]["reason"])
+        named = json.loads(self._claim(one, "--json", expect_ok=False).stdout)
+        self.assertEqual((named["event"], [h["subject"] for h in named["held"]]), ("spent", ["second"]))
+        rec = json.loads(self.run_amail("endorse", "--list", "--all", "--json").stdout)["endorsements"]
+        self.assertEqual([(e["tickets_left"], len(e.get("claims") or [])) for e in rec if e["id"] == one], [(0, 1)])
+
+        # A revoked endorsement's request is held too, and the claim is not 'none_found'.
+        two = self._endorse("--tickets", "1")["id"]
+        self._spend("cli.claude/other", "--ticket", two, "--subject", "after revoke", "--body", "b")
+        self.run_amail("endorse", "--revoke", two)
+        gone = json.loads(self._claim("--json", expect_ok=False).stdout)
+        self.assertEqual(gone["event"], "ended")
+        reasons = {h["subject"]: h["reason"] for h in gone["held"]}
+        self.assertIn("was revoked", reasons["after revoke"])
+        self.assertIn("has no tickets left", reasons["second"])
+
+        # A request naming an id that is not on this bus.
+        unknown = "end_20261204-000000_deadbeef"
+        self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=(
+            "---\n"
+            'id: "amail_unknown_ticket"\n'
+            'from: "claude/other@gpu-box"\n'
+            'to: "cli.claude/a-mail@mac"\n'
+            f'ticket: "{unknown}"\n'
+            'subject: "unknown ticket"\n'
+            'created_at: "2026-12-04T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        ))
+        seen = json.loads(self._as("cli.claude/a-mail", "check", "--json").stdout)["shown"]
+        status = {e["frontmatter"]["subject"]: e["ticket_status"] for e in seen}
+        self.assertEqual(status["second"]["status"], "spent")
+        self.assertEqual(status["after revoke"]["status"], "revoked")
+        self.assertEqual(status["unknown ticket"]["status"], "unknown")
+        self.assertIn("no endorsement with this id", status["unknown ticket"]["reason"])
+        text = self._as("cli.claude/a-mail", "check").stdout
+        self.assertIn("the endorsement has no tickets left; otherwise approve as usual", text)
 
 
 if __name__ == "__main__":
