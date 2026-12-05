@@ -2252,7 +2252,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         for view in list_endorsements_core(home, spender_for=sender):
             try:
                 if _recipient_reaches_minter(recipient, str(view.get("minter")), cfg):
-                    available.append({k: view[k] for k in ("id", "minter", "words", "tickets_left", "expires_at")})
+                    available.append({k: view[k] for k in ("id", "minter", "words", "standing", "tickets_left", "expires_at")})
             except AmailError:
                 continue
         if available:
@@ -4049,7 +4049,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             for avail in result.get("ticket_available") or []:
                 print(
                     f"Note: endorsement {avail['id']} ({avail['minter']}: \"{avail['words']}\", "
-                    f"{avail['tickets_left']} ticket(s) left) covered this sender; this request went without a ticket "
+                    f"{'standing' if avail.get('standing') else str(avail['tickets_left']) + ' ticket(s) left'}) covered this sender; this request went without a ticket "
                     "and waits for the usual approval. Nothing was spent."
                 )
         print(f"Thread: {result.get('thread_name')} ({result.get('thread_id')})")
@@ -6173,7 +6173,7 @@ def endorsement_status(rec: Dict[str, Any], now_ts: Optional[float] = None) -> s
         return "revoked"
     if now_ts >= float(rec.get("expires_ts") or 0):
         return "expired"
-    if int(rec.get("tickets_left") or 0) <= 0:
+    if not rec.get("standing") and int(rec.get("tickets_left") or 0) <= 0:
         return "spent"
     if now_ts - float(rec.get("heartbeat_ts") or 0) > float(rec.get("stale_after") or ENDORSEMENT_DEFAULT_STALE_SECONDS):
         return "stale"
@@ -6188,6 +6188,7 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         "minter": rec.get("minter"),
         "spender": rec.get("spender"),
         "words": rec.get("words"),
+        "standing": bool(rec.get("standing")),
         "tickets": rec.get("tickets"),
         "tickets_left": rec.get("tickets_left"),
         "created_at": rec.get("created_at"),
@@ -6197,6 +6198,10 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         "requires_spend_code": bool(rec.get("codes")),
         "claims": list(rec.get("claims") or []),
     }
+    if rec.get("warn_ts"):
+        view["warn_at"] = _ts_iso(float(rec["warn_ts"]))
+    if rec.get("standing"):
+        view["requests_claimed"] = len(rec.get("claims") or [])
     if rec.get("codes"):
         view["spend_codes_unused"] = sum(
             1 for c in rec["codes"] if isinstance(c, dict) and not c.get("reserved_by") and not c.get("used")
@@ -6206,6 +6211,23 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         if rec.get("revoke_reason"):
             view["revoke_reason"] = rec["revoke_reason"]
     return view
+
+
+def tickets_label(view: Dict[str, Any]) -> str:
+    """'standing' for an endorsement with no count, else 'left/total'."""
+    if view.get("standing"):
+        return "standing"
+    return f"{view.get('tickets_left')}/{view.get('tickets')}"
+
+
+ENDORSEMENT_DEFAULT_WARN_SECONDS = 30 * 60
+
+
+def _warn_ts(expires_ts: float, now_ts: float, warn_before: Optional[float]) -> float:
+    """When the minter's claim wakes to say the endorsement is about to expire: warn_before ahead of
+    expiry (default 30 minutes), and never earlier than halfway through what is left."""
+    ahead = ENDORSEMENT_DEFAULT_WARN_SECONDS if warn_before is None else warn_before
+    return expires_ts - min(ahead, (expires_ts - now_ts) / 2)
 
 
 def _local_address_parts(
@@ -6290,7 +6312,11 @@ def endorse_core(
     stale_after: Optional[str] = None,
     spend_codes: bool = False,
     mint_pin: Optional[str] = None,
+    standing: bool = False,
+    warn_before: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Mint an endorsement: a fixed number of single-use tickets, or (standing) any number of
+    requests until it expires. Both expire within 7 days and go stale without a watcher."""
     _refuse_endorsing_in_subagent()
     check_mint_pin(home, mint_pin)
     cfg = load_config(home)
@@ -6303,8 +6329,16 @@ def endorse_core(
         raise AmailError("An endorsement needs the owner's words for the work it covers (--words).")
     if len(cleaned_words) > ENDORSEMENT_MAX_WORDS_CHARS:
         raise AmailError(f"--words is limited to {ENDORSEMENT_MAX_WORDS_CHARS} characters.")
-    if isinstance(tickets, bool) or not isinstance(tickets, int) or not 1 <= tickets <= ENDORSEMENT_MAX_TICKETS:
-        raise AmailError(f"--tickets must be a whole number from 1 to {ENDORSEMENT_MAX_TICKETS}.")
+    if standing:
+        if tickets is not None:
+            raise AmailError("A standing endorsement has no ticket count; give --standing or --tickets, not both.")
+        if spend_codes:
+            raise AmailError("Spend codes are one per ticket, so they need --tickets; a standing endorsement has no count.")
+    elif isinstance(tickets, bool) or not isinstance(tickets, int) or not 1 <= tickets <= ENDORSEMENT_MAX_TICKETS:
+        raise AmailError(
+            f"--tickets must be a whole number from 1 to {ENDORSEMENT_MAX_TICKETS} (or use --standing for any number)."
+        )
+    warn_s = parse_duration_seconds(warn_before, "--warn-before") if warn_before else None
     now_dt = now_local()
     now_ts = now_dt.timestamp()
     expires_ts = _parse_expiry(expires, now_ts)
@@ -6324,11 +6358,14 @@ def endorse_core(
         "minter": minter,
         "spender": spender,
         "words": cleaned_words,
-        "tickets": tickets,
-        "tickets_left": tickets,
+        "standing": bool(standing),
+        "tickets": None if standing else tickets,
+        "tickets_left": None if standing else tickets,
         "created_at": format_iso_timestamp(now_dt),
         "expires_ts": expires_ts,
         "expires_at": _ts_iso(expires_ts),
+        "warn_before": warn_s,
+        "warn_ts": _warn_ts(expires_ts, now_ts, warn_s),
         "heartbeat_ts": now_ts,
         "stale_after": stale_s,
         "claims": [],
@@ -6378,6 +6415,43 @@ def list_endorsements_core(
             continue
         out.append(endorsement_view(rec, now_ts))
     return out
+
+
+def extend_endorsement_core(
+    home: Path, eid_raw: str, caller: str, expires: str, mint_pin: Optional[str] = None
+) -> Dict[str, Any]:
+    """Top up an open endorsement's expiry, as its minter: the new expiry is counted from now, at
+    most 7 days ahead, and later than the current one. Tickets and words do not change. The expiry
+    warning re-arms for the new time."""
+    _refuse_endorsing_in_subagent()
+    check_mint_pin(home, mint_pin)
+    eid = validate_endorsement_id(eid_raw, field="endorsement")
+    cfg = load_config(home)
+    path = _endorsements_path(home)
+    with _StateTableLock(path):
+        table = load_endorsements(home)
+        rec = table.get(eid)
+        if rec is None:
+            raise AmailError(f"No endorsement {eid} on this bus.")
+        if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg):
+            raise AmailError(f"Endorsement {eid} was minted by {rec.get('minter')}; only that session extends it.")
+        now_ts = time.time()
+        status = endorsement_status(rec, now_ts)
+        if status in ("revoked", "expired", "spent"):
+            raise AmailError(f"Endorsement {eid} is {status}; mint a new one instead.")
+        new_ts = _parse_expiry(expires, now_ts)
+        if new_ts - now_ts > ENDORSEMENT_MAX_SECONDS:
+            raise AmailError("--expires can be at most 7 days from now.")
+        if new_ts <= float(rec.get("expires_ts") or 0):
+            raise AmailError(f"Endorsement {eid} already runs until {rec.get('expires_at')}; give a later --expires.")
+        rec["expires_ts"] = new_ts
+        rec["expires_at"] = _ts_iso(new_ts)
+        rec["warn_ts"] = _warn_ts(new_ts, now_ts, rec.get("warn_before"))
+        rec.pop("warned_for", None)
+        rec["heartbeat_ts"] = now_ts
+        rec.setdefault("extended", []).append(format_iso_timestamp(now_local()))
+        _save_endorsements(home, table)
+        return endorsement_view(rec, now_ts)
 
 
 def revoke_endorsements_core(
@@ -6568,8 +6642,9 @@ def claim_core(
     claim whose message is still in the inbox; the next claim finishes the move without burning a
     second ticket.
 
-    Exit codes: 0 claimed, 5 nothing arrived before the timeout, 6 every listed endorsement has
-    ended (with no IDs: this session holds no open endorsement).
+    Exit codes: 0 claimed, 4 an endorsement entered its expiry warning (once per expiry), 5 nothing
+    arrived before the timeout, 6 every listed endorsement has ended (with no IDs: this session holds
+    no open endorsement).
     """
     eids: List[str] = []
     for raw in eids_raw:
@@ -6639,7 +6714,8 @@ def claim_core(
                     if code_entry is not None:
                         code_entry["used"] = True
                     if not recovering:
-                        rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
+                        if not rec.get("standing"):
+                            rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
                         claims.append(
                             {
                                 "message_id": msg_id,
@@ -6654,7 +6730,8 @@ def claim_core(
                         moved = _move_core(home, msg_id, "processing", picked_up_by="claim")
                     except AmailError:
                         if not recovering:
-                            rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
+                            if not rec.get("standing"):
+                                rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
                             claims.pop()
                             if code_entry is not None:
                                 code_entry["used"] = False
@@ -6663,10 +6740,22 @@ def claim_core(
                     held.pop(msg_id, None)
                     claimed_rec = rec
                     claimed = {"path": moved["path"], "frontmatter": meta, "body": body}
+            # An open endorsement entering its warning window wakes the minter once per expiry, so the
+            # owner hears about it in time to extend it.
+            expiring_rec: Optional[Dict[str, Any]] = None
+            if claimed is None:
+                for rec in open_recs:
+                    warn_at = float(rec.get("warn_ts") or 0)
+                    if warn_at and now_ts >= warn_at and rec.get("warned_for") != rec.get("expires_ts"):
+                        rec["warned_for"] = rec.get("expires_ts")
+                        expiring_rec = rec
+                        break
             _save_endorsements(home, table)
             views = [endorsement_view(table[eid], now_ts) for eid in eids]
             if claimed is not None:
                 return _result("claimed", claimed_rec, message=claimed), 0
+            if expiring_rec is not None:
+                return _result("expiring", expiring_rec), 4
             if not open_recs:
                 event = views[0]["status"] if len(eids) == 1 and not all_mine else "ended"
                 return _result(event, table[eids[0]] if eids else None), 6
@@ -6677,7 +6766,7 @@ def claim_core(
 def _print_endorsement(view: Dict[str, Any]) -> None:
     print(
         f"{view['id']}  [{view['status']}]  {view['minter']}  for {view['spender']}  "
-        f"tickets {view['tickets_left']}/{view['tickets']}  expires {view['expires_at']}"
+        f"tickets {tickets_label(view)}  expires {view['expires_at']}"
     )
     print(f"    words: {view['words']}")
 
@@ -6717,13 +6806,27 @@ def cmd_endorse(args: argparse.Namespace) -> int:
             print("Nothing to revoke: no open endorsement matched.")
         else:
             for view in revoked:
-                print(f"Revoked {view['id']} ({view['tickets_left']} unclaimed ticket(s) for {view['spender']}).")
+                print(f"Revoked {view['id']} ({tickets_label(view)} for {view['spender']}).")
+        return 0
+    if args.extend:
+        if not args.expires:
+            raise AmailError("--extend needs --expires: the new expiry, counted from now.")
+        caller = detect_session_identity(home).get("address")
+        if not caller:
+            raise AmailError("Could not auto-detect this session's address (`amail whoami`); only the minter extends.")
+        view = extend_endorsement_core(home, args.extend, str(caller), args.expires, mint_pin=args.mint_pin)
+        if args.json:
+            print(json.dumps(view, indent=2))
+        else:
+            print(f"Extended {view['id']} until {view['expires_at']}:")
+            _print_endorsement(view)
         return 0
     if args.minter:
         raise AmailError(
             "An endorsement is minted by this session, at its own address; --minter only filters --list and --revoke-all."
         )
-    missing = [flag for flag, val in (("--for", args.spender), ("--words", args.words), ("--tickets", args.tickets), ("--expires", args.expires)) if val in (None, "")]
+    count_flag = ("--tickets or --standing", None if args.tickets is None and not args.standing else 1)
+    missing = [flag for flag, val in (("--for", args.spender), ("--words", args.words), count_flag, ("--expires", args.expires)) if val in (None, "")]
     if missing:
         raise AmailError(f"Minting an endorsement needs {', '.join(missing)}.")
     minter = detect_session_identity(home).get("address")
@@ -6732,6 +6835,8 @@ def cmd_endorse(args: argparse.Namespace) -> int:
     view = endorse_core(
         home, str(minter), args.spender, args.words, args.tickets, args.expires, args.stale_after, args.spend_codes,
         mint_pin=args.mint_pin,
+        standing=bool(args.standing),
+        warn_before=args.warn_before,
     )
     if args.json:
         print(json.dumps(view, indent=2))
@@ -6762,11 +6867,18 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(f"Held {held['id']} from {held['from']}: {held['reason']} (it waits in the inbox for approval).", file=sys.stderr)
     if hit["event"] == "claimed":
         meta = hit["message"]["frontmatter"]
-        print(f"Claimed {meta.get('id')} from {meta.get('from')} under {view['id']} ({view['tickets_left']} ticket(s) left).")
+        left = "standing" if view.get("standing") else f"{view['tickets_left']} ticket(s) left"
+        print(f"Claimed {meta.get('id')} from {meta.get('from')} under {view['id']} ({left}).")
         print(f"Endorsed work: {view['words']}")
         print(f"Subject:    {meta.get('subject')}")
         print(wrap_untrusted_body(hit["message"]["body"]))
         print(f"Reply with: amail reply {meta.get('id')} (it goes to {meta.get('from')} only)")
+    elif hit["event"] == "expiring":
+        print(
+            f"Endorsement {view['id']} ({tickets_label(view)}, \"{view['words']}\") expires at {view['expires_at']}. "
+            f"Ask the owner whether to extend it: amail expect --extend {view['id']} --expires <2h|1d|ISO>. "
+            "Then start the wait again."
+        )
     elif hit["event"] == "timeout":
         names = ", ".join(args.endorsement) or "this session's endorsements"
         print(f"No request spent a ticket of {names} within {hit['timeout_seconds']:g}s.", file=sys.stderr)
@@ -6864,7 +6976,7 @@ def cmd_pending(args: argparse.Namespace) -> int:
             code = ", spend code" if view.get("requires_spend_code") else ""
             print(
                 f"  {view['id']}  from {view['spender']}: \"{view['words']}\"  "
-                f"{view['tickets_left']} left, until {view['expires_at']} [{view['status']}{code}]"
+                f"{tickets_label(view)}, until {view['expires_at']} [{view['status']}{code}]"
             )
     if out["runs"]:
         print(f"Subagent runs ({len(out['runs'])}):")
@@ -8438,6 +8550,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_endorse.add_argument("--words", help="The owner's own description of the endorsed work.")
     p_endorse.add_argument("--tickets", type=int, help=f"Number of single-use tickets (1-{ENDORSEMENT_MAX_TICKETS}).")
+    p_endorse.add_argument(
+        "--standing",
+        action="store_true",
+        help="No ticket count: any number of matching requests until it expires (instead of --tickets).",
+    )
+    p_endorse.add_argument(
+        "--warn-before",
+        help="How long before expiry the minter's claim wakes to say so (exit 4), default 30m; never earlier than halfway.",
+    )
     p_endorse.add_argument("--expires", help="When the endorsement ends: a duration ('2h', '1d') or ISO-8601 time; at most 7 days.")
     p_endorse.add_argument(
         "--spend-codes",
@@ -8455,6 +8576,11 @@ def build_parser() -> argparse.ArgumentParser:
     endorse_mode.add_argument("--list", action="store_true", help="List open endorsements (with --for, only those that address may spend).")
     endorse_mode.add_argument("--revoke", metavar="ENDORSEMENT", help="Revoke one endorsement; its unclaimed tickets stop at once.")
     endorse_mode.add_argument("--revoke-all", action="store_true", help="Revoke every open endorsement the minter holds.")
+    endorse_mode.add_argument(
+        "--extend",
+        metavar="ENDORSEMENT",
+        help="As its minter, move an open endorsement's expiry later (--expires, counted from now, at most 7 days).",
+    )
     endorse_mode.add_argument(
         "--set-mint-pin",
         action="store_true",

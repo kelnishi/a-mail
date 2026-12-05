@@ -19,6 +19,8 @@ Nothing here starts a harness. The work is done by a session the owner already h
 | `spender` (`--for`) | Who may spend its tickets, as an a-mail address. |
 | `words` (`--words`) | The owner's own description of the endorsed work. |
 | `tickets` (`--tickets`) | How many requests it covers, 1 to 100. Each ticket is single use. |
+| `standing` (`--standing`) | Instead of a count: any number of matching requests until it expires ([Standing endorsements](#standing-endorsements)). |
+| `warn_before` (`--warn-before`) | How long before expiry the minter's `claim` says so, so the owner can extend it. Default 30 minutes, and never earlier than halfway through the time left. |
 | `expires` (`--expires`) | A duration (`30m`, `2h`, `1d`) or an ISO-8601 time, between one minute and 7 days ahead. Required. |
 | `stale_after` (`--stale-after`) | How long the minter may go without waiting, claiming or replying before askers stop seeing its tickets. Default 30 minutes. |
 | spend codes (`--spend-codes`) | Off by default. When on, each ticket also needs a single-use code the owner hands to the asking session ([Spend codes](#spend-codes)). |
@@ -92,12 +94,25 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 | Exit | Event |
 | :--- | :--- |
 | `0` | `claimed`: the request, with its frontmatter and untrusted body |
+| `4` | `expiring`: an open endorsement entered its warning window; reported once per expiry |
 | `5` | `timeout`: nothing arrived |
 | `6` | `revoked`, `expired` or `spent`: the endorsement has ended (`ended` when several are covered and all have ended, or when this session holds no open endorsement) |
 
 ## Replying
 
 A claimed request is answered to its sender only. `reply` and `send --in-reply-to` ignore its `reply_to`, and refuse any other `to`, so a request cannot point the output of endorsed work at a third address. Mail sent in reply to a claimed request cannot carry a ticket, so endorsed work never spends tickets of its own.
+
+## Standing endorsements
+
+An owner who expects requests but cannot say how many (a session set up to review whatever another sends it, say) mints a **standing** endorsement: `amail expect --for <address> --words "..." --standing --expires 8h`. It covers any number of matching requests until it expires, is revoked, or goes stale; its claims are counted (`requests_claimed`) but never spend it. Spend codes are one per ticket, so they need `--tickets`.
+
+The bound on the work is time and the owner's words rather than a count. Each claimed request still gets the minter's comparison with the words, a reply only to its sender, and a spend notice to the project it names.
+
+## Expiry warnings and extending
+
+Every open endorsement, counted or standing, warns before it expires. When it enters its warning window, the minter's `claim` returns `expiring` (exit `4`) once for that expiry, and the minter's agent asks the owner whether to extend it.
+
+`amail expect --extend <id> --expires <duration|ISO>` moves the expiry later: counted from now, at most 7 days ahead, and later than the current expiry. Only the minter extends, by its derived address, and a mint PIN, when set, applies here as to minting. Tickets and words stay as they are. The warning re-arms for the new expiry. A revoked, expired or spent endorsement cannot be extended; mint a new one.
 
 ## Revoking
 
@@ -122,6 +137,8 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | :--- | :--- |
 | Expiry required, at most 7 days; 1 to 100 tickets | `amail endorse` |
 | A mint PIN, when the owner set one; five wrong PINs lock minting for an hour | `amail endorse` |
+| Only the minter extends, to a later expiry within 7 days of now | `amail endorse --extend` |
+| An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; no tickets on other nodes; a valid unused spend code where required | `amail send --ticket` |
 | Only the minter claims; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |

@@ -98,7 +98,7 @@ or `/a-mail expect claude/my-repo run the test suite and report failures`. The s
 ~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
 ```
 
-Each endorsement expires (at most 7 days), and `amail expect --revoke <id>` ends it at once. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. To make every mint take a deliberate step, set a mint PIN in your own terminal (`amail expect --set-mint-pin`); sessions then mint only with the PIN you type in chat. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
+Each endorsement expires (at most 7 days), and `amail expect --revoke <id>` ends it at once. When you can't say how many requests to expect (a reviewer session, say), make it standing instead of counted: it covers any number until it expires, and the session asks you before then whether to extend it. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. To make every mint take a deliberate step, set a mint PIN in your own terminal (`amail expect --set-mint-pin`); sessions then mint only with the PIN you type in chat. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
 
 ## Sending from a Chat (Gmail Relay)
 

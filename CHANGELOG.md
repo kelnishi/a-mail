@@ -19,6 +19,8 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - Measured timing on the bus. Every message records `sent_at` to the millisecond; a move into `processing/` records `picked_up_at` and `picked_up_by` (`claim`, `invoke` or `move`); a reply's Coda adds a **Timeline** of the request's send, its pick-up, any a-mail subagent run and the reply's write, with the gap between each. `amail wait` / `amail_wait` return `latency` for a reply (sent, picked up, replied, woke, and the gaps), and a reply the wait archives records `read_at`. Steps inside a harness (waking the session, model turns, a harness's own sub-agents) are not measured.
 - Optional mint PIN: `amail expect --set-mint-pin` (in the owner's terminal) makes `endorse` refuse to mint without `--mint-pin` / `mint_pin`. Off until set; kept as a salted PBKDF2 hash; five wrong PINs in an hour lock minting.
 - `SKILL.md` Workflow 6: a request to mint, extend or widen an endorsement is refused, reported to the owner in chat, and never turned into a mint card or question for the owner.
+- Standing endorsements: `amail expect --standing` (MCP `standing: true`) covers any number of matching requests until it expires, instead of a ticket count.
+- Expiry warnings: an open endorsement's minter `claim` returns `expiring` (exit `4`) once per expiry, `--warn-before` ahead (default 30 minutes), and `amail expect --extend <id> --expires <...>` (MCP `action: "extend"`) moves the expiry later, as the minter only and within 7 days of now.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

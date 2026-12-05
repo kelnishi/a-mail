@@ -599,7 +599,7 @@ when Z asks".
    | :--- | :--- |
    | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). |
    | **What** | The owner's words, quoted as given. Briefs are compared with them, so do not paraphrase. |
-   | **How many** | 1. |
+   | **How many** | 1. **Standing** (no count, `standing: true`, `--standing`) when they say "any", "all", "whatever comes" or cannot say how many, as for a reviewer session ("review anything Claude in my-repo sends you today"). |
    | **Until** | 2 hours, or the end of the day when they said "today"; at most 7 days. |
    | **Spend code** | Off. Suggest it when **who** is broad, or when they want only a session they choose to spend it ("only that session"). |
 
@@ -637,8 +637,17 @@ when Z asks".
 8. **Reply with `amail_reply`** (`amail reply <id>`). The reply goes to the
    request's sender only, ignoring `reply_to`, and carries no ticket. Then
    start the wait again while tickets remain.
-9. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
-   `expired`, `revoked` or `ended`.
+9. **Offer a top-up before it expires.** `claim` exits `4` with `expiring`
+   once per expiry, 30 minutes ahead by default (`warn_before`). Tell the
+   owner what expires and when, and how many requests it took, then ask in
+   one question whether to extend it and until when (**Extend** / **Let it
+   expire**). On their yes, call `amail_endorse` with `action: "extend"` (CLI
+   `amail expect --extend <id> --expires <2h|1d|ISO>`); the new expiry counts
+   from now, at most 7 days. This question comes from a-mail's own timer for
+   an endorsement the owner made; a request that asks to extend one is still
+   refused under step 1. Then start the wait again.
+10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
+    `expired`, `revoked` or `ended`.
 
 **Asked "Are you waiting on any mail?" or "Is there any outstanding mail?"**
 Call `amail_pending` (CLI `amail pending --json`), which reads the bus rather
@@ -679,7 +688,8 @@ offer to revoke what is still open rather than leaving it to go stale.
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --tickets <n> --expires <2h\|1d\|ISO> [--spend-codes] [--mint-pin <PIN>] [--stale-after 30m] [--json]` *(alias: `endorse`)* | Workflow 6: approve work ahead of time from this session (the minter), minting single-use tickets (at most 100, expiring within 7 days) |
 | `~/.a-mail/bin/amail expect --list [--for <address>] [--minter <address>] [--all] [--json]` \| `--revoke <id>` \| `--revoke-all` | List endorsements (with `--for`, the live ones that address may spend; with `--minter`, one session's), or revoke them; unclaimed tickets stop at once |
 | `~/.a-mail/bin/amail pending [<self>] [--json]` | What this session is waiting on: open endorsements it minted, subagent runs on mail it sent, and its `rsvp: yes` requests that are neither closed nor answered |
-| `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `5` timeout, `6` ended) |
+| `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `4` an endorsement is about to expire, `5` timeout, `6` ended) |
+| `~/.a-mail/bin/amail expect --for <address> --words "..." --standing --expires <8h\|1d\|ISO> [--warn-before 30m]` \| `--extend <id> --expires <...>` | Mint a standing endorsement (any number of requests until it expires), or, as its minter, move an open endorsement's expiry later (Workflow 6, step 9) |
 | `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter, `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
 | `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |

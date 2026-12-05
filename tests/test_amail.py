@@ -1505,6 +1505,61 @@ class TestAmailCLI(unittest.TestCase):
                        "--expires", "1h", *extra, expect_ok=False)
         self.assertNotEqual(out.returncode, 0)
 
+    def test_standing_endorsement_has_no_count_warns_before_expiry_and_extends(self) -> None:
+        self.run_amail("init")
+        minter, asker = "cli.claude/a-mail", "cli.claude/other"
+
+        def mint(*extra: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._as(minter, "expect", "--for", "claude/other", "--words", "review any request", "--expires", "2h",
+                            *extra, "--json", expect_ok=expect_ok)
+
+        # --standing and --tickets exclude each other; spend codes need a count.
+        both = mint("--standing", "--tickets", "2", expect_ok=False)
+        self.assertIn("not both", both.stderr)
+        coded = mint("--standing", "--spend-codes", expect_ok=False)
+        self.assertIn("Spend codes are one per ticket", coded.stderr)
+        neither = mint(expect_ok=False)
+        self.assertIn("--tickets or --standing", neither.stderr)
+
+        view = json.loads(mint("--standing").stdout)
+        eid = view["id"]
+        self.assertTrue(view["standing"])
+        self.assertIsNone(view["tickets_left"])
+        self.assertIn("standing", self._as(minter, "expect", "--list").stdout)
+
+        # Any number of requests: none of them spends it.
+        for n in range(3):
+            self._spend(asker, "--ticket", eid, "--to", minter, "--subject", f"Review {n}", "--body", "x", "--rsvp", "yes")
+            hit = json.loads(self._claim("--json").stdout)
+            self.assertEqual(hit["event"], "claimed")
+            self.assertEqual(hit["endorsement"]["status"], "live")
+            self.assertEqual(hit["endorsement"]["requests_claimed"], n + 1)
+
+        # Entering the warning window wakes the claim once (exit 4), not again for the same expiry.
+        self._edit_endorsement(eid, warn_ts=time.time() - 1)
+        warned = self._claim("--json", expect_ok=False)
+        self.assertEqual(warned.returncode, 4)
+        self.assertEqual(json.loads(warned.stdout)["event"], "expiring")
+        again = self._claim("--json", expect_ok=False)
+        self.assertEqual(again.returncode, 5)
+
+        # Only the minter extends, to a later time within 7 days; the warning re-arms.
+        other = self._as("cli.claude/elsewhere", "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
+        self.assertIn("only that session extends", other.stderr)
+        earlier = self._as(minter, "expect", "--extend", eid, "--expires", "1h", expect_ok=False)
+        self.assertIn("give a later --expires", earlier.stderr)
+        too_far = self._as(minter, "expect", "--extend", eid, "--expires", "8d", expect_ok=False)
+        self.assertIn("at most 7 days", too_far.stderr)
+        ext = json.loads(self._as(minter, "expect", "--extend", eid, "--expires", "4h", "--json").stdout)
+        self.assertGreater(ext["expires_at"], view["expires_at"])
+        self._edit_endorsement(eid, warn_ts=time.time() - 1)
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 4)
+
+        # Counted endorsements warn too, and an ended one cannot be extended.
+        self._as(minter, "expect", "--revoke", eid)
+        gone = self._as(minter, "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
+        self.assertIn("is revoked", gone.stderr)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
