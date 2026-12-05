@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.9.1] - 2026-12-04
+
+### Changed
+
+- `SKILL.md` Workflow 6: a minting session shows each spend code alone in its own code block, so the owner can copy it in one click, and writes it nowhere else in the reply.
+
 ## [0.9.0] - 2026-12-04
 
 Tickets between nodes (#22). A session can spend a ticket that a session on another node minted, through a transport that carries the question and the request, and the minter claims and answers it without a second visit.
