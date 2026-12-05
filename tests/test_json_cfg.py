@@ -164,7 +164,8 @@ class CodexConfigTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "config.toml"
-        self.path.write_text(CODEX_CONFIG, encoding="utf-8")
+        # Bytes, not write_text: Windows would turn each newline into CRLF.
+        self.path.write_bytes(CODEX_CONFIG.encode("utf-8"))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -197,7 +198,19 @@ class CodexConfigTests(unittest.TestCase):
             self.assertEqual(data["mcp_servers"]["a-mail"]["args"], ["mcp"])
         self.assertTrue(Path(f"{self.path}.a-mail.bak").exists())
         amail_json_cfg.main(["unset-codex", str(self.path)])
-        self.assertEqual(self.path.read_text(encoding="utf-8"), CODEX_CONFIG)
+        self.assertEqual(self.path.read_bytes(), CODEX_CONFIG.encode("utf-8"))
+
+    def test_a_crlf_file_gets_a_crlf_block_and_is_restored_byte_for_byte(self):
+        crlf = CODEX_CONFIG.replace("\n", "\r\n").encode("utf-8")
+        self.path.write_bytes(crlf)
+        self.set_all()
+        written = self.path.read_bytes()
+        self.assertTrue(written.startswith(crlf))
+        self.assertNotIn(b"\n", written.replace(b"\r\n", b""))
+        self.set_all()
+        self.assertEqual(self.path.read_bytes(), written)
+        amail_json_cfg.main(["unset-codex", str(self.path)])
+        self.assertEqual(self.path.read_bytes(), crlf)
 
     def test_a_smaller_install_rewrites_the_block_with_only_its_parts(self):
         self.set_all()
@@ -209,8 +222,8 @@ class CodexConfigTests(unittest.TestCase):
         self.assertIn("hook-check codex", text)
 
     def test_parts_the_user_set_outside_the_block_are_skipped(self):
-        self.path.write_text(CODEX_CONFIG + '\n[mcp_servers.a-mail]\ncommand = "mine"\n\n'
-                             "[sandbox_workspace_write]\nnetwork_access = true\n", encoding="utf-8")
+        self.path.write_bytes((CODEX_CONFIG + '\n[mcp_servers.a-mail]\ncommand = "mine"\n\n'
+                               "[sandbox_workspace_write]\nnetwork_access = true\n").encode("utf-8"))
         self.set_all()
         text = self.path.read_text(encoding="utf-8")
         self.assertEqual(text.count("[mcp_servers.a-mail]"), 1)

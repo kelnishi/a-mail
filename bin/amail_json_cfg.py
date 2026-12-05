@@ -152,8 +152,15 @@ def _split_codex_block(text: str) -> tuple[str, str]:
     if end < 0:
         raise SystemExit(f"a-mail's block in the Codex config has no end marker ({CODEX_BLOCK_END!r}); left unchanged")
     end += len(CODEX_BLOCK_END)
-    rest = (text[:start].rstrip("\n") + "\n" + text[end:].lstrip("\n")).strip("\n")
-    return (rest + "\n") if rest else "", text[start:end]
+    nl = _newline(text)
+    before, after = text[:start].rstrip("\r\n"), text[end:].lstrip("\r\n")
+    rest = nl.join(part for part in (before, after) if part).rstrip("\r\n")
+    return (rest + nl) if rest else "", text[start:end]
+
+
+def _newline(text: str) -> str:
+    """The file's own line ending, so a-mail's block matches it (CRLF on a Windows-edited file)."""
+    return "\r\n" if "\r\n" in text else "\n"
 
 
 _TOML_HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$")
@@ -254,9 +261,11 @@ def update_codex_config(path: Path, make_block: Callable[[Dict[str, Any]], tuple
     rest, old_block = _split_codex_block(text)
     outside = _parse_toml(rest, path)
     block, skipped = make_block(outside)
+    nl = _newline(text)
+    block = block.replace("\n", nl)
     if block == old_block:
         return False, skipped
-    new_text = (rest + ("\n" if rest else "") + block + "\n") if block else rest
+    new_text = (rest + (nl if rest else "") + block + nl) if block else rest
     _parse_toml(new_text, path)
     if existed:
         _create_one_time_backup(path, raw)
