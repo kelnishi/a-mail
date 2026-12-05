@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.12.2"
+VERSION = "0.12.3"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -4785,7 +4785,15 @@ RELAY_ADAPTER_TIMEOUT = 30
 RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
-BUILTIN_RELAYS_DIR = Path(__file__).resolve().parent.parent / "relays"
+def _asset_root() -> Path:
+    """The folder holding SKILL.md, relays/, templates/ and transports/: beside this file in the
+    Python package, one level up in a checkout or release tarball (where this file is bin/amail)."""
+    here = Path(__file__).resolve().parent
+    return here if (here / "relays").is_dir() else here.parent
+
+
+ASSET_ROOT = _asset_root()
+BUILTIN_RELAYS_DIR = ASSET_ROOT / "relays"
 
 
 def _relay_file(relay_dir: Path, value: Any, field: str) -> Optional[str]:
@@ -9427,10 +9435,13 @@ def cmd_whoami(args: argparse.Namespace) -> int:
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Run the zero-dependency MCP stdio server exposing a-mail tools."""
     home = get_amail_home(args.home)
-    script_dir = str(Path(__file__).resolve().parent)
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
-    import amail_mcp  # type: ignore
+    if __package__:  # the installed package: amail.cli
+        from . import amail_mcp  # type: ignore
+    else:  # bin/amail run as a script, beside bin/amail_mcp.py
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import amail_mcp  # type: ignore
 
     return amail_mcp.serve_stdio(sys.modules[__name__], home)
 
