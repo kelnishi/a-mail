@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,37 @@ class TestAmailMCP(unittest.TestCase):
         result = resp["result"]
         self.assertFalse(result.get("isError"), f"Tool {name} errored: {result}")
         return json.loads(result["content"][0]["text"])
+
+    def test_server_reports_when_its_code_changes_on_disk(self) -> None:
+        copy_bin = Path(self._tmpdir.name) / "bin"
+        copy_bin.mkdir()
+        for name in ("amail", "amail_mcp.py"):
+            shutil.copy2(AMAIL_BIN.parent / name, copy_bin / name)
+        env = dict(self.env, AMAIL_AGENT="cli.claude/a-mail")
+        proc = subprocess.Popen(
+            [sys.executable, str(copy_bin / "amail"), "mcp"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env=env, bufsize=1,
+        )
+        try:
+            def whoami(req_id: int) -> Dict[str, Any]:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                                             "params": {"name": "amail_whoami", "arguments": {}}}) + "\n")
+                proc.stdin.flush()
+                return json.loads(json.loads(proc.stdout.readline())["result"]["content"][0]["text"])
+
+            self.assertNotIn("server_stale", whoami(1))
+            later = time.time() + 60
+            os.utime(copy_bin / "amail", (later, later))
+            self.assertIn("reconnect the a-mail MCP server", whoami(2)["server_stale"])
+        finally:
+            assert proc.stdin is not None
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
 
     def test_mcp_full_lifecycle_and_round_trip(self) -> None:
         # 1. Initialize + initialized notification + ping
@@ -1076,6 +1108,76 @@ sys.exit(1)
         bad = self.rpc("tools/call", {"name": "amail_send", "arguments": dict(args, request_id="has space")})
         self.assertTrue(bad["result"].get("isError"))
         self.assertIn("Invalid request_id", bad["result"]["content"][0]["text"])
+
+    def test_mcp_endorse_tickets_and_claim(self) -> None:
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})
+        minter_repo = (Path(self._tmpdir.name) / "alpha").resolve()
+        asker_repo = (Path(self._tmpdir.name) / "other").resolve()
+        for repo in (minter_repo, asker_repo):
+            (repo / ".git").mkdir(parents=True)
+
+        # The minter is this session; naming another is refused.
+        named = self.rpc("tools/call", {"name": "amail_endorse", "arguments": {
+            "action": "mint", "minter": "cli.codex/a-mail", "for": "claude/other", "words": "w", "tickets": 1, "expires": "1h"}})
+        self.assertTrue(named["result"].get("isError"))
+        minted = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "cwd": str(minter_repo), "for": "claude/other", "words": "run the tests",
+             "tickets": 1, "expires": "1h"},
+        )
+        eid = minted["id"]
+        self.assertTrue(minted["minter"].endswith("claude/alpha"), minted["minter"])
+        self.assertEqual((minted["status"], minted["tickets_left"]), ("live", 1))
+
+        offers = self.call_tool("amail_tickets", {"cwd": str(asker_repo)})
+        self.assertTrue(offers["from"].endswith("claude/other"), offers["from"])
+        self.assertEqual([e["id"] for e in offers["endorsements"]], [eid])
+
+        stated = self.rpc("tools/call", {"name": "amail_send", "arguments": {
+            "from": "claude/other", "ticket": eid, "subject": "Run", "body": "Please."}})
+        self.assertTrue(stated["result"].get("isError"))
+        self.assertIn("omit --from", stated["result"]["content"][0]["text"])
+        sent = self.call_tool("amail_send", {"cwd": str(asker_repo), "ticket": eid, "subject": "Run", "body": "Please."})
+        self.assertEqual((sent["to"], sent["ticket"]), (minted["minter"], eid))
+
+        # Only the minter claims.
+        wrong = self.rpc("tools/call", {"name": "amail_claim", "arguments": {
+            "endorsement": eid, "cwd": str(asker_repo), "timeout_ms": 0}})
+        self.assertTrue(wrong["result"].get("isError"))
+        hit = self.call_tool("amail_claim", {"cwd": str(minter_repo), "timeout_ms": 0})
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        ended = self.call_tool("amail_claim", {"endorsement": eid, "cwd": str(minter_repo), "timeout_ms": 0})
+        self.assertEqual(ended["event"], "spent")
+
+        second = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "cwd": str(minter_repo), "for": "claude", "words": "w", "tickets": 2, "expires": "1h"},
+        )
+        revoked = self.call_tool("amail_endorse", {"action": "revoke", "endorsement": second["id"], "reason": "not today"})
+        self.assertEqual(revoked["revoked"][0]["status"], "revoked")
+        listed = self.call_tool("amail_endorse", {"action": "list", "all": True})
+        self.assertEqual({e["id"]: e["status"] for e in listed["endorsements"]}, {eid: "spent", second["id"]: "revoked"})
+        coded = self.call_tool(
+            "amail_endorse",
+            {"action": "mint", "cwd": str(minter_repo), "for": "claude/other", "words": "w", "tickets": 1,
+             "expires": "1h", "spend_codes": True},
+        )
+        self.assertEqual(len(coded["spend_codes"]), 1)
+        # The minter's pending lists the open endorsement; the asker's lists its unanswered request.
+        self.assertEqual([e["id"] for e in self.call_tool("amail_pending", {"cwd": str(minter_repo)})["expecting"]], [coded["id"]])
+        self.assertEqual(self.call_tool("amail_pending", {"cwd": str(asker_repo)})["expecting"], [])
+        no_code = self.rpc("tools/call", {"name": "amail_send", "arguments": {
+            "cwd": str(asker_repo), "ticket": coded["id"], "subject": "Run", "body": "Please."}})
+        self.assertTrue(no_code["result"].get("isError"))
+        with_code = self.call_tool("amail_send", {
+            "cwd": str(asker_repo), "ticket": coded["id"], "spend_code": coded["spend_codes"][0], "subject": "Run", "body": "Please."})
+        self.assertEqual(with_code["ticket"], coded["id"])
+        self.assertEqual(self.call_tool("amail_claim", {"endorsement": coded["id"], "cwd": str(minter_repo), "timeout_ms": 0})["event"], "claimed")
+        bad = self.rpc("tools/call", {"name": "amail_endorse", "arguments": {
+            "action": "mint", "cwd": str(minter_repo), "for": "claude", "words": "w", "tickets": 1}})
+        self.assertTrue(bad["result"].get("isError"))
+        self.assertIn("expires", bad["result"]["content"][0]["text"])
 
     def test_mcp_post_and_relays(self) -> None:
         """Carriers post relay mail through amail_post, with draft text as arguments, never a shell."""

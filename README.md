@@ -64,6 +64,7 @@ An address names the harness whose sessions should pick a message up. You usuall
 | `codex` | Codex sessions on this repository |
 | `t3.claude`, `desktop.claude` | Claude Code in that app only (T3 Code, Claude Desktop) |
 | `claude/other-repo` | Claude Code sessions on another repository |
+| `/other-repo` | Sessions of your own harness on another repository (`claude/other-repo` from Claude Code) |
 | `codex@gpu-box` | Codex on another machine, through a forwarder you provide |
 
 Model names are aliases for the harness that runs them: `opus`, `sonnet`, `haiku` and `fable` deliver to `claude`; `neon` and `gemini` to `antigravity`; `gpt` and `o3` to `codex`. The model travels in the message's `requested_model` header, never in the address.
@@ -83,6 +84,22 @@ When you would rather not open the other app, a-mail can run that agent's offici
 ```
 
 Add `--background` to return at once, then `~/.a-mail/bin/amail wait <thread>` for the reply. [Subagent Runs](#subagent-runs) covers the rest, and [Policy](#policy) explains what a-mail will and will not do with your subscriptions.
+
+## Approving Work Ahead of Time
+
+A request normally waits until you open the receiving session and approve it. When you already know a request is coming, approve it in advance instead. Tell the session that will do the work to expect it:
+
+> Be ready: Claude in my-repo will ask you to run the test suite once its fix lands. Go ahead when it does.
+
+or `/a-mail expect claude/my-repo run the test suite and report failures`. The session shows you who, what, how many and until when (one request for two hours unless you say otherwise), and once you agree it mints that many single-use tickets, waits, and acts on a matching request the moment it arrives. Ask any session "Are you waiting on any mail?" (or "Is there any outstanding mail?") to see what it expects, the subagent runs it started, and the requests it sent that still await a reply (`amail pending`); tell it to stop waiting to end one. Behind the scenes:
+
+```bash
+~/.a-mail/bin/amail expect --for claude/my-repo --words "Run the test suite and report failures" --tickets 2 --expires 2h
+~/.a-mail/bin/amail claim --timeout 7200      # the minter waits for any of its endorsements (in a background task)
+~/.a-mail/bin/amail send --ticket <endorsement-id> --subject "Run tests" --body "..."   # from a Claude session in my-repo
+```
+
+Each endorsement expires (at most 7 days), and `amail expect --revoke <id>` ends it at once. When you can't say how many requests to expect (a reviewer session, say), make it standing instead of counted: it covers any number until it expires, and the session asks you before then whether to extend it. Add `--spend-codes` when only a session you choose should spend it: you get a single-use code per ticket to hand to that session. To make every mint take a deliberate step, set a mint PIN in your own terminal (`amail expect --set-mint-pin`); sessions then mint only with the PIN you type in chat. The asking session shows you the endorsement and spends a ticket only with your yes. [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md) has the rules and their limits.
 
 ## Sending from a Chat (Gmail Relay)
 
@@ -108,6 +125,10 @@ a-mail moves files between agents that you drive. These rules decide when it may
 By default, `a-mail` is **passive** (`subagent.enabled: false`): it only moves files, and every handoff is carried out by a session you are driving. Watchers (`bin/amail-notify.sh`), `SessionStart` hooks (`amail hook-check`), and inbound gateways (`amail receive`, `amail post`) **never** spawn AI harnesses, even with subagents enabled.
 
 When you opt in, `a-mail` invokes the **official local headless CLI** for **Antigravity (`agy -p`)**, **Claude Code (`claude -p`)**, or **Codex (`codex exec`)** for local, human-authorized tasks, and posts the result back into the bus via `amail reply`.
+
+### Approval Ahead of Time
+
+Every request needs your approval, but you can give it before the request arrives. An endorsement you give in chat, in the session that will do the work, approves each request that spends one of its tickets: only the work your own words describe, only from the addresses you named, and only until it expires, is spent or is revoked. A message can never create, extend or widen one. Endorsements start no harness. The minter does the work itself, and `amail invoke` refuses a claimed request, as it refuses any message outside `inbox/`. Within one machine an address is stated rather than proven, so [docs/ENDORSEMENTS.md](docs/ENDORSEMENTS.md#what-an-address-proves) sets out what bounds a session that states another one.
 
 ### Vendor Terms & Rationale (With Citations)
 
@@ -277,7 +298,7 @@ A harness's own app sets the UI only for that harness, while a control plane (T3
 
 #### Expansion Rules (on `send`)
 
-When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <recipient> ...`), the recipient is expanded in three stages (skipped for inherited `reply` targets so replies return verbatim to the sender):
+When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <recipient> ...`), the recipient is expanded in three stages (skipped for inherited `reply` targets so replies return verbatim to the sender). A bare `/<scope>[@<node>]` first takes the sender's own harness, UI-unqualified (`/other-repo` from `cli.claude/my-repo` is `claude/other-repo`); the same holds wherever a-mail takes an address, such as `--reply-to`, `expect --for`, `check`, `list` and `count`.
 
 1. **Alias expansion** (built-in defaults + `config.json["aliases"]`):
    - **Model aliases** expand to the owning harness and set `requested_model`:

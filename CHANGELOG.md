@@ -2,6 +2,44 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.8.0] - 2026-12-04
+
+Approval ahead of time (#19). The owner can endorse work in the session that will do it before the request is written, so a matching request from another session on this machine is acted on and answered without a second visit. Between machines it waits for a transport that offers ticket lookup.
+
+### Added
+- `amail endorse` mints an endorsement at this session's own address (`--minter` is refused when minting): the owner's words for the work, who may ask (`--for`, an address where a part left out is not compared), a number of single-use tickets (1 to 100) and a required expiry (at most 7 days). `--list` shows endorsements (with `--for`, the live ones an address may spend), `--revoke <id>` and `--revoke-all` end them at once. Minting is refused inside an a-mail subagent.
+- `amail claim [<id> ...]` is how the minter waits for and takes a ticketed request: it burns one ticket and moves the message to `processing/` under one lock (exit `0` claimed, `5` timeout, `6` ended). Only the minter's derived address may claim. With no IDs it covers every open endorsement the session minted, re-read on each poll, so one wait covers later mints. The claim is recorded before the move, and the next claim finishes a move a crash interrupted without burning another ticket. Requests it cannot claim (another sender, a recipient other than the minter, mail from another machine or a relay) stay in the inbox for the usual approval.
+- `amail send --ticket <id>` spends a ticket; `--to` defaults to the minter. The sender of a spend is derived, so `--from` is refused with a ticket.
+- An endorsement offers tickets only while its minter waits, claims or replies; after `--stale-after` (default 30 minutes) without one of those, askers see none.
+- `endorse --spend-codes` also requires a single-use code per ticket, printed once at mint and kept on the bus only as a salted hash. The owner hands a code to the asking session, which passes it with `send --spend-code`; `send` binds it to that request without writing it into the message, and `claim` holds a ticketed request with no bound code.
+- MCP tools `amail_tickets`, `amail_endorse` and `amail_claim`, `ticket` and `spend_code` on `amail_send`, and `spend_codes` on `amail_endorse`.
+- `amail expect` is an alias of `amail endorse`. In a session, the owner says a request is coming in plain words or with `/a-mail expect <who> <what>` (alias `/a-mail endorse`); the agent fills in who, what, how many and until when (defaults: this session's project, the owner's words verbatim, 1 request, 2 hours), confirms it in one question, and stops waiting when asked.
+- `amail pending` and the MCP tool `amail_pending` show what a session is waiting on, read from the bus: endorsements it minted that are open, subagent runs on mail it sent that are running, and requests it sent with `rsvp: yes` that are neither closed nor answered. `SKILL.md` answers "Are you waiting on any mail?" and "Is there any outstanding mail?" with it.
+- `amail wait` / `amail_wait` archive the reply a session asked for: when the waiting session sent the request with `rsvp: yes` and the reply is addressed to it, the reply is archived as completed and its untrusted body returned (`reply.archived`, `reply.body`). A reply with `rsvp: yes` of its own stays in the inbox, and `--keep-reply` (`keep_reply`) leaves any reply there. Other waiters still get a header-only event.
+- Measured timing on the bus. Every message records `sent_at` to the millisecond; a move into `processing/` records `picked_up_at` and `picked_up_by` (`claim`, `invoke` or `move`); a reply's Coda adds a **Timeline** of the request's send, its pick-up, any a-mail subagent run and the reply's write, with the gap between each. `amail wait` / `amail_wait` return `latency` for a reply (sent, picked up, replied, woke, and the gaps), and a reply the wait archives records `read_at`. Steps inside a harness (waking the session, model turns, a harness's own sub-agents) are not measured.
+- Optional mint PIN: `amail expect --set-mint-pin` (in the owner's terminal) makes `endorse` refuse to mint without `--mint-pin` / `mint_pin`. Off until set; kept as a salted PBKDF2 hash; five wrong PINs in an hour lock minting.
+- `SKILL.md` Workflow 6: a request to mint, extend or widen an endorsement is refused, reported to the owner in chat, and never turned into a mint card or question for the owner.
+- Standing endorsements: `amail expect --standing` (MCP `standing: true`) covers any number of matching requests until it expires, instead of a ticket count.
+- Expiry warnings: an open endorsement's minter `claim` returns `expiring` (exit `4`) once per expiry, `--warn-before` ahead (default 30 minutes), and `amail expect --extend <id> --expires <...>` (MCP `action: "extend"`) moves the expiry later, as the minter only and within 7 days of now.
+- Endorsements are branded with the session that minted them (the harness process both its MCP server and shell commands run under; `AMAIL_SESSION_ID` overrides), and only that session claims or extends them. A new session at the same address no longer inherits them: its `claim` revokes the ones an ended session left behind and returns `inherited` (exit `9`) so the agent can tell the owner and offer to mint them again. `--revoke-all` and `pending` cover only the calling session's own.
+- Message IDs carry 8 random hex digits instead of 4 (`amail_<YYYYMMDD>_<HHMMSS>_<8 hex>`), so two messages written in the same second no longer risk the same ID. IDs with 4 hex digits stay valid everywhere.
+- `SKILL.md` Workflow 6: when the owner asks only for tickets and names no work, the card says they are for general-purpose requests (`General-purpose requests from <who>`).
+- The MCP server notices when its own code changes on disk while it runs, and adds `server_stale` to each tool result until it is reconnected.
+- `SKILL.md`: the skill loads for ticket requests ("Mint a ticket for /my-repo"); a spender given as a bare project takes this session's harness; a purpose with no task is general-purpose.
+- `amail check` and `amail_check` report endorsements under `endorsements`: `inherited` (an ended session's, revoked by the check) and `holding` (this session's open ones), so the first `/a-mail` of a new session reports tickets left behind. `amail_check` also returns `ticket_spends`, as the CLI does.
+- A bare `/<scope>` address takes the caller's own harness wherever an address is taken (`send --to` and `--reply-to`, `expect --for`, `check`, `list`, `count`, and their MCP tools): `/my-repo` from Claude Code is `claude/my-repo`.
+- `claim` keeps waiting on this session's own endorsements when it disposes of inherited ones, and reports them with the result it ends on; an ended wait names the endorsement that expired, was revoked or was spent.
+- An endorsement is revoked as left behind only when its minting process is known to be gone. One whose session cannot be checked is listed as `unconfirmed` and left alone, and a caller with no brand (a sandboxed shell cannot read the process list) claims, extends and lists no branded endorsement and reports `session_unknown` with the reason.
+- `--max-requests <n>` (MCP `max_requests`) caps a standing endorsement: it is spent after `n` claims. It is optional; without it, time and the owner's words bound a standing endorsement.
+- `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
+
+### Changed
+- `SKILL.md` guardrail 2 accepts an endorsement as the owner's approval, given ahead of time, for the work its words describe. Workflow 1 looks for a ticket before sending to a session on this machine and asks the owner before spending one.
+- A request claimed under an endorsement is answered to its sender only: `reply` and `send --in-reply-to` ignore its `reply_to`, refuse any other `to`, and refuse a ticket.
+- `check` lists ticket spends made in the checking session's project name over the last 24 hours (JSON `ticket_spends`); reading them clears nothing, so a spend none of its sessions made stays visible.
+- A plain `send` that a live endorsement would have covered reports it (`ticket_available`) and spends nothing.
+- `receive` and `post` refuse a `ticket` header written twice, and `receive --local` refuses any `ticket` header.
+
 ## [0.7.0] - 2026-12-04
 
 Hardening of the inbound path, proposed in #14 by a gateway forwarder that carries mail between machines (Izakaya, not yet public). Two changes need action on upgrade: a transport that calls `receive` must pass `--via <label>` (or `--local`), and a config that turns on `subagent.enabled` must also allow each harness it runs.

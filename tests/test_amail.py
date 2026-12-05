@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
 
 
+# A process brand whose pid is not running: what a session that has ended leaves on its endorsements.
+DEAD_BRAND = "proc:999999:Thu Jan  1 00:00:00 2026"
+
+
 class TestAmailCLI(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -111,7 +115,7 @@ class TestAmailCLI(unittest.TestCase):
             "--json",
         )
         sent = json.loads(proc.stdout)
-        self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{4}$")
+        self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{8}$")
         self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{6}$")
         self.assertIsNone(sent["in_reply_to"])
         self.assertEqual(sent["from"], "antigravity")
@@ -973,6 +977,743 @@ class TestAmailCLI(unittest.TestCase):
             expect_ok=False,
         )
         self.assertNotEqual(bad_scope.returncode, 0)
+
+    def _as(self, addr: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        """Run as a session whose derived address is addr."""
+        saved = self.env
+        self.env = dict(saved, AMAIL_AGENT=addr)
+        try:
+            return self.run_amail(*args, expect_ok=expect_ok)
+        finally:
+            self.env = saved
+
+    def _endorse(self, *extra: str, minter: str = "cli.claude/a-mail") -> dict:
+        out = self._as(
+            minter, "endorse", "--for", "claude/other",
+            "--words", "run the unit tests and report", "--tickets", "2", "--expires", "2h", *extra, "--json",
+        )
+        return json.loads(out.stdout)
+
+    def _spend(self, addr: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        """Send as a session whose derived address is addr: a ticket spend takes no --from."""
+        return self._as(addr, "send", *args, expect_ok=expect_ok)
+
+    def _claim(self, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+        return self._as("cli.claude/a-mail", "claim", *args, expect_ok=expect_ok)
+
+    def _edit_endorsement(self, eid: str, **fields) -> None:
+        path = self.home / "state" / "endorsements.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        table[eid].update(fields)
+        path.write_text(json.dumps(table), encoding="utf-8")
+
+    def test_endorsement_tickets_are_claimed_by_the_minter_once_each(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        rec = self._endorse()
+        eid = rec["id"]
+        self.assertEqual((rec["status"], rec["tickets_left"], rec["spender"]), ("live", 2, "claude/other"))
+
+        # The asker's lookup: a part the spender leaves out is not compared; a part it names must match.
+        def spendable(addr: str) -> list:
+            out = self.run_amail("endorse", "--list", "--for", addr, "--json").stdout
+            return [e["id"] for e in json.loads(out)["endorsements"]]
+
+        self.assertEqual(spendable("t3.claude/other"), [eid])
+        self.assertEqual(spendable("claude/elsewhere"), [])
+        self.assertEqual(spendable("codex/other"), [])
+        self.assertEqual(spendable("claude"), [])
+
+        # send --ticket checks the spender and the recipient, and defaults --to to the minter.
+        # The sender of a spend is derived, never stated.
+        stated = self.run_amail(
+            "send", "--from", "claude/other", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertIn("omit --from", stated.stderr)
+        wrong_from = self._spend("claude/elsewhere", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False)
+        self.assertIn("does not match", wrong_from.stderr)
+        wrong_to = self._spend(
+            "claude/other", "--to", "codex/a-mail", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False
+        )
+        self.assertIn("minted by cli.claude/a-mail", wrong_to.stderr)
+        remote = self._spend(
+            "claude/other", "--to", "cli.claude/a-mail@gpu-box", "--ticket", eid,
+            "--subject", "x", "--body", "y", expect_ok=False,
+        )
+        self.assertIn("this machine", remote.stderr)
+        sent = json.loads(self._spend(
+            "t3.claude/other", "--ticket", eid, "--reply-to", "codex/third",
+            "--subject", "Run tests", "--body", "Please run them.", "--json",
+        ).stdout)
+        self.assertEqual((sent["to"], sent["ticket"]), ("cli.claude/a-mail", eid))
+        self.assertIn(f"Ticket:     {eid}", self.run_amail("check", "cli.claude/a-mail", "--headers-only").stdout)
+
+        # A request that names the ticket but not the spender is held for the usual approval.
+        self.run_amail("send", "--from", "codex/other", "--to", "cli.claude/a-mail", "--subject", "Forged", "--body", "z")
+        forged = next((self.home / "inbox" / "claude").glob("*forged*.md"))
+        forged.write_text(
+            forged.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{eid}"\ncreated_at:', 1), encoding="utf-8"
+        )
+
+        not_minter = self._as("codex/beta", "claim", eid, expect_ok=False)
+        self.assertIn("only that session claims it", not_minter.stderr)
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 0)
+        claimed = self._claim(eid, "--json")
+        hit = json.loads(claimed.stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        self.assertEqual(hit["endorsement"]["tickets_left"], 1)
+        self.assertEqual([h["from"] for h in hit["held"]], ["codex/other"])
+        self.assertTrue(forged.exists())
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 1)
+        self.assertEqual(self._read_meta(sent["id"])["picked_up_by"], "claim")
+
+        # The claimed request is answered to its sender only, not its reply_to, and carries no ticket.
+        elsewhere = self.run_amail(
+            "reply", sent["id"], "--from", "cli.claude/a-mail", "--to", "codex/third", "--body", "done", expect_ok=False
+        )
+        self.assertIn("its sender t3.claude/other only", elsewhere.stderr)
+        no_chain = self._spend(
+            "cli.claude/a-mail", "--in-reply-to", sent["id"], "--ticket", eid, "--subject", "x", "--body", "y",
+            expect_ok=False,
+        )
+        self.assertIn("carries no ticket", no_chain.stderr)
+        reply = json.loads(self.run_amail("reply", sent["id"], "--from", "cli.claude/a-mail", "--body", "done", "--json").stdout)
+        self.assertEqual(reply["reply"]["to"], "t3.claude/other")
+
+        # Every spend is shown, once, to the sessions of the project it names, so a spend none of
+        # them made is visible; sessions of other projects do not see it.
+        self.assertNotIn("ticket spend", self.run_amail("check", "cli.claude/elsewhere").stdout)
+        notice = self.run_amail("check", "desktop.claude/other").stdout
+        self.assertIn("1 ticket spend(s) in this project's name", notice)
+        self.assertIn(f"t3.claude/other spent a ticket of {eid}", notice)
+        # Reading the notice clears nothing: the next session of the project sees it too.
+        self.assertIn(f"spent a ticket of {eid}", self.run_amail("check", "cli.claude/other").stdout)
+
+        # Nothing left to claim: exit 5. The last ticket spent: exit 6, and send refuses the ticket.
+        self.assertEqual(self._claim(eid, expect_ok=False).returncode, 5)
+        self._spend("claude/other", "--ticket", eid, "--subject", "Again", "--body", "y")
+        self.assertEqual(json.loads(self._claim(eid, "--json").stdout)["endorsement"]["status"], "spent")
+        self.assertEqual(self._claim(eid, expect_ok=False).returncode, 6)
+        spent = self._spend("claude/other", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False)
+        self.assertIn("is spent", spent.stderr)
+        self.assertEqual(spendable("claude/other"), [])
+        self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--json").stdout)["endorsements"], [])
+        listed_all = json.loads(self.run_amail("endorse", "--list", "--all", "--json").stdout)["endorsements"]
+        # `expect` is the same verb, and --minter narrows a listing to one session's endorsements.
+        self.assertEqual(json.loads(self.run_amail("expect", "--list", "--all", "--json").stdout)["endorsements"], listed_all)
+        self.assertEqual(
+            json.loads(self.run_amail("expect", "--list", "--all", "--minter", "cli.claude/elsewhere", "--json").stdout)["endorsements"],
+            [],
+        )
+        self.assertEqual(len(listed_all[0]["claims"]), 2)
+
+    def test_endorsement_expiry_revocation_and_liveness(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+
+        def mint_fails(*extra: str) -> str:
+            out = self._as(
+                "cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", *extra, expect_ok=False,
+            )
+            self.assertEqual(out.returncode, 1, out.stderr)
+            return out.stderr
+
+        # Every endorsement has an expiry, at most 7 days out, and a bounded number of tickets.
+        self.assertIn("--expires", mint_fails("--tickets", "1"))
+        self.assertIn("at most 7 days", mint_fails("--tickets", "1", "--expires", "8d"))
+        self.assertIn("at least one minute", mint_fails("--tickets", "1", "--expires", "10s"))
+        self.assertIn("1 to 100", mint_fails("--tickets", "0", "--expires", "1h"))
+        self.assertIn("1 to 100", mint_fails("--tickets", "101", "--expires", "1h"))
+        self.assertIn("another node", mint_fails("--for", "claude/other@gpu-box", "--tickets", "1", "--expires", "1h"))
+        # The minter is the session that mints; it cannot mint for another.
+        self.assertIn("minted by this session", mint_fails("--minter", "claude/elsewhere", "--tickets", "1", "--expires", "1h"))
+        # A headless subagent never mints: the endorsement is the owner's, given in chat.
+        sub_env = dict(self.env, AMAIL_SUBAGENT_DEPTH="1")
+        nested = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "endorse", "--for", "claude/other",
+             "--words", "w", "--tickets", "1", "--expires", "1h"],
+            env=dict(sub_env, AMAIL_AGENT="cli.claude/a-mail"), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(nested.returncode, 1)
+        self.assertIn("inside an a-mail subagent", nested.stderr)
+
+        def send_with(eid: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "y", expect_ok=expect_ok)
+
+        # Expiry: past expires_at, send refuses the ticket and claim reports the end (exit 6),
+        # leaving a request already sent in the inbox for the usual approval.
+        expiring = self._endorse()["id"]
+        send_with(expiring)
+        self._edit_endorsement(expiring, expires_ts=time.time() - 1)
+        self.assertIn("is expired", send_with(expiring, expect_ok=False).stderr)
+        ended = self._claim(expiring, "--json", expect_ok=False)
+        self.assertEqual((ended.returncode, json.loads(ended.stdout)["event"]), (6, "expired"))
+        self.assertEqual(len(list((self.home / "inbox" / "claude").glob("*.md"))), 1)
+
+        # Revocation stops unclaimed tickets at once; --revoke-all ends every open one of a minter.
+        revoked = self._endorse()["id"]
+        out = json.loads(self.run_amail("endorse", "--revoke", revoked, "--reason", "done for today", "--json").stdout)
+        self.assertEqual(out["revoked"][0]["revoke_reason"], "done for today")
+        self.assertIn("is revoked", send_with(revoked, expect_ok=False).stderr)
+        self.assertEqual(self._claim(revoked, expect_ok=False).returncode, 6)
+        first, second = self._endorse()["id"], self._endorse()["id"]
+        out = json.loads(self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail", "--json").stdout)
+        self.assertEqual(sorted(v["id"] for v in out["revoked"]), sorted([first, second]))
+        self.assertIn("No endorsement", self.run_amail("endorse", "--revoke", "end_20260101-000000_00000000", expect_ok=False).stderr)
+
+        # Liveness: a minter that stopped waiting offers nothing until it waits again.
+        stale = self._endorse()["id"]
+        self._edit_endorsement(stale, heartbeat_ts=time.time() - 3600)
+        self.assertIn("no waiting minter", send_with(stale, expect_ok=False).stderr)
+        self.assertEqual(json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"], [])
+        self.assertEqual(self._claim(stale, expect_ok=False).returncode, 5)
+        send_with(stale)
+
+        # Mail from another machine or a relay is never claimed, even with a matching ticket.
+        remote = (
+            "---\n"
+            'id: "amail_remote_1"\n'
+            'from: "claude/other@gpu-box"\n'
+            'to: "cli.claude/a-mail@mac"\n'
+            f'ticket: "{stale}"\n'
+            'subject: "Remote"\n'
+            'created_at: "2026-12-04T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        )
+        self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=remote)
+        hit = json.loads(self._claim(stale, "--json").stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertNotEqual(hit["message"]["frontmatter"]["id"], "amail_remote_1")
+        self.assertIn("another machine", hit["held"][0]["reason"])
+        dup_ticket = remote.replace('id: "amail_remote_1"', 'id: "amail_remote_2"').replace(
+            "subject:", f'ticket: "{stale}"\nsubject:'
+        )
+        refused = self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=dup_ticket, expect_ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ticket", refused.stderr)
+
+    def test_endorsement_wait_covers_later_mints_and_refuses_forged_paths(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+
+        # A plain send that a live endorsement would have covered says so and spends nothing.
+        first = self._endorse()["id"]
+        plain = json.loads(self._as(
+            "claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain", "--body", "y", "--json"
+        ).stdout)
+        self.assertNotIn("ticket", plain)
+        self.assertEqual([a["id"] for a in plain["ticket_available"]], [first])
+        self.assertIn(f"endorsement {first}", self._as(
+            "claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain 2", "--body", "y"
+        ).stdout)
+        self.assertNotIn("ticket_available", json.loads(self._as(
+            "claude/elsewhere", "send", "--to", "cli.claude/a-mail", "--subject", "Other", "--body", "y", "--json"
+        ).stdout))
+
+        # receive --local refuses a ticket header: tickets are spent only from a derived sender.
+        local = (
+            "---\n"
+            'id: "amail_local_1"\n'
+            'from: "claude/other"\n'
+            'to: "cli.claude/a-mail"\n'
+            f'ticket: "{first}"\n'
+            'subject: "Forged local"\n'
+            'created_at: "2026-12-04T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        )
+        refused = self.run_amail("receive", "--file", "-", "--local", stdin_text=local, expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("refuses a 'ticket' header", refused.stderr)
+
+        # With no IDs, claim covers every open endorsement this session minted, including one minted
+        # after the wait started, and refreshes each one's heartbeat.
+        waiter = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "claim", "--timeout", "20", "--interval", "0.2", "--json"],
+            env=dict(self.env, AMAIL_AGENT="cli.claude/a-mail"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(1.0)
+        later = self._endorse("--for", "codex/other")["id"]
+        self._spend("codex/other", "--ticket", later, "--subject", "Later", "--body", "y")
+        out, _ = waiter.communicate(timeout=30)
+        self.assertEqual(waiter.returncode, 0, out)
+        hit = json.loads(out)
+        self.assertEqual((hit["event"], hit["endorsement"]["id"]), ("claimed", later))
+        self.assertEqual(sorted(v["id"] for v in hit["endorsements"]), sorted([first, later]))
+
+        # Several IDs in one wait; an endorsement of another session is refused.
+        other_minter = self._endorse(minter="cli.claude/elsewhere")["id"]
+        mixed = self._claim(first, other_minter, expect_ok=False)
+        self.assertIn("only that session claims it", mixed.stderr)
+        self._spend("claude/other", "--ticket", first, "--subject", "Pair", "--body", "y")
+        pair = json.loads(self._claim(first, later, "--json").stdout)
+        self.assertEqual(pair["endorsement"]["id"], first)
+
+        # A claim recorded before a crash, with its message still in the inbox, is finished by the
+        # next claim without burning a second ticket.
+        sent = json.loads(self._spend("claude/other", "--ticket", first, "--subject", "Crash", "--body", "y", "--json").stdout)
+        path = self.home / "state" / "endorsements.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        table[first]["tickets_left"] -= 1
+        table[first]["claims"].append(
+            {"message_id": sent["id"], "from": "claude/other", "subject": "Crash", "claimed_at": "x", "claimed_ts": time.time()}
+        )
+        path.write_text(json.dumps(table), encoding="utf-8")
+        before = table[first]["tickets_left"]
+        recovered = json.loads(self._claim(first, "--json").stdout)
+        self.assertEqual(recovered["message"]["frontmatter"]["id"], sent["id"])
+        self.assertEqual(recovered["endorsement"]["tickets_left"], before)
+        self.assertEqual(sum(1 for c in recovered["endorsement"]["claims"] if c["message_id"] == sent["id"]), 1)
+
+        # Once nothing this session minted is open, a bare claim exits 6.
+        self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail")
+        self.assertEqual(self._claim(expect_ok=False).returncode, 6)
+
+    def test_endorsement_spend_codes_bind_the_ticket_to_a_handed_code(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        rec = self._endorse("--spend-codes")
+        eid, codes = rec["id"], rec["spend_codes"]
+        self.assertEqual(len(codes), 2)
+        self.assertTrue(all(re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}", c) for c in codes))
+        # The codes are shown once: never in a listing or on the bus.
+        listed = json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"][0]
+        self.assertTrue(listed["requires_spend_code"])
+        self.assertEqual(listed["spend_codes_unused"], 2)
+        self.assertNotIn("spend_codes", listed)
+        state = (self.home / "state" / "endorsements.json").read_text(encoding="utf-8")
+        for code in codes:
+            self.assertNotIn(code, state)
+            self.assertNotIn(code.replace("-", ""), state)
+
+        def spend(*extra: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "y", *extra, expect_ok=expect_ok)
+
+        self.assertIn("needs a spend code", spend(expect_ok=False).stderr)
+        self.assertIn("not valid", spend("--spend-code", "0000-0000-0000", expect_ok=False).stderr)
+        self.assertIn("Invalid spend code", spend("--spend-code", "short", expect_ok=False).stderr)
+        self.assertIn("goes with --ticket", self._spend(
+            "claude/other", "--to", "cli.claude/a-mail", "--spend-code", codes[0], "--subject", "x", "--body", "y",
+            expect_ok=False,
+        ).stderr)
+        # Dashes and case do not matter; the code never enters the message, and works once.
+        sent = json.loads(spend("--spend-code", codes[0].replace("-", "").lower(), "--json").stdout)
+        message = Path(sent["path"]).read_text(encoding="utf-8")
+        self.assertNotIn(codes[0], message)
+        self.assertNotIn(codes[0].replace("-", ""), message)
+        self.assertIn("not valid", spend("--spend-code", codes[0], expect_ok=False).stderr)
+
+        # A ticketed request with no code bound to it is held, even from the right address.
+        self._as("claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "No code", "--body", "z")
+        bare = next((self.home / "inbox" / "claude").glob("*no-code*.md"))
+        bare.write_text(bare.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{eid}"\ncreated_at:', 1), encoding="utf-8")
+        hit = json.loads(self._claim(eid, "--json").stdout)
+        self.assertEqual(hit["message"]["frontmatter"]["id"], sent["id"])
+        self.assertIn("spend code", hit["held"][0]["reason"])
+        self.assertEqual(hit["endorsement"]["spend_codes_unused"], 1)
+
+        # An endorsement minted without codes takes none.
+        plain = self._endorse()["id"]
+        self.assertIn("takes no spend code", self._spend(
+            "claude/other", "--ticket", plain, "--spend-code", codes[1], "--subject", "x", "--body", "y", expect_ok=False
+        ).stderr)
+
+    def test_pending_lists_endorsements_runs_and_unanswered_requests(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        me = "cli.claude/a-mail"
+
+        def pending() -> dict:
+            return json.loads(self._as(me, "pending", "--json").stdout)
+
+        self.assertIn("is not waiting on any mail", self._as(me, "pending").stdout)
+        self.assertEqual(pending(), {"agent": me, "expecting": [], "runs": [], "awaiting_reply": []})
+
+        eid = self._endorse()["id"]
+        send = lambda subject, rsvp, frm=me: json.loads(self._as(
+            frm, "send", "--to", "codex/a-mail", "--subject", subject, "--body", "x", "--rsvp", rsvp, "--json"
+        ).stdout)
+        waiting = send("Review auth", "yes")
+        send("FYI", "no")
+        answered = send("Answered", "yes")
+        closed = send("Closed", "yes")
+        send("Not mine", "yes", frm="cli.claude/elsewhere")
+        self._as("codex/a-mail", "reply", answered["id"], "--body", "done")
+        self.run_amail("close", closed["id"])
+        running = send("Run it", "yes")
+        jobs = self.home / "state" / "invocations"
+        jobs.mkdir(parents=True, exist_ok=True)
+        (jobs / f"{running['id']}.json").write_text(json.dumps({
+            "target_id": running["id"], "thread_name": running["thread_name"], "harness": "codex", "status": "running",
+            "worker_pid": os.getpid(), "started_ts": time.time(), "started_at": "now", "hard_timeout": 600,
+        }), encoding="utf-8")
+
+        out = pending()
+        self.assertEqual([e["id"] for e in out["expecting"]], [eid])
+        self.assertEqual([r["target_id"] for r in out["runs"]], [running["id"]])
+        self.assertEqual(sorted(a["id"] for a in out["awaiting_reply"]), sorted([waiting["id"], running["id"]]))
+        self.assertEqual({a["state"] for a in out["awaiting_reply"]}, {"unread"})
+        text = self._as(me, "pending").stdout
+        for heading in ("Expecting (1):", "Subagent runs (1):", "Awaiting replies (2):"):
+            self.assertIn(heading, text)
+        # Another UI's session in the same project sees none of it.
+        self.assertIn("is not waiting on any mail", self._as("desktop.claude/a-mail", "pending").stdout)
+
+    def test_wait_archives_the_reply_its_sender_asked_for(self) -> None:
+        self.run_amail("init")
+        me, peer = "cli.claude/a-mail", "desktop.claude/a-mail-endorse"
+
+        def ask(subject: str, rsvp: str = "yes") -> dict:
+            return json.loads(self._as(
+                me, "send", "--to", peer, "--subject", subject, "--body", "x", "--rsvp", rsvp, "--json"
+            ).stdout)
+
+        def answer(msg: dict, rsvp: str = "no") -> str:
+            out = json.loads(self._as(peer, "reply", msg["id"], "--rsvp", rsvp, "--body", "POEM_BODY", "--json").stdout)
+            return out["reply"]["id"]
+
+        def wait(msg: dict, *extra: str, who: str = me) -> dict:
+            return json.loads(self._as(who, "wait", msg["id"], "--timeout", "0", "--json", *extra).stdout)
+
+        # The sender asked for a reply and waited: the reply is archived and its body returned.
+        asked = ask("Write a poem")
+        reply_id = answer(asked)
+        hit = wait(asked)
+        self.assertTrue(hit["reply"]["archived"])
+        self.assertEqual(hit["reply"]["body"].strip().splitlines()[0], "POEM_BODY")
+        self.assertTrue(hit["reply"]["state"].startswith("archive/"))
+        self.assertNotIn(reply_id, self._as(me, "check", me).stdout)
+        text = self._as(me, "wait", asked["id"], "--timeout", "0", expect_ok=False)
+        self.assertNotIn("archived", text.stdout)  # already archived: header-only, nothing to move again
+
+        # Another session waiting on the thread gets the header only and moves nothing.
+        other = ask("Second poem")
+        other_reply = answer(other)
+        hit = wait(other, who="desktop.claude/elsewhere")
+        self.assertNotIn("body", hit["reply"])
+        self.assertTrue(hit["reply"]["state"].startswith("inbox"))
+        # --keep-reply leaves it unread for the sender too.
+        hit = wait(other, "--keep-reply")
+        self.assertNotIn("body", hit["reply"])
+        self.assertIn(other_reply, self._as(me, "check", me).stdout)
+
+        # No reply was asked for (rsvp optional), or the reply asks one back: it stays in the inbox.
+        for msg, reply_rsvp in ((ask("Maybe", rsvp="optional"), "no"), (ask("Question back"), "yes")):
+            rid = answer(msg, rsvp=reply_rsvp)
+            hit = wait(msg)
+            self.assertNotIn("body", hit["reply"])
+            self.assertIn(rid, self._as(me, "check", me).stdout)
+
+    def test_timing_is_measured_on_the_bus_and_reported_in_coda_and_wait(self) -> None:
+        self.run_amail("init")
+        me, peer = "cli.claude/a-mail", "desktop.claude/a-mail-endorse"
+        iso_ms = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$")
+
+        def ask(subject: str) -> dict:
+            return json.loads(self._as(me, "send", "--to", peer, "--subject", subject, "--body", "x", "--rsvp", "yes", "--json").stdout)
+
+        # A manual move into processing/ is the pick-up; the reply's Coda times each hand-off.
+        req = ask("Timed request")
+        meta = self._read_meta(req["id"])
+        self.assertRegex(meta["sent_at"], iso_ms)
+        self.assertNotIn("picked_up_at", meta)
+        self.run_amail("move", req["id"], "processing")
+        meta = self._read_meta(req["id"])
+        self.assertRegex(meta["picked_up_at"], iso_ms)
+        self.assertEqual(meta["picked_up_by"], "move")
+        rep = json.loads(self._as(peer, "reply", req["id"], "--rsvp", "no", "--body", "done", "--json").stdout)
+        reply_text = self.run_amail("read", rep["reply"]["id"]).stdout
+        self.assertIn("**Timeline** (measured by a-mail):", reply_text)
+        timeline = reply_text.split("**Timeline**", 1)[1]
+        for label in ("request sent", "picked up by move (+", "reply written (+", "total: "):
+            self.assertIn(label, timeline)
+        self.assertLess(timeline.index("request sent"), timeline.index("picked up by move"))
+        self.assertLess(timeline.index("picked up by move"), timeline.index("reply written"))
+
+        # The asker's wait reports the whole loop and stamps read_at on the archived reply.
+        hit = json.loads(self._as(me, "wait", req["id"], "--timeout", "0", "--json").stdout)
+        lat = hit["latency"]
+        for key in ("sent_at", "picked_up_at", "replied_at", "woke_at"):
+            self.assertRegex(lat[key], iso_ms)
+        self.assertEqual(lat["picked_up_by"], "move")
+        for key in ("sent_to_pickup_s", "pickup_to_reply_s", "reply_to_wake_s", "total_s"):
+            self.assertGreaterEqual(lat[key], 0)
+        self.assertAlmostEqual(
+            lat["total_s"], lat["sent_to_pickup_s"] + lat["pickup_to_reply_s"] + lat["reply_to_wake_s"], delta=0.003
+        )
+        self.assertRegex(self._read_meta(rep["reply"]["id"])["read_at"], iso_ms)
+        self.assertIn("Latency: total ", self._as(me, "wait", req["id"], "--timeout", "0").stdout)
+
+        # A reply to a request still in the inbox (never picked up) times what it has.
+        req2 = ask("Unmoved")
+        rep2 = json.loads(self._as(peer, "reply", req2["id"], "--rsvp", "no", "--body", "ok", "--json").stdout)
+        t2 = self.run_amail("read", rep2["reply"]["id"]).stdout.split("**Timeline**", 1)[1]
+        self.assertNotIn("picked up", t2)
+        self.assertIn("reply written (+", t2)
+
+    def _read_meta(self, msg_id: str) -> dict:
+        out = json.loads(self.run_amail("read", msg_id, "--json").stdout)
+        return out.get("frontmatter") or out.get("meta") or out
+
+    def test_mint_pin_is_optional_and_gates_minting_when_set(self) -> None:
+        self.run_amail("init")
+        mod = self._load_amail_module()
+        # Off by default: minting needs no PIN.
+        self.assertFalse(mod.mint_pin_required(self.home))
+        self.assertTrue(self._endorse()["id"].startswith("end_"))
+
+        # Setting and clearing need an interactive terminal, so an agent cannot pass a PIN as an argument.
+        out = self.run_amail("endorse", "--set-mint-pin", expect_ok=False)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("in your own terminal", out.stderr)
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, "12345", None)  # too short
+
+        mod.set_mint_pin_core(self.home, "correct-horse", None)
+        self.assertTrue(mod.mint_pin_required(self.home))
+        stored = (self.home / "state" / "mint_pin.json").read_text(encoding="utf-8")
+        self.assertNotIn("correct-horse", stored)
+
+        refused = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                           "--expires", "1h", expect_ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("mint PIN", refused.stderr)
+        wrong = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                         "--expires", "1h", "--mint-pin", "nope-nope", expect_ok=False)
+        self.assertIn("Wrong mint PIN (1 of 5", wrong.stderr)
+        self.assertTrue(self._endorse("--mint-pin", "correct-horse")["id"].startswith("end_"))
+
+        # Five wrong PINs in an hour lock minting, even with the right one.
+        for _ in range(5):
+            self._endorse_raw_fail("--mint-pin", "bad-guess!")
+        locked = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                          "--expires", "1h", "--mint-pin", "correct-horse", expect_ok=False)
+        self.assertIn("locked", locked.stderr)
+
+        # Changing or clearing needs the current PIN (and is also refused while locked).
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, None, "correct-horse")
+        rec = json.loads(stored)
+        rec_now = json.loads((self.home / "state" / "mint_pin.json").read_text(encoding="utf-8"))
+        rec_now["failures"] = []
+        (self.home / "state" / "mint_pin.json").write_text(json.dumps(rec_now), encoding="utf-8")
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, None, "wrong-pin")
+        self.assertFalse(mod.set_mint_pin_core(self.home, None, "correct-horse"))
+        self.assertFalse(mod.mint_pin_required(self.home))
+        self.assertTrue(self._endorse()["id"].startswith("end_"))
+        self.assertTrue(rec["salt"])
+
+    def _endorse_raw_fail(self, *extra: str) -> None:
+        out = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                       "--expires", "1h", *extra, expect_ok=False)
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_standing_endorsement_has_no_count_warns_before_expiry_and_extends(self) -> None:
+        self.run_amail("init")
+        minter, asker = "cli.claude/a-mail", "cli.claude/other"
+
+        def mint(*extra: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            return self._as(minter, "expect", "--for", "claude/other", "--words", "review any request", "--expires", "2h",
+                            *extra, "--json", expect_ok=expect_ok)
+
+        # --standing and --tickets exclude each other; spend codes need a count.
+        both = mint("--standing", "--tickets", "2", expect_ok=False)
+        self.assertIn("not both", both.stderr)
+        coded = mint("--standing", "--spend-codes", expect_ok=False)
+        self.assertIn("Spend codes are one per ticket", coded.stderr)
+        neither = mint(expect_ok=False)
+        self.assertIn("--tickets or --standing", neither.stderr)
+        self.assertIn("caps a standing", mint("--tickets", "2", "--max-requests", "3", expect_ok=False).stderr)
+        self.assertIn("--max-requests must be", mint("--standing", "--max-requests", "0", expect_ok=False).stderr)
+
+        # An optional cap: a standing endorsement with --max-requests is spent after that many claims.
+        capped = json.loads(mint("--standing", "--max-requests", "2").stdout)
+        self.assertEqual(capped["max_requests"], 2)
+        for n in range(2):
+            self._spend(asker, "--ticket", capped["id"], "--to", minter, "--subject", f"Capped {n}", "--body", "x", "--rsvp", "yes")
+            self.assertEqual(self._claim(capped["id"], "--json").returncode, 0)
+        self.assertIn("standing, 2/2 requests", self._as(minter, "expect", "--list", "--all").stdout)
+        self.assertIn("is spent", self._spend(asker, "--ticket", capped["id"], "--to", minter, "--subject", "Third",
+                                              "--body", "x", expect_ok=False).stderr)
+        self._as(minter, "expect", "--revoke", capped["id"])
+
+        # An older counted endorsement, spent, stays in the claim's set (it can still finish a recovery).
+        used = json.loads(mint("--tickets", "1").stdout)["id"]
+        self._spend(asker, "--ticket", used, "--to", minter, "--subject", "Only one", "--body", "x", "--rsvp", "yes")
+        self.assertEqual(json.loads(self._claim("--json").stdout)["endorsement"]["status"], "spent")
+
+        view = json.loads(mint("--standing").stdout)
+        eid = view["id"]
+        self.assertTrue(view["standing"])
+        self.assertIsNone(view["tickets_left"])
+        self.assertIn("standing", self._as(minter, "expect", "--list").stdout)
+
+        # Any number of requests: none of them spends it.
+        for n in range(3):
+            self._spend(asker, "--ticket", eid, "--to", minter, "--subject", f"Review {n}", "--body", "x", "--rsvp", "yes")
+            hit = json.loads(self._claim("--json").stdout)
+            self.assertEqual(hit["event"], "claimed")
+            self.assertEqual(hit["endorsement"]["status"], "live")
+            self.assertEqual(hit["endorsement"]["requests_claimed"], n + 1)
+
+        # A timeout names the open endorsement, not an older one that has ended.
+        quiet = json.loads(self._claim("--json", expect_ok=False).stdout)
+        self.assertEqual(quiet["event"], "timeout")
+        self.assertEqual(quiet["endorsement"]["id"], eid)
+
+        # Entering the warning window wakes the claim once (exit 4), not again for the same expiry.
+        self._edit_endorsement(eid, warn_ts=time.time() - 1)
+        warned = self._claim("--json", expect_ok=False)
+        self.assertEqual(warned.returncode, 4)
+        self.assertEqual(json.loads(warned.stdout)["event"], "expiring")
+        again = self._claim("--json", expect_ok=False)
+        self.assertEqual(again.returncode, 5)
+
+        # Only the minter extends, to a later time within 7 days; the warning re-arms.
+        other = self._as("cli.claude/elsewhere", "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
+        self.assertIn("only that session extends", other.stderr)
+        earlier = self._as(minter, "expect", "--extend", eid, "--expires", "1h", expect_ok=False)
+        self.assertIn("give a later --expires", earlier.stderr)
+        too_far = self._as(minter, "expect", "--extend", eid, "--expires", "8d", expect_ok=False)
+        self.assertIn("at most 7 days", too_far.stderr)
+        ext = json.loads(self._as(minter, "expect", "--extend", eid, "--expires", "4h", "--json").stdout)
+        self.assertGreater(ext["expires_at"], view["expires_at"])
+        self._edit_endorsement(eid, warn_ts=time.time() - 1)
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 4)
+
+        # Counted endorsements warn too, and an ended one cannot be extended.
+        self._as(minter, "expect", "--revoke", eid)
+        gone = self._as(minter, "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
+        self.assertIn("is revoked", gone.stderr)
+
+    def test_bare_scope_takes_the_callers_harness_everywhere(self) -> None:
+        self.run_amail("init")
+        me = "cli.claude/a-mail"
+        sent = json.loads(self._as(me, "send", "--to", "/other-repo", "--thread-name", "bare", "--subject", "s",
+                                   "--body", "b", "--reply-to", "/a-mail", "--json").stdout)
+        self.assertEqual(sent["to"], "claude/other-repo")
+        self.assertEqual(sent["reply_to"], "claude/a-mail")
+        end = json.loads(self._as(me, "expect", "--for", "/other-repo", "--words", "General-purpose requests",
+                                  "--tickets", "1", "--expires", "2h", "--json").stdout)
+        self.assertEqual(end["spender"], "claude/other-repo")
+        listed = json.loads(self._as(me, "expect", "--list", "--for", "/other-repo", "--json").stdout)["endorsements"]
+        self.assertEqual([e["id"] for e in listed], [end["id"]])
+        checked = json.loads(self._as("cli.claude/other-repo", "check", "/other-repo", "--json").stdout)
+        self.assertEqual(checked["agent"], "claude/other-repo")
+        self.assertEqual(checked["total_unread"], 1)
+        listing = self._as(me, "list", "/other-repo").stdout
+        self.assertIn("bare", listing)
+
+    def test_endorsements_are_branded_with_their_session_and_never_inherited(self) -> None:
+        self.run_amail("init")
+        minter, asker = "cli.claude/a-mail", "cli.claude/other"
+
+        def as_session(sid: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            saved = self.env
+            self.env = dict(saved, AMAIL_SESSION_ID=sid)
+            try:
+                return self._as(minter, *args, expect_ok=expect_ok)
+            finally:
+                self.env = saved
+
+        def mint(sid: str, words: str) -> dict:
+            return json.loads(as_session(sid, "expect", "--for", "claude/other", "--words", words,
+                                         "--tickets", "2", "--expires", "2h", "--json").stdout)
+
+        old = mint("old-session", "run the tests")
+        self.assertEqual(old["session"], "env:old-session")
+        sibling = mint("live-sibling", "lint the docs")
+
+        # A request on the old session's ticket is not claimed by a new session at the same address.
+        self._spend(asker, "--ticket", old["id"], "--to", minter, "--subject", "Tests", "--body", "x", "--rsvp", "yes")
+        named = as_session("new-session", "claim", old["id"], "--json", expect_ok=False)
+        self.assertIn("another session", named.stderr)
+        ext = as_session("new-session", "expect", "--extend", old["id"], "--expires", "4h", expect_ok=False)
+        self.assertIn("another session", ext.stderr)
+
+        # Gone stale is not ended: a session whose process cannot be checked (a brand set by
+        # AMAIL_SESSION_ID) keeps its endorsement, and a check lists it as unconfirmed.
+        self._edit_endorsement(old["id"], heartbeat_ts=time.time() - 3600)
+        seen = json.loads(as_session("new-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual(seen["inherited"], [])
+        self.assertIn(old["id"], [e["id"] for e in seen["unconfirmed"]])
+        # Below, an ended session is shown by a process brand whose pid is not running, and the
+        # check that it is not running needs `ps`. Windows has neither process brands nor `ps`:
+        # there nothing is revoked as left behind, as the unconfirmed listing above shows.
+        if os.name == "nt":
+            self.skipTest("left-behind disposal checks the minting process with ps, which Windows lacks")
+        # Once its process is known to be gone, a new session's claim revokes what it left
+        # behind, claims nothing, and reports it (exit 9). The sibling is left alone.
+        self._edit_endorsement(old["id"], session=DEAD_BRAND)
+        hit = as_session("new-session", "claim", "--json", expect_ok=False)
+        self.assertEqual(hit.returncode, 9)
+        body = json.loads(hit.stdout)
+        self.assertEqual(body["event"], "inherited")
+        self.assertEqual([e["id"] for e in body["inherited"]], [old["id"]])
+        self.assertEqual(body["inherited"][0]["words"], "run the tests")
+        listed = {e["id"]: e for e in json.loads(self._as(minter, "expect", "--list", "--all", "--json").stdout)["endorsements"]}
+        self.assertEqual(listed[old["id"]]["status"], "revoked")
+        self.assertEqual(listed[sibling["id"]]["status"], "live")
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 0)
+
+        # The new session holds nothing; it times out rather than claiming the sibling's.
+        self.assertEqual(as_session("new-session", "claim", "--json", expect_ok=False).returncode, 6)
+        # The sibling still claims its own, and pending/revoke-all see only a session's own.
+        self.assertEqual([e["id"] for e in json.loads(as_session("live-sibling", "pending", "--json").stdout)["expecting"]], [sibling["id"]])
+        self.assertEqual(json.loads(as_session("new-session", "pending", "--json").stdout)["expecting"], [])
+        self.assertEqual(json.loads(as_session("new-session", "expect", "--revoke-all", "--json").stdout)["revoked"], [])
+        self.assertEqual(as_session("live-sibling", "claim", "--json", expect_ok=False).returncode, 5)
+
+        # The first mail check of a new session does the same, so the owner hears at once.
+        later = mint("old-session", "deploy the docs site")
+        self._edit_endorsement(later["id"], session=DEAD_BRAND)
+        checked = json.loads(as_session("newer-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual([e["id"] for e in checked["inherited"]], [later["id"]])
+        self.assertEqual(checked["inherited"][0]["words"], "deploy the docs site")
+        self.assertEqual(checked["holding"], [])
+        again = json.loads(as_session("newer-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual(again["inherited"], [])
+        text = as_session("live-sibling", "check").stdout
+        self.assertIn("open endorsement(s) this session minted", text)
+        self.assertIn(sibling["id"], text)
+
+        # A session that holds its own endorsement keeps waiting past an inherited one, and
+        # reports it with the result the wait ends on.
+        own = mint("third-session", "write the notes")
+        gone = mint("old-session", "tidy the inbox")
+        self._edit_endorsement(gone["id"], session=DEAD_BRAND)
+        waited = as_session("third-session", "claim", "--timeout", "0.5", "--interval", "0.1", "--json", expect_ok=False)
+        self.assertEqual(waited.returncode, 5)
+        body = json.loads(waited.stdout)
+        self.assertEqual([e["id"] for e in body["inherited"]], [gone["id"]])
+        self.assertEqual(body["endorsement"]["id"], own["id"])
+        # When the last of its own expires mid-wait, the result names it.
+        self._edit_endorsement(own["id"], expires_ts=time.time() + 1)
+        ended = as_session("third-session", "claim", "--timeout", "10", "--interval", "0.2", "--json", expect_ok=False)
+        self.assertEqual(ended.returncode, 6)
+        body = json.loads(ended.stdout)
+        self.assertEqual(body["endorsement"]["id"], own["id"])
+        self.assertEqual(body["endorsement"]["status"], "expired")
+
+        # A session that cannot be identified claims, lists and revokes nothing branded, and says why.
+        mine = mint("fourth-session", "check the logs")
+        saved = self.env
+        self.env = dict(saved, AMAIL_NO_PROC_DETECT="1")
+        try:
+            blind = self._as(minter, "claim", "--json", expect_ok=False)
+            self.assertNotEqual(blind.returncode, 0)
+            self.assertIn("could not be identified", blind.stderr)
+            self.assertIn("AMAIL_NO_PROC_DETECT", blind.stderr)
+            pend = json.loads(self._as(minter, "pending", "--json").stdout)
+            self.assertIn("could not be identified", pend["session_unknown"])
+            looked = json.loads(self._as(minter, "check", "--json").stdout)["endorsements"]
+            self.assertEqual(looked["inherited"], [])
+            self.assertIn(mine["id"], [e["id"] for e in looked["unconfirmed"]])
+        finally:
+            self.env = saved
+        status = {e["id"]: e["status"] for e in json.loads(self._as(minter, "expect", "--list", "--all", "--json").stdout)["endorsements"]}
+        self.assertEqual(status[mine["id"]], "live")
 
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
@@ -3205,7 +3946,7 @@ class TestAmailCLI(unittest.TestCase):
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.7.0")
+        self.assertEqual(ver_out, "amail 0.8.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
