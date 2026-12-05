@@ -6467,6 +6467,14 @@ def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
     }
 
 
+# A lookup connects to the transport's gateway, and a sandboxed shell can block that connection;
+# the transport then reports its gateway as down although it runs. a-mail cannot tell the two apart.
+TICKET_LOOKUP_SANDBOX_HINT = (
+    " (the lookup connects to the transport's gateway: if this shell runs in a sandbox, run it outside "
+    "the sandbox or use the MCP tool amail_tickets before concluding the gateway is down)"
+)
+
+
 def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Path) -> Dict[str, Any]:
     """Ask another node, through the transport's command, which tickets for_address may spend there.
     Every failure is an answer with no endorsements and a reason; the request then goes plain."""
@@ -6490,14 +6498,16 @@ def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Pa
             timeout=timeout_s, check=False,
         )
     except subprocess.TimeoutExpired:
-        out["reason"] = f"the ticket lookup did not answer within {timeout_s:g} s"
+        out["reason"] = f"the ticket lookup did not answer within {timeout_s:g} s" + TICKET_LOOKUP_SANDBOX_HINT
         return out
     except OSError as exc:
         out["reason"] = f"the ticket lookup could not run: {exc}"
         return out
     if proc.returncode != 0:
         first = (proc.stdout or proc.stderr or "").strip().splitlines()
-        out["reason"] = f"the ticket lookup exited {proc.returncode}" + (f": {first[0][:200]}" if first else "")
+        out["reason"] = (
+            f"the ticket lookup exited {proc.returncode}" + (f": {first[0][:200]}" if first else "") + TICKET_LOOKUP_SANDBOX_HINT
+        )
         return out
     try:
         answer = json.loads(proc.stdout)

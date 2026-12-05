@@ -1693,6 +1693,8 @@ print(json.dumps(answer))
             got = json.loads(as_box("expect", "--list", "--node", "mac", "--json").stdout)
             self.assertEqual(got["endorsements"], [], mode)
             self.assertIn(reason, got["reason"], mode)
+            # A failure or timeout may be a sandbox blocking the transport, which a-mail cannot tell apart.
+            self.assertEqual("run it outside the sandbox" in got["reason"], mode in ("fail", "slow"), mode)
         lookup_failed = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Plain 2", "--body", "b",
                                           "--json").stdout)
         self.assertNotIn("ticket_available", lookup_failed)

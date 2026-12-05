@@ -257,7 +257,9 @@ another agent.
    (CLI `amail expect --list --for <self> --json`); for a recipient on another
    node, pass `node` (CLI `amail expect --list --node <node> --json`), and
    send to the endorsement's `address`. A lookup that fails says why in
-   `reason` and means no ticket. If an endorsement's minter
+   `reason` and means no ticket. The lookup connects to the transport's
+   gateway, which a sandboxed shell can block: run the CLI lookup outside the
+   sandbox (or use `amail_tickets`) before telling the user a gateway is down. If an endorsement's minter
    is the session you mean to ask and its words cover the request, show the
    user its words, tickets left and expiry, and say this request would spend
    one. Send with `ticket: <id>` (`--ticket <id>`) only after they agree; `to`

@@ -8,6 +8,8 @@ All notable changes to **a-mail** are documented in this file.
 
 - MCP `amail_tickets` with `node` ran the ticket lookup without the bus, so it saw only `transport.ticket_lookup` in config and never the lookup the transport holding the lease offers. With Izakaya's gateway on the lease it answered "no transport.ticket_lookup is configured", while a send to the same node reported `ticket_available` for the ticket. It runs the same lookup as the CLI and a send.
 
+- A ticket lookup that fails or times out says in its `reason` that a sandboxed shell can block the lookup's connection to the transport's gateway. Inside Claude Code's sandbox, Izakaya's lookup reported its gateway as not running while it ran.
+
 ### Added
 
 - MCP `amail_whoami` reports the server's `version`, so a session can tell a long-running server from the installed CLI.
