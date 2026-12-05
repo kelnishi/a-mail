@@ -1521,6 +1521,11 @@ class TestAmailCLI(unittest.TestCase):
         neither = mint(expect_ok=False)
         self.assertIn("--tickets or --standing", neither.stderr)
 
+        # An older counted endorsement, spent, stays in the claim's set (it can still finish a recovery).
+        used = json.loads(mint("--tickets", "1").stdout)["id"]
+        self._spend(asker, "--ticket", used, "--to", minter, "--subject", "Only one", "--body", "x", "--rsvp", "yes")
+        self.assertEqual(json.loads(self._claim("--json").stdout)["endorsement"]["status"], "spent")
+
         view = json.loads(mint("--standing").stdout)
         eid = view["id"]
         self.assertTrue(view["standing"])
@@ -1534,6 +1539,11 @@ class TestAmailCLI(unittest.TestCase):
             self.assertEqual(hit["event"], "claimed")
             self.assertEqual(hit["endorsement"]["status"], "live")
             self.assertEqual(hit["endorsement"]["requests_claimed"], n + 1)
+
+        # A timeout names the open endorsement, not an older one that has ended.
+        quiet = json.loads(self._claim("--json", expect_ok=False).stdout)
+        self.assertEqual(quiet["event"], "timeout")
+        self.assertEqual(quiet["endorsement"]["id"], eid)
 
         # Entering the warning window wakes the claim once (exit 4), not again for the same expiry.
         self._edit_endorsement(eid, warn_ts=time.time() - 1)

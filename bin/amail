@@ -6659,7 +6659,11 @@ def claim_core(
     views: List[Dict[str, Any]] = []
 
     def _result(event: str, rec: Optional[Dict[str, Any]], **extra: Any) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"event": event, "endorsement": endorsement_view(rec) if rec else (views[0] if views else None)}
+        # Without a specific endorsement, report the first open one rather than the oldest, which
+        # may have ended (a timeout once named a spent endorsement while a live one was waiting).
+        open_views = [v for v in views if v.get("status") in ("live", "stale")]
+        fallback = open_views[0] if open_views else (views[0] if views else None)
+        out: Dict[str, Any] = {"event": event, "endorsement": endorsement_view(rec) if rec else fallback}
         if all_mine or len(eids) > 1:
             out["endorsements"] = views
         out["held"] = list(held.values())
