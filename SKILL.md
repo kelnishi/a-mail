@@ -413,6 +413,9 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    - **`session_unknown`**: a-mail could not identify this session (often a
      sandboxed shell, which cannot read the process list; see **Sandboxes**).
      Tell the owner the reason, and run `amail check` / `amail claim` outside the sandbox.
+   - **`released`** on a message: this session's claim took it without a ticket
+     and released it as outside the owner's words, with the reason. Gate it as
+     usual, and tell the user why it was not done under the endorsement.
    - **`read_only`**: the check could not write to the bus and skipped its
      writes (see **Sandboxes**); the mail it lists is complete.
    If the inbox is empty (and there are no undeliverable notices), inform the

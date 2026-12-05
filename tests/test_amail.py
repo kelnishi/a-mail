@@ -1308,12 +1308,22 @@ class TestAmailCLI(unittest.TestCase):
 
         released = json.loads(self._claim("--release", sent["id"], "--reason", "not tests", "--json").stdout)
         self.assertEqual((released["event"], released["endorsement"]["tickets_left"]), ("released", 2))
+        self.assertEqual(released["endorsement"]["declined"][0]["reason"], "not tests")
+        # check shows the release beside the request, from the endorsement table.
+        checked = {e["frontmatter"]["id"]: e for e in json.loads(self._as(
+            "cli.claude/a-mail", "check", "--json").stdout)["shown"]}
+        self.assertEqual(checked[sent["id"]]["released"], {
+            "endorsement": eid, "reason": "not tests", "released_at": released["endorsement"]["declined"][0]["released_at"],
+        })
+        self.assertIn("Released:   by this minter", self._as("cli.claude/a-mail", "check").stdout)
         back = self.run_amail("read", sent["id"]).stdout
         self.assertNotIn("picked_up_at", back)
         listed = [m["id"] for m in json.loads(self.run_amail("list", "claude", "--json").stdout)]
         self.assertIn(sent["id"], listed)
         self.assertIn(early["id"], listed)
-        # Neither the released request nor the one sent before the mint is claimed again.
+        # An FYI (rsvp: no) asks for no work.
+        self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "FYI", "--body", "b", "--rsvp", "no")
+        # Neither the released request, the one sent before the mint, nor the FYI is claimed.
         self.assertEqual(self._claim("--json", expect_ok=False).returncode, 5)
 
         # A request that named the ticket is not released: its sender chose to spend it.
@@ -1338,6 +1348,69 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("needs a spend code", plain["notice"])
         self.assertFalse(plain["ticket_available"][0]["covers_untagged"])
         self.assertEqual(self._claim(coded, "--json", expect_ok=False).returncode, 5)
+
+    def test_a_released_request_stays_released_and_a_crashed_untagged_claim_finishes(self) -> None:
+        self.run_amail("init")
+        # Released under one endorsement, a request is not claimed under the minter's other one.
+        first, second = self._endorse()["id"], self._endorse()["id"]
+        sent = json.loads(self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "Out of scope",
+                                      "--body", "b", "--json").stdout)
+        took = json.loads(self._claim("--json").stdout)
+        self.assertEqual((took["message"]["frontmatter"]["id"], took["endorsement"]["id"]), (sent["id"], first))
+        self._claim("--release", sent["id"], "--json")
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 5)
+        for eid in (first, second):
+            self._as("cli.claude/a-mail", "endorse", "--revoke", eid, "--json")
+
+        # A crash after the claim was recorded on the last ticket, before the move: the next claim
+        # finishes it, as it does for a ticketed request, and it can still be released.
+        last = self._endorse("--tickets", "1")["id"]
+        crashed = json.loads(self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "Crash",
+                                         "--body", "b", "--json").stdout)
+        self._edit_endorsement(last, tickets_left=0, claims=[{
+            "message_id": crashed["id"], "from": "claude/other", "subject": "Crash", "claimed_at": "x",
+            "claimed_ts": time.time(), "untagged": True, "inbox_path": crashed["path"],
+        }])
+        hit = json.loads(self._claim("--json").stdout)
+        self.assertEqual((hit["event"], hit["message"]["frontmatter"]["id"]), ("claimed", crashed["id"]))
+        self.assertEqual(hit["endorsement"]["tickets_left"], 0)
+        back = json.loads(self._claim("--release", crashed["id"], "--json").stdout)
+        self.assertEqual(back["endorsement"]["tickets_left"], 1)
+
+    def test_untagged_arrival_is_timed_by_the_minters_clock(self) -> None:
+        # Mail a transport delivered is timed by when this machine filed it, not by the sender's
+        # sent_at: a sender's clock running ahead or behind changes nothing.
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+
+        def deliver(subject: str, sent_at: str) -> str:
+            msg_id = f"amail_20261205_000000_{secrets.token_hex(4)}"
+            text = (
+                "---\n"
+                f'id: "{msg_id}"\n'
+                'from: "cli.claude/other@gpu-box"\n'
+                'to: "cli.claude/a-mail@mac"\n'
+                f'subject: "{subject}"\n'
+                f'created_at: "{sent_at}"\n'
+                f'sent_at: "{sent_at}"\n'
+                "---\n\nBody.\n"
+            )
+            self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", "--expected-from-node", "gpu-box",
+                           "--json", stdin_text=text)
+            return msg_id
+
+        ahead = deliver("Clock ahead", "2099-01-01T00:00:00.000-08:00")  # filed before the mint
+        time.sleep(0.05)
+        eid = json.loads(self._as(
+            "cli.claude/a-mail", "endorse", "--for", "claude/other@gpu-box", "--words", "run the tests",
+            "--tickets", "2", "--expires", "2h", "--json").stdout)["id"]
+        time.sleep(0.05)
+        behind = deliver("Clock behind", "2001-01-01T00:00:00.000-08:00")  # filed after the mint
+        hit = json.loads(self._claim("--json").stdout)
+        self.assertEqual((hit["message"]["frontmatter"]["id"], hit["endorsement"]["id"]), (behind, eid))
+        self.assertTrue(hit["message"]["untagged"])
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 5)
+        self.assertIn(ahead, [m["id"] for m in json.loads(self.run_amail("list", "claude", "--json").stdout)])
 
     def test_endorsement_spend_codes_bind_the_ticket_to_a_handed_code(self) -> None:
         self.run_amail("init")

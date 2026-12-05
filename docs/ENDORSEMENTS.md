@@ -69,14 +69,16 @@ A plain `send` (no `--ticket`) that a live endorsement covers says so: `ticket_a
 
 An asker's agent can skip the lookup, so the minter does not depend on it. An endorsement without spend codes (`covers_untagged`) also covers a plain request when:
 
-- it carries no `ticket:` header and is not a reply (`in_reply_to` is empty);
-- it was sent after the mint (its `sent_at`, to the millisecond). The owner approved work to come, so mail already waiting keeps the usual approval;
+- it carries no `ticket:` header, is not a reply (`in_reply_to` is empty), and asks for work (`rsvp` is not `no`, which marks an FYI or a closing note);
+- it reached this bus after the mint, on the minter's clock: when the transport filed it (`received_ts` in `state/origins.json`), or for local mail its `sent_at`. The owner approved work to come, so mail already waiting keeps the usual approval, and a sender's clock running ahead or behind changes nothing;
 - it passes the checks a ticketed request gets: sender, origin, node and recipient, as listed under [Claiming](#claiming);
-- the endorsement has tickets left and the minter has not released this request before.
+- the endorsement has tickets left, and no minter has released this request under any endorsement.
 
 The minter's `claim` then takes it as it takes a ticketed request, spends one ticket, and marks the result `untagged` (`message.untagged` in JSON). A plain request that fails a check is ordinary mail: it is not held, and it waits for the usual approval.
 
-The minter compares an untagged request with the owner's words like any claimed request. One that does not fit is **released**: `amail claim --release <message id>` (MCP `amail_claim` with `release`) returns its ticket, moves it back to the inbox without its pick-up stamp, and records it so `claim` does not take it again. It then waits for the owner's approval. A ticketed request is never released, because its sender chose to spend the ticket.
+The minter compares an untagged request with the owner's words like any claimed request. One that does not fit is **released**: `amail claim --release <message id> --reason "..."` (MCP `amail_claim` with `release` and `reason`) returns its ticket and moves it back to the inbox without its pick-up stamp. The endorsement records the release with its reason (`declined`), so no `claim` takes it again, under that endorsement or another. It then waits for the owner's approval, and `amail check` shows the release beside it (`released`, with the endorsement and reason), read from the endorsement table rather than the message, so a sender cannot write it. A ticketed request is never released, because its sender chose to spend the ticket.
+
+An untagged claim recovers from a crash like a ticketed one: a claim recorded before the message moved is finished by the next `claim`, even when it took the endorsement's last ticket.
 
 An endorsement with spend codes covers only ticketed requests: a code is the asker's owner agreeing to spend, and it cannot come from a request sent without one.
 

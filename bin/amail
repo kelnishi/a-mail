@@ -1290,6 +1290,7 @@ def record_message_via(home: Path, msg_id: str, via: str) -> None:
         table[msg_id] = {
             "via": via,
             "received_at": format_iso_timestamp(now_local()),
+            "received_ts": time.time(),  # this machine's clock, to the sub-second
         }
         atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
 
@@ -4209,6 +4210,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     entries: List[Dict[str, Any]] = []
     ticket_table: Optional[Dict[str, Any]] = None
+    released_ids: Dict[str, Dict[str, Any]] = {}
     for state_label, path in files:
         try:
             meta, body = parse_message_file(path)
@@ -4233,10 +4235,15 @@ def cmd_check(args: argparse.Namespace) -> int:
             "body": body,
             "_sort_ts": created_dt.timestamp(),
         }
+        if ticket_table is None:
+            ticket_table = load_endorsements(home)
+            released_ids = declined_message_ids(ticket_table)
         if meta.get("ticket"):
-            if ticket_table is None:
-                ticket_table = load_endorsements(home)
             entry["ticket_status"] = ticket_status_for(ticket_table, meta)
+        released = released_ids.get(str(meta.get("id") or ""))
+        if released:
+            # From the endorsement table, not the message: a sender cannot write this.
+            entry["released"] = {k: released.get(k) for k in ("endorsement", "reason", "released_at")}
         entries.append(entry)
 
     entries.sort(key=lambda e: e["_sort_ts"])
@@ -4361,6 +4368,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                 tstat = e.get("ticket_status") or {}
                 why = tstat.get("reason") or "only its minter's `amail claim` acts on it"
                 print(f"Ticket:     {meta.get('ticket')} ({why}; otherwise approve as usual)")
+            if e.get("released"):
+                rel = e["released"]
+                why = f": {rel['reason']}" if rel.get("reason") else ""
+                print(f"Released:   by this minter under {rel.get('endorsement')}{why} (approve as usual)")
             print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
             rsvp_label = format_rsvp_label(meta.get("rsvp"))
             if rsvp_label:
@@ -6776,6 +6787,7 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         "stale_after_seconds": rec.get("stale_after"),
         "requires_spend_code": bool(rec.get("codes")),
         "covers_untagged": covers_untagged(rec),
+        "declined": list(rec.get("declined") or []),
         "session": rec.get("session"),
         "claims": list(rec.get("claims") or []),
     }
@@ -7290,17 +7302,51 @@ def covers_untagged(rec: Dict[str, Any]) -> bool:
     return not rec.get("codes")
 
 
+def declined_message_ids(table: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Requests a minter released, by message id, across every endorsement on the bus: a request
+    released under one endorsement is not claimed under another."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for rec in table.values():
+        for entry in rec.get("declined") or []:
+            if isinstance(entry, dict) and entry.get("message_id"):
+                out[str(entry["message_id"])] = dict(entry, endorsement=rec.get("id"))
+    return out
+
+
+def _arrived_ts(home: Path, meta: Dict[str, Any], path: Path, origins: Dict[str, Dict[str, Any]]) -> float:
+    """When a request reached this bus, on this machine's clock: when a transport filed it, or for
+    local mail its sent_at (same machine). The minter's clock decides 'sent after the mint', so a
+    sender's clock running ahead or behind changes nothing."""
+    entry = origins.get(str(meta.get("id") or ""))
+    if isinstance(entry, dict) and entry.get("via"):
+        if entry.get("received_ts"):
+            return float(entry["received_ts"])
+        received = parse_iso_or_none(entry.get("received_at"))
+        if received:
+            return received.timestamp() + 0.999  # whole seconds: read as late in the second, never early
+    sent_dt = parse_iso_or_none(meta.get("sent_at")) or parse_created_at(meta, path)
+    return sent_dt.timestamp()
+
+
 def _ticketed_candidates(
-    home: Path, rec: Dict[str, Any], cfg: Dict[str, Any], untagged: bool = False
+    home: Path,
+    rec: Dict[str, Any],
+    cfg: Dict[str, Any],
+    untagged: bool = False,
+    declined: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Tuple[Path, Dict[str, Any], str]]:
-    """Inbox requests that name this endorsement in `ticket:`, oldest first. With untagged, also
-    fresh requests (no `ticket:`, not a reply) the minter has not declined; the caller checks each
-    with _ticket_refusal, which decides whether it may spend."""
+    """Inbox requests that name this endorsement in `ticket:`, oldest first, and any request whose
+    untagged claim under it is recorded (a crash before the move; listed whatever the endorsement's
+    status, so the claim finishes). With untagged, also fresh requests (no `ticket:`, not a reply,
+    not rsvp: no, arrived after the mint) that no minter has released; the caller checks each with
+    _ticket_refusal, which decides whether it may spend."""
     registered = set((cfg.get("agents") or {}).keys())
     harness = agent_harness(str(rec.get("minter")), registered_agents=registered)
-    declined = set(rec.get("declined") or [])
+    declined = declined or {}
+    recorded = {str(c.get("message_id")) for c in rec.get("claims") or [] if isinstance(c, dict) and c.get("untagged")}
     minted_dt = parse_iso_or_none(rec.get("created_at"))
     minted_ts = float(rec.get("created_ts") or (minted_dt.timestamp() if minted_dt else 0))
+    origins: Optional[Dict[str, Dict[str, Any]]] = None
     found: List[Tuple[float, Path, Dict[str, Any], str]] = []
     for _, path in iter_state_files(home, state="inbox", agent=harness):
         try:
@@ -7308,13 +7354,18 @@ def _ticketed_candidates(
         except AmailError:
             continue
         named = str(meta.get("ticket") or "").strip()
-        if named != rec.get("id"):
-            if not untagged or named or meta.get("in_reply_to") or str(meta.get("id") or path.stem) in declined:
+        msg_id = str(meta.get("id") or path.stem)
+        if named != rec.get("id") and msg_id not in recorded:
+            if not untagged or named or meta.get("in_reply_to") or msg_id in declined:
                 continue
-            # The owner approved work to come: a plain request sent before the mint waits for the
-            # usual approval. sent_at carries milliseconds; created_at only seconds.
-            sent_dt = parse_iso_or_none(meta.get("sent_at")) or parse_created_at(meta, path)
-            if sent_dt.timestamp() < minted_ts:
+            # An FYI or a closing note asks for no work, so it spends nothing.
+            if safe_normalize_rsvp(meta.get("rsvp")) == "no":
+                continue
+            # The owner approved work to come: a plain request that reached this bus before the mint
+            # waits for the usual approval.
+            if origins is None:
+                origins = load_origins(home)
+            if _arrived_ts(home, meta, path, origins) < minted_ts:
                 continue
         found.append((parse_created_at(meta, path).timestamp(), path, meta, body))
     found.sort(key=lambda item: item[0])
@@ -7740,11 +7791,14 @@ def claim_core(
             open_recs = [rec for rec in active if endorsement_status(rec, now_ts) != "spent"]
             claimed: Optional[Dict[str, Any]] = None
             claimed_rec: Optional[Dict[str, Any]] = None
+            declined_all = declined_message_ids(table)
             for rec in active:
                 spent = endorsement_status(rec, now_ts) == "spent"
                 if not spent:
                     rec["heartbeat_ts"] = now_ts
-                for msg_path, meta, body in _ticketed_candidates(home, rec, cfg, untagged=not spent and covers_untagged(rec)):
+                for msg_path, meta, body in _ticketed_candidates(
+                    home, rec, cfg, untagged=not spent and covers_untagged(rec), declined=declined_all,
+                ):
                     msg_id = str(meta.get("id") or msg_path.stem)
                     is_untagged = not str(meta.get("ticket") or "").strip()
                     claims = rec.setdefault("claims", [])
@@ -7865,8 +7919,14 @@ def release_claim_core(home: Path, msg_id_raw: str, caller: str, reason: Optiona
         if not rec.get("standing"):
             rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
         declined = rec.setdefault("declined", [])
-        if msg_id not in declined:
-            declined.append(msg_id)
+        if not any(isinstance(d, dict) and d.get("message_id") == msg_id for d in declined):
+            declined.append({
+                "message_id": msg_id,
+                "from": entry.get("from"),
+                "subject": entry.get("subject"),
+                "reason": (reason or "").strip()[:500],
+                "released_at": format_iso_timestamp(now_local()),
+            })
         _save_endorsements(home, table)
         view = endorsement_view(rec)
     return {"event": "released", "message_id": msg_id, "endorsement": view, "reason": reason or ""}
