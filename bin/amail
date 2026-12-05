@@ -28,7 +28,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -6415,13 +6415,13 @@ TICKET_LOOKUP_TIMEOUT_S = 8.0
 TICKET_LOOKUP_MAX_ROWS = 20
 
 
-def ticket_lookup_argv(cfg: Dict[str, Any], home: Optional[Path] = None) -> Optional[List[str]]:
+def ticket_lookup_argv(cfg: Dict[str, Any], home: Path) -> Optional[List[str]]:
     """The command that asks another node for tickets: the owner's `transport.ticket_lookup` when set,
     otherwise the lookup of the transport holding the lease."""
     return ticket_lookup_source(cfg, home)[1]
 
 
-def ticket_lookup_source(cfg: Dict[str, Any], home: Optional[Path] = None) -> Tuple[Optional[str], Optional[List[str]]]:
+def ticket_lookup_source(cfg: Dict[str, Any], home: Path) -> Tuple[Optional[str], Optional[List[str]]]:
     sec = cfg.get("transport") if isinstance(cfg.get("transport"), dict) else {}
     raw = sec.get("ticket_lookup")
     if raw:
@@ -6467,7 +6467,7 @@ def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Optional[Path] = None) -> Dict[str, Any]:
+def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Path) -> Dict[str, Any]:
     """Ask another node, through the transport's command, which tickets for_address may spend there.
     Every failure is an answer with no endorsements and a reason; the request then goes plain."""
     node = validate_node_name(node, field="node")

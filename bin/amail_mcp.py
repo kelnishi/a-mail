@@ -1047,13 +1047,15 @@ def _dispatch_tool(
         core._check_read_only_session(refused)
 
     if name == "amail_whoami":
-        return sess_id.resolve(
+        who = sess_id.resolve(
             core,
             home,
             cwd=cwd_arg,
             provider=_str_or_none(arguments.get("provider")),
             ui=_str_or_none(arguments.get("ui")),
         )
+        # The server's own version: a long-running server can be older than the installed CLI.
+        return dict(who, version=core.VERSION)
 
     if name == "amail_agents":
         cfg = core.load_config(home)
@@ -1432,7 +1434,7 @@ def _dispatch_tool(
         cfg = core.load_config(home)
         if node and core.validate_node_name(node) != core.get_local_node(cfg):
             s_agent, s_scope, _ = core.parse_address(str(sender_raw), field="from")
-            answer = core.run_ticket_lookup(cfg, node, core.format_address(s_agent, s_scope))
+            answer = core.run_ticket_lookup(cfg, node, core.format_address(s_agent, s_scope), home)
             minter_filter = _str_or_none(arguments.get("minter"))
             if minter_filter:
                 m_agent, m_scope, _ = core.parse_address(minter_filter, field="minter")
