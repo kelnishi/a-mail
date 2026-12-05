@@ -2,6 +2,25 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.12.0] - 2026-12-05
+
+### Changed
+
+- An endorsement without spend codes also covers a request its spender sends without the ticket, after the mint. The minter's `claim` takes it, spends one ticket and marks it `untagged`. In the fleet test, Codex sent to a minter that held a ticket for it and skipped the lookup, so the request waited for approval the owner had already given. A request that reached the bus before the mint (on the minter's clock: when the transport filed it, or a local message's `sent_at`), a reply, an FYI (`rsvp: no`), or one that fails a ticketed request's checks stays ordinary mail. A crash after an untagged claim was recorded, even on the last ticket, is finished by the next `claim`. An endorsement with spend codes covers only ticketed requests.
+
+### Added
+
+- `amail claim --release <message id>` (MCP `amail_claim` with `release`): the minter hands back an untagged request that does not fit the owner's words. Its ticket returns, it goes back to the inbox for the usual approval, and no `claim` takes it again under any endorsement. The endorsement keeps the release and its reason (`declined`), and `amail check` shows it beside the request (`released`). A ticketed request is not released.
+- A plain send that a ticket covers returns a `notice` sentence for the sending agent to pass on, saying whether the minter will spend a ticket on it. `ticket_available` rows carry `requires_spend_code` and `covers_untagged`, and so do ticket lookups between nodes; a transport passes `covers_untagged` on (the SSH reference transport does), and an answer without it reads as false.
+- MCP `amail_send`'s description says to call `amail_tickets` before asking another session for work, and to relay a `notice`.
+
+## [0.11.0] - 2026-12-05
+
+### Added
+
+- `install.sh` configures Codex when `~/.codex` (or `$CODEX_HOME`) exists, or with `--all-harnesses`. It linked only the skill for Codex, so Codex sessions used the CLI inside Codex's sandbox and heard of no unread mail at session start. One marked block at the end of `config.toml` holds the `a-mail` MCP server (skip with `--no-mcp`), a `SessionStart` hook (skip with `--no-hooks`) and, with `--sandbox-write`, the a-mail home in `sandbox_workspace_write.writable_roots`. a-mail rewrites or removes only that block, and skips a part the user set outside it. Codex runs the hook only after the user trusts it in `/hooks`, and the installer says so. `uninstall.sh` removes the block.
+- `amail hook-check --format codex` prints the `hookSpecificOutput` JSON that Codex's `SessionStart` hooks read.
+
 ## [0.10.2] - 2026-12-05
 
 ### Fixed

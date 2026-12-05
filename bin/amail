@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.10.2"
+VERSION = "0.12.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -1290,6 +1290,7 @@ def record_message_via(home: Path, msg_id: str, via: str) -> None:
         table[msg_id] = {
             "via": via,
             "received_at": format_iso_timestamp(now_local()),
+            "received_ts": time.time(),  # this machine's clock, to the sub-second
         }
         atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
 
@@ -2372,11 +2373,15 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         for view in list_endorsements_core(home, spender_for=sender):
             try:
                 if _recipient_reaches_minter(recipient, str(view.get("minter")), cfg):
-                    available.append({k: view[k] for k in ("id", "minter", "words", "standing", "tickets_left", "expires_at")})
+                    available.append({k: view[k] for k in (
+                        "id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code", "covers_untagged",
+                    )})
             except AmailError:
                 continue
         if available:
             result["ticket_available"] = available
+    if result.get("ticket_available"):
+        result["notice"] = ticket_available_notice(result["ticket_available"])
     if (
         parent_claim is not None
         and parent_claim.get("endorsement")
@@ -4166,12 +4171,8 @@ def cmd_send(args: argparse.Namespace) -> int:
         else:
             route_note = f" (queued in outbox for {result['target_node']})" if result["delivery"] == "outbox" else ""
             print(f"Sent {result['id']} -> {result['path']}{route_note}")
-            for avail in result.get("ticket_available") or []:
-                print(
-                    f"Note: endorsement {avail['id']} ({avail['minter']}: \"{avail['words']}\", "
-                    f"{'standing' if avail.get('standing') else str(avail['tickets_left']) + ' ticket(s) left'}) covered this sender; this request went without a ticket "
-                    "and waits for the usual approval. Nothing was spent."
-                )
+            if result.get("notice"):
+                print(f"Note: {result['notice']}")
         print(f"Thread: {result.get('thread_name')} ({result.get('thread_id')})")
         if invoke_flag and result.get("invocation"):
             inv = result["invocation"]
@@ -4209,6 +4210,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     entries: List[Dict[str, Any]] = []
     ticket_table: Optional[Dict[str, Any]] = None
+    released_ids: Dict[str, Dict[str, Any]] = {}
     for state_label, path in files:
         try:
             meta, body = parse_message_file(path)
@@ -4233,10 +4235,15 @@ def cmd_check(args: argparse.Namespace) -> int:
             "body": body,
             "_sort_ts": created_dt.timestamp(),
         }
+        if ticket_table is None:
+            ticket_table = load_endorsements(home)
+            released_ids = declined_message_ids(ticket_table)
         if meta.get("ticket"):
-            if ticket_table is None:
-                ticket_table = load_endorsements(home)
             entry["ticket_status"] = ticket_status_for(ticket_table, meta)
+        released = released_ids.get(str(meta.get("id") or ""))
+        if released:
+            # From the endorsement table, not the message: a sender cannot write this.
+            entry["released"] = {k: released.get(k) for k in ("endorsement", "reason", "released_at")}
         entries.append(entry)
 
     entries.sort(key=lambda e: e["_sort_ts"])
@@ -4361,6 +4368,10 @@ def cmd_check(args: argparse.Namespace) -> int:
                 tstat = e.get("ticket_status") or {}
                 why = tstat.get("reason") or "only its minter's `amail claim` acts on it"
                 print(f"Ticket:     {meta.get('ticket')} ({why}; otherwise approve as usual)")
+            if e.get("released"):
+                rel = e["released"]
+                why = f": {rel['reason']}" if rel.get("reason") else ""
+                print(f"Released:   by this minter under {rel.get('endorsement')}{why} (approve as usual)")
             print(f"Priority:   {meta.get('priority', 'normal')}  |  Age: {e['age']}  |  Created: {meta.get('created_at')}")
             rsvp_label = format_rsvp_label(meta.get("rsvp"))
             if rsvp_label:
@@ -6486,6 +6497,8 @@ def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
         "tickets_left": tickets_left,
         "expires_at": expires[:64],
         "requires_spend_code": bool(row.get("requires_spend_code")),
+        # Absent from a node whose claim takes only ticketed mail, so it reads as False there.
+        "covers_untagged": bool(row.get("covers_untagged")),
     }
 
 
@@ -6773,6 +6786,8 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         "heartbeat_at": _ts_iso(float(rec.get("heartbeat_ts") or 0)) if rec.get("heartbeat_ts") else None,
         "stale_after_seconds": rec.get("stale_after"),
         "requires_spend_code": bool(rec.get("codes")),
+        "covers_untagged": covers_untagged(rec),
+        "declined": list(rec.get("declined") or []),
         "session": rec.get("session"),
         "claims": list(rec.get("claims") or []),
     }
@@ -6971,6 +6986,7 @@ def endorse_core(
         "tickets_left": None if standing else tickets,
         "max_requests": max_requests if standing else None,
         "created_at": format_iso_timestamp(now_dt),
+        "created_ts": now_ts,
         "expires_ts": expires_ts,
         "expires_at": _ts_iso(expires_ts),
         "warn_before": warn_s,
@@ -7255,17 +7271,102 @@ def _hold_requests_on_ended(
             }
 
 
-def _ticketed_candidates(home: Path, rec: Dict[str, Any], cfg: Dict[str, Any]) -> List[Tuple[Path, Dict[str, Any], str]]:
+def ticket_available_notice(available: Sequence[Dict[str, Any]]) -> str:
+    """What a plain send that a ticket covered tells its agent to pass on to the user."""
+    parts = []
+    for row in available:
+        left = "standing" if row.get("standing") else f"{row.get('tickets_left')} ticket(s) left"
+        head = f"endorsement {row.get('id')} ({row.get('minter')}: \"{row.get('words')}\", {left})"
+        if row.get("covers_untagged"):
+            parts.append(
+                f"{head} covers this request: the minter's claim spends a ticket on it if it fits those words, "
+                "and otherwise it waits for the usual approval"
+            )
+        elif row.get("requires_spend_code"):
+            parts.append(
+                f"{head} needs a spend code, so this request went without it and waits for the usual approval; "
+                "nothing was spent"
+            )
+        else:
+            parts.append(
+                f"{head} covered this sender, but its node takes only requests that name the ticket, so this one "
+                "waits for the usual approval; nothing was spent"
+            )
+    return "Tell the user: this request was sent without a ticket. " + "; ".join(parts) + "."
+
+
+def covers_untagged(rec: Dict[str, Any]) -> bool:
+    """An endorsement without spend codes also covers a request sent without its ticket: the minter's
+    claim spends one when the request comes from its spender and fits the owner's words. A spend code
+    is the sender's owner agreeing to spend, so an endorsement with codes covers only ticketed mail."""
+    return not rec.get("codes")
+
+
+def declined_message_ids(table: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Requests a minter released, by message id, across every endorsement on the bus: a request
+    released under one endorsement is not claimed under another."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for rec in table.values():
+        for entry in rec.get("declined") or []:
+            if isinstance(entry, dict) and entry.get("message_id"):
+                out[str(entry["message_id"])] = dict(entry, endorsement=rec.get("id"))
+    return out
+
+
+def _arrived_ts(home: Path, meta: Dict[str, Any], path: Path, origins: Dict[str, Dict[str, Any]]) -> float:
+    """When a request reached this bus, on this machine's clock: when a transport filed it, or for
+    local mail its sent_at (same machine). The minter's clock decides 'sent after the mint', so a
+    sender's clock running ahead or behind changes nothing."""
+    entry = origins.get(str(meta.get("id") or ""))
+    if isinstance(entry, dict) and entry.get("via"):
+        if entry.get("received_ts"):
+            return float(entry["received_ts"])
+        received = parse_iso_or_none(entry.get("received_at"))
+        if received:
+            return received.timestamp() + 0.999  # whole seconds: read as late in the second, never early
+    sent_dt = parse_iso_or_none(meta.get("sent_at")) or parse_created_at(meta, path)
+    return sent_dt.timestamp()
+
+
+def _ticketed_candidates(
+    home: Path,
+    rec: Dict[str, Any],
+    cfg: Dict[str, Any],
+    untagged: bool = False,
+    declined: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Tuple[Path, Dict[str, Any], str]]:
+    """Inbox requests that name this endorsement in `ticket:`, oldest first, and any request whose
+    untagged claim under it is recorded (a crash before the move; listed whatever the endorsement's
+    status, so the claim finishes). With untagged, also fresh requests (no `ticket:`, not a reply,
+    not rsvp: no, arrived after the mint) that no minter has released; the caller checks each with
+    _ticket_refusal, which decides whether it may spend."""
     registered = set((cfg.get("agents") or {}).keys())
     harness = agent_harness(str(rec.get("minter")), registered_agents=registered)
+    declined = declined or {}
+    recorded = {str(c.get("message_id")) for c in rec.get("claims") or [] if isinstance(c, dict) and c.get("untagged")}
+    minted_dt = parse_iso_or_none(rec.get("created_at"))
+    minted_ts = float(rec.get("created_ts") or (minted_dt.timestamp() if minted_dt else 0))
+    origins: Optional[Dict[str, Dict[str, Any]]] = None
     found: List[Tuple[float, Path, Dict[str, Any], str]] = []
     for _, path in iter_state_files(home, state="inbox", agent=harness):
         try:
             meta, body = parse_message_file(path)
         except AmailError:
             continue
-        if str(meta.get("ticket") or "").strip() != rec.get("id"):
-            continue
+        named = str(meta.get("ticket") or "").strip()
+        msg_id = str(meta.get("id") or path.stem)
+        if named != rec.get("id") and msg_id not in recorded:
+            if not untagged or named or meta.get("in_reply_to") or msg_id in declined:
+                continue
+            # An FYI or a closing note asks for no work, so it spends nothing.
+            if safe_normalize_rsvp(meta.get("rsvp")) == "no":
+                continue
+            # The owner approved work to come: a plain request that reached this bus before the mint
+            # waits for the usual approval.
+            if origins is None:
+                origins = load_origins(home)
+            if _arrived_ts(home, meta, path, origins) < minted_ts:
+                continue
         found.append((parse_created_at(meta, path).timestamp(), path, meta, body))
     found.sort(key=lambda item: item[0])
     return [(p, m, b) for _, p, m, b in found]
@@ -7690,14 +7791,20 @@ def claim_core(
             open_recs = [rec for rec in active if endorsement_status(rec, now_ts) != "spent"]
             claimed: Optional[Dict[str, Any]] = None
             claimed_rec: Optional[Dict[str, Any]] = None
+            declined_all = declined_message_ids(table)
             for rec in active:
                 spent = endorsement_status(rec, now_ts) == "spent"
                 if not spent:
                     rec["heartbeat_ts"] = now_ts
-                for msg_path, meta, body in _ticketed_candidates(home, rec, cfg):
+                for msg_path, meta, body in _ticketed_candidates(
+                    home, rec, cfg, untagged=not spent and covers_untagged(rec), declined=declined_all,
+                ):
                     msg_id = str(meta.get("id") or msg_path.stem)
+                    is_untagged = not str(meta.get("ticket") or "").strip()
                     claims = rec.setdefault("claims", [])
                     recovering = any(isinstance(c, dict) and c.get("message_id") == msg_id for c in claims)
+                    if is_untagged and (msg_id in held or claimed is not None):
+                        continue  # plain mail an earlier endorsement handled, or one claim per poll
                     if spent and not recovering:
                         held[msg_id] = {
                             "id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"),
@@ -7707,7 +7814,8 @@ def claim_core(
                         continue
                     refusal = _ticket_refusal(home, rec, meta, cfg)
                     if refusal:
-                        held[msg_id] = {"id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"), "reason": refusal}
+                        if not is_untagged:  # plain mail that may not spend is ordinary mail, not held
+                            held[msg_id] = {"id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"), "reason": refusal}
                         continue
                     if claimed is not None:
                         continue
@@ -7717,15 +7825,19 @@ def claim_core(
                     if not recovering:
                         if not rec.get("standing"):
                             rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
-                        claims.append(
-                            {
-                                "message_id": msg_id,
-                                "from": str(meta.get("from")),
-                                "subject": str(meta.get("subject") or ""),
-                                "claimed_at": format_iso_timestamp(now_local()),
-                                "claimed_ts": now_ts,
-                            }
-                        )
+                        claim_entry: Dict[str, Any] = {
+                            "message_id": msg_id,
+                            "from": str(meta.get("from")),
+                            "subject": str(meta.get("subject") or ""),
+                            "claimed_at": format_iso_timestamp(now_local()),
+                            "claimed_ts": now_ts,
+                        }
+                        if is_untagged:
+                            # Sent without the ticket: the minter checks it against the words and
+                            # releases it (amail claim --release) when it does not fit.
+                            claim_entry["untagged"] = True
+                            claim_entry["inbox_path"] = str(msg_path)
+                        claims.append(claim_entry)
                         _save_endorsements(home, table)
                     try:
                         moved = _move_core(home, msg_id, "processing", picked_up_by="claim")
@@ -7741,6 +7853,8 @@ def claim_core(
                     held.pop(msg_id, None)
                     claimed_rec = rec
                     claimed = {"path": moved["path"], "frontmatter": meta, "body": body}
+                    if is_untagged:
+                        claimed["untagged"] = True
             # An open endorsement entering its warning window wakes the minter once per expiry, so the
             # owner hears about it in time to extend it.
             expiring_rec: Optional[Dict[str, Any]] = None
@@ -7763,6 +7877,60 @@ def claim_core(
         if time.time() >= deadline:
             return _result("timeout", None, timeout_seconds=float(timeout_s)), 5
         time.sleep(max(0.2, float(interval_s)))
+
+def release_claim_core(home: Path, msg_id_raw: str, caller: str, reason: Optional[str] = None) -> Dict[str, Any]:
+    """As the minter, hand back a request claim took without a ticket because it does not fit the
+    owner's words: the ticket is returned, the message goes back to the inbox for the usual approval,
+    and claim does not take it again. A request that named the ticket is not released: its sender
+    chose to spend it."""
+    msg_id = str(msg_id_raw or "").strip()
+    if not msg_id:
+        raise AmailError("--release needs the message id claim returned.")
+    brand = session_brand()
+    cfg = load_config(home)
+    with _StateTableLock(_endorsements_path(home)):
+        table = load_endorsements(home)
+        found: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
+        for rec in table.values():
+            for c in rec.get("claims") or []:
+                if isinstance(c, dict) and c.get("message_id") == msg_id:
+                    found = (rec, c)
+        if found is None:
+            raise AmailError(f"No claim of {msg_id} on this bus.")
+        rec, entry = found
+        if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg) or not owned_by_session(rec, brand):
+            raise AmailError(f"{msg_id} was claimed under {rec.get('id')}, which this session did not mint.")
+        if not entry.get("untagged"):
+            raise AmailError(
+                f"{msg_id} named the ticket, so its sender chose to spend it; it is not released. "
+                "Reply that the work waits for the owner's approval."
+            )
+        src = Path(str(entry.get("inbox_path") or ""))
+        claimed_path = home / "processing" / src.name
+        if not src.name or not claimed_path.exists():
+            raise AmailError(f"{msg_id} is no longer in processing/, so it cannot be released.")
+        meta, body = parse_message_file(claimed_path)
+        for key in ("picked_up_at", "picked_up_by"):
+            meta.pop(key, None)
+        src.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(src, render_message(meta, body))
+        claimed_path.unlink()
+        rec["claims"] = [c for c in rec.get("claims") or [] if c is not entry]
+        if not rec.get("standing"):
+            rec["tickets_left"] = int(rec.get("tickets_left") or 0) + 1
+        declined = rec.setdefault("declined", [])
+        if not any(isinstance(d, dict) and d.get("message_id") == msg_id for d in declined):
+            declined.append({
+                "message_id": msg_id,
+                "from": entry.get("from"),
+                "subject": entry.get("subject"),
+                "reason": (reason or "").strip()[:500],
+                "released_at": format_iso_timestamp(now_local()),
+            })
+        _save_endorsements(home, table)
+        view = endorsement_view(rec)
+    return {"event": "released", "message_id": msg_id, "endorsement": view, "reason": reason or ""}
+
 
 def _print_endorsement(view: Dict[str, Any]) -> None:
     print(
@@ -7887,6 +8055,17 @@ def cmd_claim(args: argparse.Namespace) -> int:
     caller = detect_session_identity(home).get("address")
     if not caller:
         raise AmailError("Could not auto-detect this session's address (`amail whoami`); only the minter claims.")
+    if args.release:
+        out = release_claim_core(home, args.release, str(caller), reason=args.reason)
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            view = out["endorsement"]
+            print(
+                f"Released {out['message_id']}: back in the inbox for the owner's approval; "
+                f"{view['id']} has {tickets_label(view)}."
+            )
+        return 0
     hit, code = claim_core(
         home, args.endorsement, str(caller), timeout_s=float(args.timeout), interval_s=float(args.interval)
     )
@@ -7900,6 +8079,11 @@ def cmd_claim(args: argparse.Namespace) -> int:
         meta = hit["message"]["frontmatter"]
         left = "standing" if view.get("standing") else f"{view['tickets_left']} ticket(s) left"
         print(f"Claimed {meta.get('id')} from {meta.get('from')} under {view['id']} ({left}).")
+        if hit["message"].get("untagged"):
+            print(
+                "It came without a ticket. If it does not fit the endorsed work, release it: "
+                f"amail claim --release {meta.get('id')} (the ticket comes back)."
+            )
         print(f"Endorsed work: {view['words']}")
         print(f"Subject:    {meta.get('subject')}")
         print(wrap_untrusted_body(hit["message"]["body"]))
@@ -8726,7 +8910,7 @@ def cmd_hook_check(args: argparse.Namespace) -> int:
             ]
         }
         print(json.dumps(payload))
-    elif fmt in ("claude", "gemini"):
+    elif fmt in ("claude", "codex", "gemini"):
         payload = {
             "hookSpecificOutput": {
                 "hookEventName": args.event,
@@ -9736,6 +9920,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds to wait for a request, refreshing the endorsement's heartbeat (default: 0 = check once).",
     )
     p_claim.add_argument("--interval", type=float, default=2.0, help="Polling interval in seconds (default: 2.0).")
+    p_claim.add_argument(
+        "--release",
+        metavar="MESSAGE",
+        help=(
+            "Hand back a request claimed without a ticket (untagged) that does not fit the owner's words: "
+            "return the ticket and put the message back in the inbox for the usual approval."
+        ),
+    )
+    p_claim.add_argument("--reason", help="With --release: why it does not fit (shown to the owner).")
     p_claim.add_argument("--json", action="store_true", help="Output JSON.")
     p_claim.set_defaults(func=cmd_claim)
 
@@ -9853,7 +10046,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("agent", help="Agent ID to check (e.g. antigravity, claude, codex).")
     p_hook.add_argument(
         "--format",
-        choices=("antigravity", "claude", "gemini", "text"),
+        choices=("antigravity", "claude", "codex", "gemini", "text"),
         default="text",
         help="Output JSON/text format for the target harness hook contract.",
     )
@@ -10078,7 +10271,7 @@ def _sandbox_refusal_reason(home: Path, exc: OSError) -> str:
         f"a-mail could not write {path} ({exc.strerror or 'permission denied'}). A sandbox around this shell "
         f"is the usual cause: run this command outside the sandbox, use the a-mail MCP tools (their server "
         f"runs outside it), or let the sandbox write to {home} (Claude Code: sandbox.filesystem.allowWrite; "
-        f"install.sh --sandbox-write)."
+        f"Codex: sandbox_workspace_write.writable_roots; install.sh --sandbox-write sets both)."
     )
 
 

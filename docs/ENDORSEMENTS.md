@@ -63,7 +63,24 @@ A spender with no node means this machine, and so does this machine's own node n
 
 Sending spends nothing. `send` refuses a ticket that is revoked, expired, spent or stale, and one whose spender the sender does not match.
 
-A plain `send` (no `--ticket`) that a live endorsement would have covered says so: a note in its output and `ticket_available` in its JSON, with the endorsement's ID, minter, words, tickets left and expiry. It spends nothing, so an asker that skipped the lookup still learns a ticket was there.
+A plain `send` (no `--ticket`) that a live endorsement covers says so: `ticket_available` in its JSON, with the endorsement's ID, minter, words, tickets left, expiry, `requires_spend_code` and `covers_untagged`, and a `notice` sentence for the asker's agent to pass on to the owner (the CLI prints it as a note). Sending spends nothing either way; whether the request later spends a ticket is the minter's to decide, under [Requests sent without a ticket](#requests-sent-without-a-ticket).
+
+### Requests sent without a ticket
+
+An asker's agent can skip the lookup, so the minter does not depend on it. An endorsement without spend codes (`covers_untagged`) also covers a plain request when:
+
+- it carries no `ticket:` header, is not a reply (`in_reply_to` is empty), and asks for work (`rsvp` is not `no`, which marks an FYI or a closing note);
+- it reached this bus after the mint, on the minter's clock: when the transport filed it (`received_ts` in `state/origins.json`), or for local mail its `sent_at`. The owner approved work to come, so mail already waiting keeps the usual approval, and a sender's clock running ahead or behind changes nothing;
+- it passes the checks a ticketed request gets: sender, origin, node and recipient, as listed under [Claiming](#claiming);
+- the endorsement has tickets left, and no minter has released this request under any endorsement.
+
+The minter's `claim` then takes it as it takes a ticketed request, spends one ticket, and marks the result `untagged` (`message.untagged` in JSON). A plain request that fails a check is ordinary mail: it is not held, and it waits for the usual approval.
+
+The minter compares an untagged request with the owner's words like any claimed request. One that does not fit is **released**: `amail claim --release <message id> --reason "..."` (MCP `amail_claim` with `release` and `reason`) returns its ticket and moves it back to the inbox without its pick-up stamp. The endorsement records the release with its reason (`declined`), so no `claim` takes it again, under that endorsement or another. It then waits for the owner's approval, and `amail check` shows the release beside it (`released`, with the endorsement and reason), read from the endorsement table rather than the message, so a sender cannot write it. A ticketed request is never released, because its sender chose to spend the ticket.
+
+An untagged claim recovers from a crash like a ticketed one: a claim recorded before the message moved is finished by the next `claim`, even when it took the endorsement's last ticket.
+
+An endorsement with spend codes covers only ticketed requests: a code is the asker's owner agreeing to spend, and it cannot come from a request sent without one.
 
 `receive --local` refuses a `ticket` header, so a file delivered by hand cannot carry one. Mail from a transport (`--via`) may carry one; [Between nodes](#between-nodes) says when `claim` takes it.
 
@@ -73,7 +90,7 @@ A plain `send` (no `--ticket`) that a live endorsement would have covered says s
 
 A session on another node cannot read the minter's bus, so a transport carries both the question and the request. a-mail ships no transport; it defines the hook a transport provides.
 
-1. **Lookup.** The transport holding the lease offers its command when it takes the lease, and the owner can override it with `transport.ticket_lookup`, a JSON argument array ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#configuration)). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
+1. **Lookup.** The transport holding the lease offers its command when it takes the lease, and the owner can override it with `transport.ticket_lookup`, a JSON argument array ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#configuration)). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code` and `covers_untagged`. A node whose answer lacks `covers_untagged` takes only ticketed requests, so the asker reports that a plain request spends nothing. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
 2. **Asking.** `amail expect --list --node <node>` (MCP `amail_tickets` with `node`) shows the answer, each endorsement with the `address` to send to, `<minter>@<node>`. A plain `send` to another node runs the same lookup when one is configured and reports `ticket_available`, or `ticket_lookup` with the reason.
 3. **Spending.** `send --ticket <id> --to <minter>@<node>` spools the request to `outbox/<node>/` with its `ticket:` header. `--to` is required, since the endorsement is not on the asker's bus, and so is the asker's owner's yes, as on one machine. The asker's a-mail cannot check the ticket; the minter's `claim` does.
 4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin says the transport authenticated the sending node (`gateway:<node>` or `ssh:<node>`; [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#origin-labels-and-what-they-prove)), its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included. The reply goes to the sender only, through the outbox, and carries no ticket.
@@ -93,7 +110,7 @@ Each code works once, with one request, so a code that shows up in a transcript 
 
 ## Claiming
 
-`claim` writes the endorsement table and moves mail under `~/.a-mail/`, so a harness that sandboxes shell commands has to run it outside the sandbox, or let the sandbox write there (Claude Code: `sandbox.filesystem.allowWrite`, which `install.sh --sandbox-write` sets). A refused write exits `3` and names the sandbox.
+`claim` writes the endorsement table and moves mail under `~/.a-mail/`, so a harness that sandboxes shell commands has to run it outside the sandbox, or let the sandbox write there (Claude Code: `sandbox.filesystem.allowWrite`; Codex: `sandbox_workspace_write.writable_roots`; `install.sh --sandbox-write` sets both). A refused write exits `3` and names the sandbox.
 
 Only the minting session claims. An address names a project and a UI, and every later session there derives the same one, so an address alone would hand one session's endorsements to the next. Each endorsement is therefore **branded** at mint with the session that minted it: the harness process that both the session's MCP server and its shell commands run under, by process ID and start time. `AMAIL_SESSION_ID` sets the brand where the process list is not available. `claim` and `extend` act only on endorsements with the caller's address and brand. Where neither the endorsement nor the caller has a brand, the address alone decides, because it is the only identity left; on Windows no session has a process brand, so there the address decides unless `AMAIL_SESSION_ID` is set.
 
@@ -101,7 +118,7 @@ A caller with no brand of its own is an unknown session, not a new one: a sandbo
 
 **Endorsements left behind.** A session's mail check (`amail check`, `amail_check`) and its `claim` with no IDs both look for these, so the owner hears about them on the first `/a-mail`. When either finds open endorsements at its address that another session minted, and that session's process is known to be gone, it revokes them and lists them as `inherited`. Stale does not show that a session has ended (work longer than `stale_after` leaves a running session's endorsement stale), so where the minting process cannot be checked (a brand set by `AMAIL_SESSION_ID`, an unbranded endorsement, or a caller that cannot read the process list) the check lists the endorsement as `unconfirmed` and leaves it; the owner revokes it if it is unwanted. A `claim` that holds no open endorsement of its own then exits `9`; one that does keeps waiting and lists them with the result it ends on. The minter's agent tells the owner and asks whether to mint them again in this session. Endorsements of a session still running are left alone. `--revoke-all` and `pending` cover only the calling session's own.
 
-The minter runs `amail claim --timeout 7200 --json` as a background task (MCP `amail_claim` waits at most 45 seconds). With no IDs it covers every open endorsement this session minted and reads that list again on each poll, so one wait started after the first mint also covers later ones. Naming IDs (`amail claim <id> [<id> ...]`) limits it to those. Each poll refreshes the heartbeat of each endorsement it covers and reads the minter's inbox for requests whose `ticket` names one, oldest first. The first that passes every check is claimed: one ticket burns and the message moves to `processing/`, under one lock, so two claims never spend one ticket.
+The minter runs `amail claim --timeout 7200 --json` as a background task (MCP `amail_claim` waits at most 45 seconds). With no IDs it covers every open endorsement this session minted and reads that list again on each poll, so one wait started after the first mint also covers later ones. Naming IDs (`amail claim <id> [<id> ...]`) limits it to those. Each poll refreshes the heartbeat of each endorsement it covers and reads the minter's inbox for requests whose `ticket` names one, and for [requests sent without a ticket](#requests-sent-without-a-ticket) that one covers, oldest first. The first that passes every check is claimed: one ticket burns and the message moves to `processing/`, under one lock, so two claims never spend one ticket.
 
 The claim is recorded before the message moves. After a crash between the two, the message is still in the inbox with its claim recorded, and the next `claim` finishes the move without burning another ticket, even when that claim used the last one.
 
@@ -118,7 +135,7 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 
 | Exit | Event |
 | :--- | :--- |
-| `0` | `claimed`: the request, with its frontmatter and untrusted body |
+| `0` | `claimed`: the request, with its frontmatter and untrusted body; `untagged` when it came without a ticket |
 | `4` | `expiring`: an open endorsement entered its warning window; reported once per expiry |
 | `9` | `inherited`: endorsements an ended session at this address left behind were revoked; the result lists them |
 | `5` | `timeout`: nothing arrived |
@@ -170,6 +187,7 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | A spend code from another node is bound to its ticket on arrival and never filed; only an authenticated origin (`gateway:<node>`, `ssh:<node>`) binds one | `amail receive` |
 | A request from another node is claimed only through `gateway:<node>` or `ssh:<node>`, from that node, for a spender naming that node or `any` | `amail claim` |
 | Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
+| A request sent without a ticket spends one only when sent after the mint, under an endorsement without spend codes; only an untagged claim is released, by its minter, and is not claimed again | `amail claim`, `amail claim --release` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
 | Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |

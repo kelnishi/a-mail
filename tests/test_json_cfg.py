@@ -144,5 +144,115 @@ class HookTests(unittest.TestCase):
         )
 
 
+
+CODEX_CONFIG = """model = "gpt-5"
+
+[hooks]
+[[hooks.SessionStart]]
+matcher = 'startup'
+
+[[hooks.SessionStart.hooks]]
+command = '/opt/tool hook'
+type = 'command'
+
+[mcp_servers.other]
+command = "other"
+"""
+
+
+class CodexConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "config.toml"
+        # Bytes, not write_text: Windows would turn each newline into CRLF.
+        self.path.write_bytes(CODEX_CONFIG.encode("utf-8"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_all(self, *extra):
+        amail_json_cfg.main(["set-codex", str(self.path), "--mcp-cmd", "/u/.a-mail/bin/amail",
+                             "--hook-cmd", "/u/.a-mail/bin/amail", "--sandbox-write", "/u/.a-mail", *extra])
+
+    def outline(self):
+        return amail_json_cfg._parse_toml(self.path.read_text(encoding="utf-8"), self.path)
+
+    def test_block_is_appended_once_and_removed_byte_for_byte(self):
+        self.set_all()
+        once = self.path.read_bytes()
+        self.set_all()
+        self.assertEqual(self.path.read_bytes(), once)
+        text = once.decode("utf-8")
+        self.assertTrue(text.startswith(CODEX_CONFIG))
+        self.assertIn('command = "/u/.a-mail/bin/amail hook-check codex --format codex"', text)
+        self.assertIn('writable_roots = ["/u/.a-mail"]', text)
+        self.assertIn('AMAIL_DEFAULT_AGENT = "codex"', text)
+        try:
+            import tomllib
+        except ImportError:
+            tomllib = None
+        if tomllib:
+            data = tomllib.loads(text)
+            self.assertEqual(sorted(data["mcp_servers"]), ["a-mail", "other"])
+            self.assertEqual(len(data["hooks"]["SessionStart"]), 2)
+            self.assertEqual(data["mcp_servers"]["a-mail"]["args"], ["mcp"])
+        self.assertTrue(Path(f"{self.path}.a-mail.bak").exists())
+        amail_json_cfg.main(["unset-codex", str(self.path)])
+        self.assertEqual(self.path.read_bytes(), CODEX_CONFIG.encode("utf-8"))
+
+    def test_a_crlf_file_gets_a_crlf_block_and_is_restored_byte_for_byte(self):
+        crlf = CODEX_CONFIG.replace("\n", "\r\n").encode("utf-8")
+        self.path.write_bytes(crlf)
+        self.set_all()
+        written = self.path.read_bytes()
+        self.assertTrue(written.startswith(crlf))
+        self.assertNotIn(b"\n", written.replace(b"\r\n", b""))
+        self.set_all()
+        self.assertEqual(self.path.read_bytes(), written)
+        amail_json_cfg.main(["unset-codex", str(self.path)])
+        self.assertEqual(self.path.read_bytes(), crlf)
+
+    def test_a_smaller_install_rewrites_the_block_with_only_its_parts(self):
+        self.set_all()
+        amail_json_cfg.main(["set-codex", str(self.path), "--hook-cmd", "/u/.a-mail/bin/amail"])
+        text = self.path.read_text(encoding="utf-8")
+        self.assertEqual(text.count(amail_json_cfg.CODEX_BLOCK_START), 1)
+        self.assertNotIn("mcp_servers.a-mail", text)
+        self.assertNotIn("writable_roots", text)
+        self.assertIn("hook-check codex", text)
+
+    def test_parts_the_user_set_outside_the_block_are_skipped(self):
+        self.path.write_bytes((CODEX_CONFIG + '\n[mcp_servers.a-mail]\ncommand = "mine"\n\n'
+                               "[sandbox_workspace_write]\nnetwork_access = true\n").encode("utf-8"))
+        self.set_all()
+        text = self.path.read_text(encoding="utf-8")
+        self.assertEqual(text.count("[mcp_servers.a-mail]"), 1)
+        self.assertEqual(text.count("[sandbox_workspace_write]"), 1)
+        self.assertIn("hook-check codex", text)
+
+    def test_outline_finds_the_tables_without_tomllib(self):
+        found = amail_json_cfg._toml_outline(
+            "sandbox_workspace_write.network_access = true\n[mcp_servers.\"a-mail\"]\ncommand = 'x'\n"
+        )
+        self.assertIn("sandbox_workspace_write", found)
+        self.assertIn("a-mail", found["mcp_servers"])
+        self.assertEqual(amail_json_cfg._toml_outline(CODEX_CONFIG), {})
+
+    def test_windows_paths_are_quoted_and_the_script_follows_the_interpreter(self):
+        amail_json_cfg.main(["set-codex", str(self.path), "--mcp-cmd", "C:/Python/python.exe",
+                             "--script", "C:/Users/Jane Doe/a-mail/bin/amail",
+                             "--hook-cmd", "C:/Users/Jane Doe/.a-mail/bin/amail"])
+        text = self.path.read_text(encoding="utf-8")
+        self.assertIn('args = ["C:/Users/Jane Doe/a-mail/bin/amail", "mcp"]', text)
+        self.assertIn('command = "\\"C:/Users/Jane Doe/.a-mail/bin/amail\\" hook-check codex --format codex"', text)
+
+    def test_unset_without_a_block_or_a_file_changes_nothing(self):
+        before = self.path.read_bytes()
+        amail_json_cfg.main(["unset-codex", str(self.path)])
+        self.assertEqual(self.path.read_bytes(), before)
+        amail_json_cfg.main(["unset-codex", str(Path(self.tmp.name) / "missing.toml")])
+        self.assertFalse((Path(self.tmp.name) / "missing.toml").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

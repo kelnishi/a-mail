@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Safe, permission-preserving JSON config merger for a-mail install/uninstall.
+"""Safe, permission-preserving config merger for a-mail install/uninstall: JSON files, and
+the a-mail block in Codex's TOML config.
 
 Guarantees:
 - Preserves existing file permissions (e.g. 0600 on ~/.claude.json); newly
@@ -19,7 +20,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional
 
 _CLAUDE_HOOK_RE = re.compile(r'amail(?:\.cmd)?["\']?\s+hook-check\s+claude\b')
 
@@ -101,8 +102,12 @@ def update_json_file(
     if existed:
         _create_one_time_backup(path, raw_bytes)
 
-    rendered = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".amail-tmp-", suffix=".json", dir=str(path.parent))
+    _atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"), orig_mode, ".json")
+    return True
+
+
+def _atomic_write(path: Path, rendered: bytes, orig_mode: int, suffix: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".amail-tmp-", suffix=suffix, dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         if hasattr(os, "fchmod"):
@@ -125,7 +130,151 @@ def update_json_file(
             pass
         raise
 
-    return True
+
+# Codex keeps its config in TOML, which the standard library reads (3.11+) but cannot write.
+# a-mail owns one block, between these markers at the end of the file, and rewrites or removes
+# only that block; everything else in the file is left byte for byte.
+CODEX_BLOCK_START = "# >>> a-mail (written by a-mail's install.sh; uninstall.sh removes this block)"
+CODEX_BLOCK_END = "# <<< a-mail"
+
+
+def _toml_str(value: str) -> str:
+    # A JSON string with ASCII escapes is a valid TOML basic string.
+    return json.dumps(value)
+
+
+def _split_codex_block(text: str) -> tuple[str, str]:
+    """Returns (the file without a-mail's block, the block's text or '')."""
+    start = text.find(CODEX_BLOCK_START)
+    if start < 0:
+        return text, ""
+    end = text.find(CODEX_BLOCK_END, start)
+    if end < 0:
+        raise SystemExit(f"a-mail's block in the Codex config has no end marker ({CODEX_BLOCK_END!r}); left unchanged")
+    end += len(CODEX_BLOCK_END)
+    nl = _newline(text)
+    before, after = text[:start].rstrip("\r\n"), text[end:].lstrip("\r\n")
+    rest = nl.join(part for part in (before, after) if part).rstrip("\r\n")
+    return (rest + nl) if rest else "", text[start:end]
+
+
+def _newline(text: str) -> str:
+    """The file's own line ending, so a-mail's block matches it (CRLF on a Windows-edited file)."""
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+_TOML_HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_TOML_TOP_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_\-]+)\s*[.=]")
+
+
+def _toml_outline(text: str) -> Dict[str, Any]:
+    """Without tomllib (Python < 3.11): the tables a-mail's block would collide with, found
+    from table headers and top-level dotted keys. Enough to skip what the user set; not a parser."""
+    found: Dict[str, Any] = {}
+    in_root = True
+    for line in text.splitlines():
+        m = _TOML_HEADER_RE.match(line)
+        if m:
+            in_root = False
+            parts = [s.strip().strip("\"'") for s in m.group(1).split(".")]
+            if parts[:2] == ["mcp_servers", "a-mail"]:
+                found.setdefault("mcp_servers", {})["a-mail"] = {}
+            if parts[0] == "sandbox_workspace_write":
+                found["sandbox_workspace_write"] = {}
+            continue
+        k = _TOML_TOP_KEY_RE.match(line)
+        if in_root and k:
+            if k.group(1) == "sandbox_workspace_write":
+                found["sandbox_workspace_write"] = {}
+            if k.group(1) == "mcp_servers" and re.match(r"^\s*mcp_servers\s*\.\s*[\"']?a-mail\b", line):
+                found.setdefault("mcp_servers", {})["a-mail"] = {}
+    return found
+
+
+def _parse_toml(text: str, path: Path) -> Dict[str, Any]:
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:  # Python < 3.11: checked by outline only; the backup keeps the original.
+        return _toml_outline(text)
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"{path} would not parse as TOML after a-mail's edit ({exc}); left unchanged")
+
+
+def codex_block(
+    outside: Dict[str, Any],
+    mcp_cmd: Optional[str],
+    script: Optional[str],
+    hook_cmd: Optional[str],
+    sandbox_dir: Optional[str],
+) -> tuple[str, List[str]]:
+    """The block's text, and what was skipped because the user configured it outside the block."""
+    skipped: List[str] = []
+    lines: List[str] = []
+    if mcp_cmd:
+        if "a-mail" in (outside.get("mcp_servers") or {}):
+            skipped.append("mcp_servers.a-mail is already set outside a-mail's block; left as it is")
+        else:
+            args = [script, "mcp"] if script else ["mcp"]
+            lines += [
+                "[mcp_servers.a-mail]",
+                f"command = {_toml_str(mcp_cmd)}",
+                "args = [" + ", ".join(_toml_str(a) for a in args) + "]",
+                "",
+                "[mcp_servers.a-mail.env]",
+                'AMAIL_DEFAULT_AGENT = "codex"',
+                "",
+            ]
+    if hook_cmd:
+        lines += [
+            "[[hooks.SessionStart]]",
+            "matcher = \"startup|resume|clear\"",
+            "",
+            "[[hooks.SessionStart.hooks]]",
+            'type = "command"',
+            f"command = {_toml_str(_format_hook_cmd(hook_cmd, 'hook-check', 'codex', '--format', 'codex'))}",
+            "timeout = 10",
+            "",
+        ]
+    if sandbox_dir:
+        if "sandbox_workspace_write" in outside:
+            skipped.append(
+                "[sandbox_workspace_write] is already set outside a-mail's block; add "
+                f"{_toml_str(sandbox_dir)} to its writable_roots yourself"
+            )
+        else:
+            lines += ["[sandbox_workspace_write]", f"writable_roots = [{_toml_str(sandbox_dir)}]", ""]
+    if not lines:
+        return "", skipped
+    return "\n".join([CODEX_BLOCK_START, *lines, CODEX_BLOCK_END]), skipped
+
+
+def update_codex_config(path: Path, make_block: Callable[[Dict[str, Any]], tuple[str, List[str]]]) -> tuple[bool, List[str]]:
+    """Replace a-mail's block in Codex's config.toml (an empty block removes it). Returns
+    (written, skipped)."""
+    existed = path.exists()
+    raw = path.read_bytes() if existed else b""
+    text = raw.decode("utf-8")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    rest, old_block = _split_codex_block(text)
+    outside = _parse_toml(rest, path)
+    block, skipped = make_block(outside)
+    nl = _newline(text)
+    block = block.replace("\n", nl)
+    if block == old_block:
+        return False, skipped
+    new_text = (rest + (nl if rest else "") + block + nl) if block else rest
+    _parse_toml(new_text, path)
+    if existed:
+        _create_one_time_backup(path, raw)
+        mode = stat.S_IMODE(path.stat().st_mode)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = 0o600
+    _atomic_write(path, new_text.encode("utf-8"), mode, ".toml")
+    return True, skipped
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,6 +320,16 @@ def main(argv: list[str] | None = None) -> int:
     p_usw = sub.add_parser("unset-claude-sandbox-write")
     p_usw.add_argument("path")
     p_usw.add_argument("dir")
+
+    p_codex = sub.add_parser("set-codex", help="Write a-mail's block in Codex's config.toml.")
+    p_codex.add_argument("path")
+    p_codex.add_argument("--mcp-cmd", help="Register the MCP server, started with this program.")
+    p_codex.add_argument("--script", help="As for set-mcp: the CLI script the MCP program runs, for Windows.")
+    p_codex.add_argument("--hook-cmd", help="Add the SessionStart hook, run with this amail launcher.")
+    p_codex.add_argument("--sandbox-write", metavar="DIR", help="Add DIR to sandbox_workspace_write.writable_roots.")
+
+    p_ucodex = sub.add_parser("unset-codex")
+    p_ucodex.add_argument("path")
 
     args = parser.parse_args(argv)
     target = Path(args.path).expanduser()
@@ -314,6 +473,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if update_json_file(target, mutate, create_if_missing=False):
             print(f"[removed] {args.dir} from sandbox.filesystem.allowWrite in {target}")
+        return 0
+
+    if args.action == "set-codex":
+        written, skipped = update_codex_config(
+            target,
+            lambda outside: codex_block(outside, args.mcp_cmd, args.script, args.hook_cmd, args.sandbox_write),
+        )
+        for note in skipped:
+            print(f"[skipped] {note}")
+        return 0
+
+    if args.action == "unset-codex":
+        if target.exists() and update_codex_config(target, lambda outside: ("", []))[0]:
+            print(f"[removed] a-mail block from {target}")
         return 0
 
     if args.action == "unset-mcp":
