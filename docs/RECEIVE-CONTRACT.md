@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when delivering a message from another node into a-mail. a-mail runs no transport of its own; any program that carries files between machines and keeps this contract can deliver mail.
+What an external transport or gateway forwarder can rely on when it carries a-mail between machines: delivering into a bus, draining a bus's outbox, negotiating which transport does that, and answering ticket lookups. a-mail runs no transport of its own. Any program that carries files between machines and keeps this contract can carry mail; [`transports/ssh/`](../transports/ssh/README.md) is a reference implementation that nothing starts.
 
 ## Invocation
 
@@ -13,6 +13,18 @@ amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expect
 - **Registered agent guard:** `receive` refuses messages whose destination `<harness>` (the part before any `.<model>`, `/<project>`, or `@<node>`) is not registered in `config.json` (`agents`), exiting `1` without creating `inbox/<harness>/`. Register harnesses with `amail agents add <harness>` (dots are not allowed in registered harness names) or pass `--allow-unregistered` to override.
 - **Origin (`--via` or `--local`, one required):** a transport passes `--via <label>` (1–120 printable chars, e.g. `gateway:mac-studio` or `guest:partner`), recorded in `state/origins.json` keyed by `id` before the message is written. `invoke` refuses any message with an origin, so mail from another machine never starts an agent. `--local` delivers with no origin, as local mail that `invoke` may run; it exists for a caller on this machine. The origin is required because a transport that forgot it would otherwise deliver mail `invoke` treats as local. The `.md` message file itself remains untouched byte-for-byte; `list --json`, `read`, `check`, `hook-check`, and MCP tools surface `via` automatically.
 - **Sender node guard (`--expected-from-node <node>`):** refuses a message whose `from` does not name `@<node>`. A transport that authenticates its peer passes the peer's node here, so a message cannot claim a sender on another machine.
+
+### Origin labels and what they prove
+
+A label is recorded as the message's origin and shown to the session that reads it. Two prefixes also say that the transport authenticated the sending node, and only mail with one of them can spend a ticket (`docs/ENDORSEMENTS.md`, Between nodes):
+
+| Label | What the transport verified | Spends a ticket |
+| :--- | :--- | :--- |
+| `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
+| `ssh:<node>` | The sender's SSH key is the one the receiving account's `authorized_keys` pins to `<node>` with a forced command | Yes |
+| anything else (`relay:…`, `guest:…`) | Whatever that transport states | No |
+
+A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node. A transport that cannot say what it verified uses another prefix.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 - `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
@@ -36,7 +48,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `subject` | No | No | Used for the sanitized filename slug |
 | `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
 | `ticket` | No | Refused with `--local` | The endorsement a request spends; the minter's `claim` checks it (`docs/ENDORSEMENTS.md`) |
-| `spend_code` | No | At most once | Never filed: the line is removed before the message is written. With a `ticket` and an origin `gateway:<node>`, the code is first bound to that ticket on this bus; a wrong code is dropped, and the request is then held at claim |
+| `spend_code` | No | At most once | Never filed: the line is removed before the message is written. With a `ticket` and an authenticated origin (`gateway:<node>` or `ssh:<node>`), the code is first bound to that ticket on this bus; a wrong code is dropped, and the request is then held at claim |
 | `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
 ### Address Patterns (lowercased before matching)
@@ -93,33 +105,85 @@ With `--via <label>`, a new delivery writes a sidecar entry under `state/origins
 
 ## Outbox Contract (Sender Side)
 
-External gateway forwarders reading outbound mail from `~/.a-mail/outbox/<node>/` can rely on:
+A transport drains `~/.a-mail/outbox/<node>/` only while it holds the transport lease ([Gateway negotiation](#gateway-negotiation-the-transport-lease)), and passes its token as `--lease <token>` on each call below. Without `--lease` the calls behave the same, for a transport that predates the lease.
 
 1. **Enumerating pending outbox messages:**
    ```text
-   amail list --state outbox --json
+   amail list --state outbox --lease <token> --json
    ```
    Each JSON row includes `id`, `target_node` (destination `@<node>`), `path` (exact `.md` path), `size` (bytes), `from`, `to`, `subject`, `created_at`, `state`, and `via`.
 2. **Marking successful delivery:**
    ```text
-   amail move <id> archive --status forwarded
+   amail move <id> archive --status forwarded --lease <token>
    ```
 3. **Marking permanent failure (undeliverable):**
    ```text
-   amail move <id> archive --status undeliverable --reason "<clear reason>"
+   amail move <id> archive --status undeliverable --reason "<clear reason>" --lease <token>
    ```
    - Moves the message to `archive/YYYY-MM/` with `status: undeliverable` and `undeliverable_reason: "<reason>"` in frontmatter.
    - Records an unacknowledged notice in `state/undeliverable.json` so the original sender sees it on their next `amail hook-check <sender>` (non-destructive peek) and `amail check <sender>` / `amail_check` (surfaces once and marks acknowledged).
 
    A move to the archive removes a `spend_code` line from the sender's copy, whatever its status.
-4. **Answering a ticket lookup (optional).** A transport that lets a session ask another node for tickets provides a command and sets it on each node:
-   ```text
-   amail config set transport.ticket_lookup '["<program>", "<arg>", ...]'
-   ```
-   a-mail runs it as `<command...> <node> --for <address>` with no shell, waits 8 seconds at most, and reads `{"node", "endorsements", "reason"}` from stdout. On the answering node the transport runs `amail endorse --list --for <address>@<authenticated node> --json` and passes on, for each row with `status: live`, its `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. `docs/ENDORSEMENTS.md` (Between nodes) has the whole flow.
+4. **Answering a ticket lookup (optional).** A transport that lets a session ask another node for tickets offers a command when it takes the lease (`transport take --lookup '["<program>", "<arg>", ...]'`), so the command in force always belongs to the transport carrying the mail. a-mail runs it as `<command...> <node> --for <address>` with no shell, waits 8 seconds at most, and reads `{"node", "endorsements", "reason"}` from stdout. On the answering node the transport runs `amail endorse --list --for <address>@<authenticated node> --json` and passes on, for each row with `status: live`, its `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. `docs/ENDORSEMENTS.md` (Between nodes) has the whole flow.
+
+## Gateway negotiation: the transport lease
+
+Two transports draining one outbox race to send and archive the same file, and two ticket lookups answer for different carriers. The bus therefore records which transport is in charge: one at a time holds the **transport lease** (`state/transport.json`) and keeps it with a heartbeat, and a-mail decides who yields. The lease covers draining the outbox and answering ticket lookups. It does not cover receiving: any transport may deliver with `receive`, and a message already on the bus is dropped by its `id`.
+
+### Verbs
+
+| Verb | Success (exit 0) | Refusal |
+| :--- | :--- | :--- |
+| `amail transport take --name <t> [--lookup '<argv JSON>'] [--ttl <s>] --json` | `{"granted": true, "name", "token", "epoch", "renew_every", "order", "holder"}` | exit `10`: `{"granted": false, "name", "order", "holder"}`, with no token |
+| `amail transport release --token <tok> --json` | `{"released": true, "name", "epoch"}` | exit `0`: `{"released": false, "reason"}` when the token is not current |
+| `amail transport status --json` | `{"holder", "order", "ticket_lookup": {"source", "argv"}, "history"}` | — |
+
+`holder` is `{"name", "epoch", "since", "heartbeat_at", "expires_at", "ttl", "lookup", "fresh"}`, or `null` in `status` when no transport has held the lease.
+
+- **Taking and renewing.** A take by the holder's own name renews the lease and keeps its token and epoch, so a restarted transport carries on; `--lookup` replaces the stored lookup when given. A refused take writes nothing, so a lower-ranked transport may repeat it at every interval.
+- **TTL.** `--ttl` is 15 to 1800 seconds (default 90). Renew every `renew_every` seconds (a third of the TTL, at least 5). Fencing, not the TTL, keeps delivery correct; the TTL sets how long mail waits after a holder stops without releasing.
+- **Heartbeat.** A `list` or `move` with the current token counts as a renewal, so a busy transport renews as it works.
+- **Release** at the point the owner turns the transport off, not at every restart: a release hands the bus to the next transport at once, and a holder that stays down lapses after its TTL anyway.
+
+### Who holds it
+
+| Situation | Outcome |
+| :--- | :--- |
+| No holder, or the holder's heartbeat is older than its TTL | Any take is granted, with a new epoch and token |
+| The owner's `transport.order` ranks the taker above the holder | The taker pre-empts; the old holder's token stops working |
+| Otherwise | The holder keeps the lease; the take gets exit `10` |
+
+Names absent from `transport.order` rank after every name in it, in no order among themselves. The reference transport's name, `ssh`, ranks after every other name unless the order lists it.
+
+### Fencing
+
+`list` and `move` with `--lease <token>` refuse a token that is not the current holder's with exit `10`, and only for that reason. With `--json` the refusal prints `{"error": "lease", "reason", "holder", "expires_at", "epoch"}` on stdout, so the transport can say which transport carries the mail and until when. A transport that loses the lease in the middle of a send therefore cannot archive what the new holder carries; at worst a message is sent twice and dropped by `id` at the receiver.
+
+The token fences; it is not a secret, and the lease is not a permission. Every session on the machine can read `state/transport.json`. a-mail prints the token only in `take`'s JSON, and a transport keeps it in memory and out of its logs.
+
+### A transport's life cycle
+
+1. At start, and when the owner turns it on, `transport take --name <t> --lookup '<its lookup argv>' --ttl <s> --json`.
+2. While it holds the lease: drain the outbox with `--lease <token>` on `list` and `move`, and renew on a timer.
+3. On exit `10` from `take`, `list` or `move`: drop the token and stop draining. Keep receiving and keep answering other nodes' ticket lookups. Try `take` again at each renewal interval, so the transport resumes when the holder lapses or the order changes.
+4. When the owner turns it off: `transport release --token <token>`.
+
+## Configuration
+
+The keys a transport and its owner set. `amail config get <key> --json` prints `{"key", "value", "default", "source", "type", "description"}`, with `value` `null` when unset; `amail config reset <key>` clears one.
+
+| Setting | Set by | Meaning |
+| :--- | :--- | :--- |
+| `amail node set <node>` | the owner, or a transport that names machines (once) | This machine's name in addresses. `any` is refused: in a spender it means every node |
+| `transport.order` | the owner | JSON array of transport names, highest first (`'["izakaya", "ssh"]'`) |
+| `transport.ticket_lookup` | the owner, rarely | JSON argument array; overrides the holder's lookup. Without it, the fresh holder's `--lookup` is used, and a lapsed holder's never is |
+| `--lease`, `--lookup`, `--ttl` | the transport, per call | As above; a transport writes no config to negotiate |
+
+A transport gates on `amail --version` (`amail X.Y.Z`): the lease, `--lease`, ticket lookups and `ssh:` origins need 0.9.0 or later.
 
 ## Remaining Planned Work
 
 | # | Item | Status |
 | :--- | :--- | :--- |
 | 8 | Persistent ID index under `state/` so `receive` avoids full-bus scans at high volume | Later |
+| 9 | A lease scoped to destination nodes (`transport take --nodes …`), so one transport carries the fleet's members and another the nodes outside it | Later |

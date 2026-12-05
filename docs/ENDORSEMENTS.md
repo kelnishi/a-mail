@@ -73,10 +73,10 @@ A plain `send` (no `--ticket`) that a live endorsement would have covered says s
 
 A session on another node cannot read the minter's bus, so a transport carries both the question and the request. a-mail ships no transport; it defines the hook a transport provides.
 
-1. **Lookup.** `transport.ticket_lookup` names the transport's command as a JSON argument array: `amail config set transport.ticket_lookup '["<program>", "<arg>", ...]'` (`config reset` clears it). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
+1. **Lookup.** The transport holding the lease offers its command when it takes the lease, and the owner can override it with `transport.ticket_lookup`, a JSON argument array ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#configuration)). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
 2. **Asking.** `amail expect --list --node <node>` (MCP `amail_tickets` with `node`) shows the answer, each endorsement with the `address` to send to, `<minter>@<node>`. A plain `send` to another node runs the same lookup when one is configured and reports `ticket_available`, or `ticket_lookup` with the reason.
 3. **Spending.** `send --ticket <id> --to <minter>@<node>` spools the request to `outbox/<node>/` with its `ticket:` header. `--to` is required, since the endorsement is not on the asker's bus, and so is the asker's owner's yes, as on one machine. The asker's a-mail cannot check the ticket; the minter's `claim` does.
-4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin is `gateway:<node>`, its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included. The reply goes to the sender only, through the outbox, and carries no ticket.
+4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin says the transport authenticated the sending node (`gateway:<node>` or `ssh:<node>`; [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#origin-labels-and-what-they-prove)), its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included. The reply goes to the sender only, through the outbox, and carries no ticket.
 
 Spend codes travel with the request. `send --spend-code` writes `spend_code:` into the spooled file; the minter's `receive` binds the code to the ticket and removes the line before filing; and the sender's copy loses it on any move to the archive, delivered or not. A wrong code is dropped, and the claim holds the request. An undelivered request leaves its code unspent.
 
@@ -107,7 +107,7 @@ The claim is recorded before the message moves. After a crash between the two, t
 
 A ticketed request is **held**, left in the inbox for the usual approval, when:
 
-- it has a recorded origin other than `gateway:<node>`, such as a relay or a guest pass;
+- it has a recorded origin other than `gateway:<node>` or `ssh:<node>`, such as a relay or a guest pass;
 - its `from` names a node other than the one the transport delivered it from, or names another node with no transport at all;
 - its `from` does not match the spender;
 - its `to` does not reach the minter;
@@ -164,8 +164,8 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; a valid unused spend code where required (checked on this machine; for a minter on another node, at its `receive` and `claim`) | `amail send --ticket` |
-| A spend code from another node is bound to its ticket on arrival and never filed; only a `gateway:<node>` origin binds one | `amail receive` |
-| A request from another node is claimed only through `gateway:<node>`, from that node, for a spender naming that node or `any` | `amail claim` |
+| A spend code from another node is bound to its ticket on arrival and never filed; only an authenticated origin (`gateway:<node>`, `ssh:<node>`) binds one | `amail receive` |
+| A request from another node is claimed only through `gateway:<node>` or `ssh:<node>`, from that node, for a spender naming that node or `any` | `amail claim` |
 | Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |

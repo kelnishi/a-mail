@@ -1750,7 +1750,7 @@ print(json.dumps(answer))
         claimed_any = json.loads(self._claim(anywhere["id"], "--json").stdout)
         self.assertEqual(claimed_any["message"]["frontmatter"]["id"], by_any["id"])
         reasons = {h["subject"]: h["reason"] for h in claimed_any["held"]}
-        self.assertIn("only mail a fleet transport delivered", reasons["Guest"])
+        self.assertIn("only mail a transport delivered from a node it authenticated", reasons["Guest"])
         self.assertIn("does not name 'elsewhere'", reasons["Crossed"])
         self.assertIn("no transport delivered it", reasons["Forged"])
 
@@ -1783,6 +1783,68 @@ print(json.dumps(answer))
         line = next(ln for ln in text.split("\n") if ln.startswith("spend_code:"))
         Path(doubled["path"]).write_text(text.replace(line, line + "\n" + line, 1), encoding="utf-8")
         self.assertNotEqual(deliver(doubled["path"], expect_ok=False).returncode, 0)
+
+    def test_transport_lease_ranks_fences_and_yields(self) -> None:
+        self.run_amail("init")
+
+        def take(name: str, *extra: str, expect: int = 0) -> dict:
+            out = self.run_amail("transport", "take", "--name", name, *extra, "--json", expect_ok=False)
+            self.assertEqual(out.returncode, expect, out.stderr)
+            return json.loads(out.stdout)
+
+        lookup = json.dumps([sys.executable, "/x/lookup", "tickets"])
+        first = take("alpha", "--lookup", lookup)
+        self.assertTrue(first["granted"])
+        self.assertEqual(take("alpha")["token"], first["token"])  # same name renews with the same token
+        # No order: the holder keeps it, and a refused take writes nothing.
+        state = self.home / "state" / "transport.json"
+        before = state.read_text(encoding="utf-8")
+        refused = take("beta", expect=10)
+        self.assertEqual((refused["granted"], refused["holder"]["name"]), (False, "alpha"))
+        self.assertNotIn("token", refused)
+        self.assertEqual(state.read_text(encoding="utf-8"), before)
+        # The holder's lookup is used while the owner sets none.
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertEqual(status["ticket_lookup"], {"source": "lease:alpha", "argv": json.loads(lookup)})
+        self.assertNotIn(first["token"], self.run_amail("transport", "status").stdout)
+
+        # The reference transport ranks below any other name, so another transport takes over...
+        self.run_amail("transport", "release", "--token", first["token"])
+        take("ssh")
+        izakaya = take("izakaya", "--ttl", "1800", "--lookup", lookup)
+        self.assertTrue(izakaya["granted"])
+        self.assertEqual(izakaya["epoch"], 3)
+        self.assertEqual(take("ssh", expect=10)["holder"]["name"], "izakaya")
+        # ...unless the owner's order says otherwise.
+        self.run_amail("config", "set", "transport.order", '["ssh", "izakaya"]')
+        back = take("ssh")
+        self.assertTrue(back["granted"])
+        self.assertIn("names a transport twice", self.run_amail(
+            "config", "set", "transport.order", '["a", "a"]', expect_ok=False).stderr)
+
+        # Fencing: the replaced token is refused on list and move, with the holder in the JSON.
+        lost = self.run_amail("list", "--state", "outbox", "--lease", izakaya["token"], "--json", expect_ok=False)
+        self.assertEqual(lost.returncode, 10)
+        self.assertEqual(json.loads(lost.stdout)["holder"], "ssh")
+        self.assertIn("expires_at", json.loads(lost.stdout))
+        moved = self.run_amail("move", "nope", "archive", "--status", "forwarded", "--lease", izakaya["token"], expect_ok=False)
+        self.assertEqual(moved.returncode, 10)
+        self.run_amail("list", "--state", "outbox", "--lease", back["token"], "--json")
+
+        # A current token on list counts as a heartbeat; a lapsed lease is taken by anyone, and its
+        # lookup stops being used the moment it lapses.
+        table = json.loads(state.read_text(encoding="utf-8"))
+        table["holder"]["heartbeat_ts"] -= 10_000
+        state.write_text(json.dumps(table), encoding="utf-8")
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertFalse(status["holder"]["fresh"])
+        self.assertEqual(status["ticket_lookup"]["source"], None)
+        self.assertEqual(self.run_amail("list", "--state", "outbox", "--lease", back["token"], expect_ok=False).returncode, 10)
+        self.assertTrue(take("izakaya")["granted"])
+        # The owner's own lookup wins over the holder's.
+        self.run_amail("config", "set", "transport.ticket_lookup", '["/owner/lookup"]')
+        self.assertEqual(json.loads(self.run_amail("transport", "status", "--json").stdout)["ticket_lookup"]["source"], "config")
+        self.assertIn("15 to 1800", self.run_amail("transport", "take", "--name", "x", "--ttl", "5", expect_ok=False).stderr)
 
     def test_bare_scope_takes_the_callers_harness_everywhere(self) -> None:
         self.run_amail("init")

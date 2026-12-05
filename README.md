@@ -461,7 +461,9 @@ Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g.
    ```bash
    ~/.a-mail/bin/amail move <id> archive --status forwarded
    ```
-5. Optionally, the transport answers ticket lookups, so a session can spend a ticket another node's session minted. It sets its command with `amail config set transport.ticket_lookup '<argv as JSON>'`; [`docs/ENDORSEMENTS.md`](docs/ENDORSEMENTS.md#between-nodes) has the flow.
+5. Optionally, the transport answers ticket lookups, so a session can spend a ticket another node's session minted ([`docs/ENDORSEMENTS.md`](docs/ENDORSEMENTS.md#between-nodes)).
+
+One transport at a time carries a bus's outbox: it takes the transport lease (`amail transport take`), passes the lease token on `list` and `move`, and yields when the owner's `transport.order` ranks another above it. The contract has the negotiation and the settings. [`transports/ssh/`](transports/ssh/README.md) is a reference implementation over SSH; nothing installs or starts it.
 
 ### Running Tests
 

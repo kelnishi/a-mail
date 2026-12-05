@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Reference transport for a-mail: carries mail between machines over SSH.
+
+It shows how a transport uses a-mail's transport protocol (docs/RECEIVE-CONTRACT.md): it takes
+the transport lease, drains the outbox with the lease token, delivers through `amail receive`
+on the other machine, archives the sender's copy, and answers ticket lookups. Nothing starts it:
+an owner who wants it sets up the peers, the keys and a schedule (README.md beside this file).
+
+The receiving machine decides who a sender is. Each peer's key line in its authorized_keys runs
+this script as a forced command that names the peer:
+
+    command="<python> <path>/amail-ssh-transport serve --peer mac",restrict ssh-ed25519 AAAA... mac
+
+so a sender can deliver only as the node its key is pinned to, and can ask for nothing but a
+delivery or a ticket lookup.
+
+Commands:
+    forward [--watch] [--interval S] [--ttl S]   take the lease and drain the outbox to the peers
+    serve --peer <node>                          the forced command on the receiving machine
+    tickets <node> --for <address>               the ticket lookup command (transport.ticket_lookup)
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+NAME = "ssh"
+NODE_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,62}[a-z0-9])?$")
+ADDRESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})?$")
+ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}$")
+LOOKUP_FIELDS = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code")
+GIVE_UP_AFTER_S = 3600
+MAX_MESSAGE_BYTES = 64 * 1024
+
+
+class Refused(Exception):
+    pass
+
+
+def amail_home() -> Path:
+    return Path(os.environ.get("AMAIL_HOME") or Path.home() / ".a-mail").expanduser()
+
+
+def amail_argv() -> List[str]:
+    """How to start amail: AMAIL_BIN, else the checkout this script sits in, else the install."""
+    explicit = os.environ.get("AMAIL_BIN")
+    if explicit:
+        return [sys.executable, explicit]
+    beside = Path(__file__).resolve().parents[2] / "bin" / "amail"
+    if beside.is_file():
+        return [sys.executable, str(beside)]
+    return [sys.executable, str(amail_home() / "bin" / "amail")]
+
+
+def amail(*args: str, stdin: Optional[bytes] = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONUTF8="1")
+    return subprocess.run(
+        [*amail_argv(), *args], input=stdin, capture_output=True, env=env, check=False,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+    )
+
+
+def load_settings() -> Dict[str, Any]:
+    """~/.a-mail/transports/ssh.json: {"peers": {"<node>": "<ssh destination>"}, "ssh_command": [...]}"""
+    path = amail_home() / "transports" / "ssh.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Refused(f"No settings at {path}; README.md says what goes there.")
+    except ValueError as exc:
+        raise Refused(f"{path} is not JSON: {exc}")
+    peers = data.get("peers") if isinstance(data.get("peers"), dict) else {}
+    for node, dest in peers.items():
+        if not NODE_RE.match(str(node)) or not isinstance(dest, str) or not dest or dest.startswith("-"):
+            raise Refused(f"{path}: peer {node!r} needs a node name and an SSH destination such as 'user@host'.")
+    ssh_command = data.get("ssh_command") or ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if not isinstance(ssh_command, list) or not all(isinstance(a, str) and a for a in ssh_command):
+        raise Refused(f"{path}: ssh_command must be a JSON array of strings.")
+    return {"peers": peers, "ssh_command": ssh_command}
+
+
+def run_ssh(settings: Dict[str, Any], node: str, remote: List[str], stdin: Optional[bytes],
+            timeout: float) -> subprocess.CompletedProcess:
+    dest = settings["peers"][node]
+    return subprocess.run(
+        [*settings["ssh_command"], dest, *remote], input=stdin, capture_output=True, timeout=timeout, check=False,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+    )
+
+
+# --- forward: the sending side --------------------------------------------------------------------
+
+def take_lease(ttl: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    lookup = json.dumps([sys.executable, str(Path(__file__).resolve()), "tickets"])
+    out = amail("transport", "take", "--name", NAME, "--lookup", lookup, "--ttl", str(ttl), "--json")
+    result = json.loads(out.stdout or "{}")
+    if out.returncode == 0:
+        return result, result
+    if out.returncode == 10:
+        return None, result
+    raise Refused(f"amail transport take failed: {out.stderr.decode(errors='replace').strip()}")
+
+
+def _age_s(created_at: str) -> float:
+    try:
+        created = datetime.datetime.fromisoformat(created_at)
+    except (TypeError, ValueError):
+        return 0.0
+    if created.tzinfo is None:
+        created = created.astimezone()
+    return (datetime.datetime.now(datetime.timezone.utc) - created).total_seconds()
+
+
+def archive(msg_id: str, token: str, status: str, reason: Optional[str] = None) -> bool:
+    """False when the lease was lost: the caller stops."""
+    args = ["move", msg_id, "archive", "--status", status, "--lease", token, "--json"]
+    if reason:
+        args += ["--reason", reason[:500]]
+    out = amail(*args)
+    if out.returncode == 10:
+        return False
+    if out.returncode != 0:
+        print(f"amail-ssh: could not archive {msg_id}: {out.stderr.decode(errors='replace').strip()}", file=sys.stderr)
+    return True
+
+
+def drain(settings: Dict[str, Any], token: str) -> Dict[str, Any]:
+    """Send each outbox message once. Returns counts, and lost=True when the lease went elsewhere."""
+    counts = {"forwarded": 0, "undeliverable": 0, "waiting": 0, "lost": False}
+    out = amail("list", "--state", "outbox", "--lease", token, "--json")
+    if out.returncode == 10:
+        counts["lost"] = True
+        return counts
+    if out.returncode != 0:
+        raise Refused(f"amail list failed: {out.stderr.decode(errors='replace').strip()}")
+    rows = json.loads(out.stdout or "[]")
+    rows = rows.get("messages", []) if isinstance(rows, dict) else rows
+    for row in rows:
+        msg_id, node, path = str(row.get("id") or ""), str(row.get("target_node") or ""), row.get("path")
+        if not msg_id or not path:
+            continue
+        if node not in settings["peers"]:
+            if not archive(msg_id, token, "undeliverable", f"no SSH peer named {node!r} in transports/ssh.json"):
+                counts["lost"] = True
+                return counts
+            counts["undeliverable"] += 1
+            continue
+        data = Path(path).read_bytes()
+        try:
+            sent = run_ssh(settings, node, ["deliver"], data, timeout=60)
+            code, why = sent.returncode, (sent.stderr or b"").decode(errors="replace").strip()
+        except subprocess.TimeoutExpired:
+            code, why = 3, "the peer did not answer within 60 s"
+        if code == 0:
+            status, reason = "forwarded", None
+        elif code in (1, 2, 4):
+            status, reason = "undeliverable", why or f"{node} refused it (exit {code})"
+        elif _age_s(str(row.get("created_at") or "")) > GIVE_UP_AFTER_S:
+            status, reason = "undeliverable", f"{node} could not be reached for an hour: {why or f'exit {code}'}"
+        else:
+            counts["waiting"] += 1
+            continue
+        if not archive(msg_id, token, status, reason):
+            counts["lost"] = True
+            return counts
+        counts[status] += 1
+    return counts
+
+
+def cmd_forward(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    last_take = 0.0
+    token: Optional[str] = None
+    renew_every = max(5, args.ttl // 3)
+    while True:
+        now = time.monotonic()
+        if token is None or now - last_take >= renew_every:
+            held, result = take_lease(args.ttl)
+            last_take = now
+            token = held["token"] if held else None
+            if token is None and not args.watch:
+                holder = result.get("holder") or {}
+                print(f"amail-ssh: yielded; {holder.get('name')} holds the lease until {holder.get('expires_at')}.")
+                return 0
+        if token is not None:
+            counts = drain(settings, token)
+            if counts.pop("lost"):
+                token = None
+                if not args.watch:
+                    print("amail-ssh: yielded; another transport took the lease.")
+                    return 0
+            elif not args.watch:
+                print(json.dumps(counts))
+                return 0
+        time.sleep(args.interval)
+
+
+# --- serve: the receiving side, run as a forced command -------------------------------------------
+
+def local_node() -> str:
+    out = amail("node", "--json")
+    return str(json.loads(out.stdout or "{}").get("node") or "")
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    peer = args.peer.strip().lower()
+    if not NODE_RE.match(peer) or peer == "any":
+        print(f"amail-ssh: invalid --peer {args.peer!r}", file=sys.stderr)
+        return 2
+    words = os.environ.get("SSH_ORIGINAL_COMMAND", "").split()
+    if words == ["deliver"]:
+        data = sys.stdin.buffer.read(MAX_MESSAGE_BYTES + 1)
+        out = amail("receive", "--file", "-", "--via", f"ssh:{peer}", "--expected-from-node", peer, "--json", stdin=data)
+        sys.stdout.buffer.write(out.stdout)
+        sys.stderr.buffer.write(out.stderr)
+        return out.returncode
+    if len(words) == 3 and words[:2] == ["tickets", "--for"]:
+        address = words[2].lower()
+        if not ADDRESS_RE.match(address):
+            print("amail-ssh: refused: an address is '<agent>[/<scope>]', without a node", file=sys.stderr)
+            return 2
+        out = amail("endorse", "--list", "--for", f"{address}@{peer}", "--json")
+        answer: Dict[str, Any] = {"node": local_node(), "endorsements": []}
+        if out.returncode == 0:
+            for row in json.loads(out.stdout or "{}").get("endorsements", [])[:20]:
+                if row.get("status") == "live" and ENDORSEMENT_ID_RE.match(str(row.get("id") or "")) and "@" not in str(row.get("minter") or ""):
+                    answer["endorsements"].append({k: row.get(k) for k in LOOKUP_FIELDS})
+        if not answer["endorsements"]:
+            answer["reason"] = f"{answer['node']} lists no ticket for {address}@{peer}"
+        print(json.dumps(answer))
+        return 0
+    print("amail-ssh: refused: this key may only deliver mail or ask for tickets", file=sys.stderr)
+    return 2
+
+
+# --- tickets: the lookup command ------------------------------------------------------------------
+
+def cmd_tickets(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    node = args.node.strip().lower()
+    if node not in settings["peers"]:
+        print(f"no SSH peer named {node!r}")
+        return 1
+    try:
+        out = run_ssh(settings, node, ["tickets", "--for", args.address], None, timeout=6)
+    except subprocess.TimeoutExpired:
+        print(f"{node} did not answer")
+        return 1
+    sys.stdout.write(out.stdout.decode(errors="replace"))
+    return out.returncode
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="amail-ssh-transport", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_fwd = sub.add_parser("forward", help="Take the lease and send the outbox to the peers.")
+    p_fwd.add_argument("--watch", action="store_true", help="Keep running: renew the lease and drain every --interval.")
+    p_fwd.add_argument("--interval", type=float, default=5.0, help="Seconds between drains with --watch (default 5).")
+    p_fwd.add_argument("--ttl", type=int, default=90, help="Lease ttl in seconds (default 90).")
+    p_fwd.set_defaults(func=cmd_forward)
+    p_srv = sub.add_parser("serve", help="Forced command for a peer's key on the receiving machine.")
+    p_srv.add_argument("--peer", required=True, help="The node this key belongs to.")
+    p_srv.set_defaults(func=cmd_serve)
+    p_tix = sub.add_parser("tickets", help="Ask a peer which tickets an address may spend there.")
+    p_tix.add_argument("node")
+    p_tix.add_argument("--for", dest="address", required=True)
+    p_tix.set_defaults(func=cmd_tickets)
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Refused as exc:
+        print(f"amail-ssh: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

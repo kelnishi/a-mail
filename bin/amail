@@ -271,6 +271,13 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         False,
         "Ask for confirmation before sending local a-mail (false = send immediately on user request; cross-node/guest always confirms).",
     ),
+    "transport.order": (
+        "transport",
+        "order",
+        "names",
+        None,
+        "The owner's ranking of transports for the lease, as a JSON array of names (e.g. [\"izakaya\", \"ssh\"]); an earlier name takes the lease from a later one.",
+    ),
     "transport.ticket_lookup": (
         "transport",
         "ticket_lookup",
@@ -419,6 +426,14 @@ class AmailTemporaryError(AmailError):
 
 class AmailTooLargeError(AmailError):
     """Message exceeds MAX_MESSAGE_BYTES (exit code 4 — do not retry)."""
+
+
+class AmailLeaseError(AmailError):
+    """Another transport holds the lease, or a fencing token was replaced (exit code 10 — stop draining)."""
+
+    def __init__(self, message: str, holder: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.holder = holder
 
 
 def get_amail_home(override: Optional[str] = None) -> Path:
@@ -1617,6 +1632,11 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    if getattr(args, "lease", None):
+        try:
+            check_transport_lease(home, args.lease)
+        except AmailLeaseError as exc:
+            return _lease_refusal(exc, args.json)
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     routing = load_routing_config(cfg)
@@ -2295,9 +2315,9 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         result["ticket"] = ticket_rec["id"]
     elif remote_ticket is not None:
         result["ticket"] = remote_ticket
-    elif is_remote and parent_claim is None and ticket_lookup_argv(cfg):
+    elif is_remote and parent_claim is None and ticket_lookup_argv(cfg, home):
         # A plain request to another node: ask that node whether a ticket would have covered it.
-        lookup = run_ticket_lookup(cfg, to_node, format_address(sender_agent, sender_scope))
+        lookup = run_ticket_lookup(cfg, to_node, format_address(sender_agent, sender_scope), home)
         local_recipient = format_address(to_agent, to_scope)
         available = []
         for row in lookup["endorsements"]:
@@ -5319,6 +5339,234 @@ def cmd_relays(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- The transport lease: state/transport.json ----------------------------------------------------
+#
+# One transport at a time drains a bus's outbox and answers its ticket lookups; two draining one
+# outbox race to send and archive the same file. The holder keeps the lease with a heartbeat. The
+# owner's `transport.order` ranks transports, and a higher one takes the lease from a lower one;
+# without an order the holder keeps it while fresh, and the reference transport ('ssh') ranks below
+# any other.
+# Each grant to a new holder changes the token, which `list --lease` and `move --lease` check, so a
+# transport that lost the lease in the middle of a send cannot archive what the new holder carries.
+# A refused take writes nothing, so a lower-ranked transport may retry it on every interval.
+# The token fences; it is not a secret, and the lease is not a permission. Receiving needs no lease.
+
+TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+TRANSPORT_LEASE_DEFAULT_TTL = 90
+TRANSPORT_LEASE_MIN_TTL = 15
+TRANSPORT_LEASE_MAX_TTL = 1800
+REFERENCE_TRANSPORT = "ssh"
+TRANSPORT_HISTORY_MAX = 20
+
+
+def validate_transport_name(name: Any, field: str = "transport") -> str:
+    cleaned = str(name or "").strip().lower()
+    if not TRANSPORT_NAME_RE.match(cleaned):
+        raise AmailError(f"Invalid {field} name {name!r}: lowercase letters, digits, '-' and '_', at most 32.")
+    return cleaned
+
+
+def parse_transport_names(raw: str, field: str) -> List[str]:
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise AmailError(f'{field} takes a JSON array of transport names, such as \'["izakaya", "ssh"]\'.') from exc
+    if not isinstance(value, list) or len(value) > 16:
+        raise AmailError(f"{field} takes a JSON array of at most 16 transport names.")
+    names = [validate_transport_name(v, field=field) for v in value]
+    if len(set(names)) != len(names):
+        raise AmailError(f"{field} names a transport twice.")
+    return names
+
+
+def _transport_path(home: Path) -> Path:
+    return home / "state" / "transport.json"
+
+
+def transport_order(cfg: Dict[str, Any]) -> List[str]:
+    sec = cfg.get("transport") if isinstance(cfg.get("transport"), dict) else {}
+    try:
+        return parse_transport_names(json.dumps(sec.get("order") or []), field="transport.order")
+    except AmailError:
+        return []
+
+
+def _transport_rank(name: str, order: List[str]) -> int:
+    if name in order:
+        return order.index(name)
+    return len(order) + 1 if name == REFERENCE_TRANSPORT else len(order)
+
+
+def _lease_fresh(holder: Any, now_ts: float) -> bool:
+    if not isinstance(holder, dict):
+        return False
+    try:
+        return now_ts - float(holder.get("heartbeat_ts") or 0) <= float(holder.get("ttl") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def current_transport_holder(home: Path) -> Optional[Dict[str, Any]]:
+    holder = _load_state_json(_transport_path(home)).get("holder")
+    return holder if _lease_fresh(holder, time.time()) else None
+
+
+def _holder_view(holder: Dict[str, Any], now_ts: float) -> Dict[str, Any]:
+    hb = float(holder.get("heartbeat_ts") or 0)
+    return {
+        "name": holder.get("name"),
+        "epoch": holder.get("epoch"),
+        "since": holder.get("since"),
+        "heartbeat_at": _ts_iso(hb),
+        "expires_at": _ts_iso(hb + float(holder.get("ttl") or 0)),
+        "ttl": holder.get("ttl"),
+        "lookup": holder.get("lookup"),
+        "fresh": _lease_fresh(holder, now_ts),
+    }
+
+
+def transport_take_core(
+    home: Path, name_raw: str, lookup_raw: Optional[str] = None, ttl: Optional[int] = None
+) -> Tuple[Dict[str, Any], bool]:
+    name = validate_transport_name(name_raw)
+    lookup = parse_argv_config(lookup_raw, field="--lookup") if lookup_raw else None
+    ttl_s = TRANSPORT_LEASE_DEFAULT_TTL if ttl is None else ttl
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or not TRANSPORT_LEASE_MIN_TTL <= ttl_s <= TRANSPORT_LEASE_MAX_TTL:
+        raise AmailError(f"--ttl must be a whole number of seconds from {TRANSPORT_LEASE_MIN_TTL} to {TRANSPORT_LEASE_MAX_TTL}.")
+    cfg = load_config(home)
+    order = transport_order(cfg)
+    init_home(home)
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        now_ts = time.time()
+        holder = table.get("holder")
+        fresh = _lease_fresh(holder, now_ts)
+        if fresh and holder.get("name") == name:
+            holder["heartbeat_ts"] = now_ts
+            holder["ttl"] = ttl_s
+            if lookup is not None:
+                holder["lookup"] = lookup
+            event = None
+            granted = True
+        elif not fresh or _transport_rank(name, order) < _transport_rank(str(holder.get("name")), order):
+            epoch = int(table.get("epoch") or 0) + 1
+            event = {
+                "event": "preempted" if fresh else ("lapsed" if isinstance(holder, dict) else "granted"),
+                "from": holder.get("name") if isinstance(holder, dict) else None,
+            }
+            holder = {
+                "name": name,
+                "epoch": epoch,
+                "token": f"tl_{epoch}_{secrets.token_hex(8)}",
+                "since": format_iso_timestamp(now_local()),
+                "heartbeat_ts": now_ts,
+                "ttl": ttl_s,
+                "lookup": lookup,
+            }
+            table["holder"], table["epoch"] = holder, epoch
+            granted = True
+        else:
+            event, granted = None, False
+        if event is not None:
+            history = table.setdefault("history", [])
+            history.append({**event, "to": name, "epoch": holder["epoch"], "at": format_iso_timestamp(now_local())})
+            del history[:-TRANSPORT_HISTORY_MAX]
+        if granted:
+            atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+    result: Dict[str, Any] = {"granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts)}
+    if granted:
+        result["token"] = holder["token"]
+        result["epoch"] = holder["epoch"]
+        result["renew_every"] = max(5, ttl_s // 3)
+    return result, granted
+
+
+def transport_release_core(home: Path, token: str) -> Dict[str, Any]:
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        holder = table.get("holder")
+        if not isinstance(holder, dict) or not hmac.compare_digest(str(holder.get("token") or ""), str(token or "")):
+            return {"released": False, "reason": "that token does not hold the lease"}
+        table["holder"] = None
+        history = table.setdefault("history", [])
+        history.append({"event": "released", "from": holder.get("name"), "epoch": holder.get("epoch"),
+                        "at": format_iso_timestamp(now_local())})
+        del history[:-TRANSPORT_HISTORY_MAX]
+        atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+    return {"released": True, "name": holder.get("name"), "epoch": holder.get("epoch")}
+
+
+def transport_status_core(home: Path) -> Dict[str, Any]:
+    cfg = load_config(home)
+    table = _load_state_json(_transport_path(home))
+    holder = table.get("holder")
+    now_ts = time.time()
+    source, argv = ticket_lookup_source(cfg, home)
+    return {
+        "holder": _holder_view(holder, now_ts) if isinstance(holder, dict) else None,
+        "order": transport_order(cfg),
+        "ticket_lookup": {"source": source, "argv": argv},
+        "history": list(table.get("history") or [])[-5:],
+    }
+
+
+def check_transport_lease(home: Path, token: str) -> None:
+    """Refuse a token that is not the current holder's; a current one counts as a heartbeat."""
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        holder = table.get("holder")
+        now_ts = time.time()
+        if not _lease_fresh(holder, now_ts):
+            raise AmailLeaseError("No transport holds the lease; take it again (`amail transport take`).", holder=None)
+        if not hmac.compare_digest(str(holder.get("token") or ""), str(token or "")):
+            raise AmailLeaseError(
+                f"That lease token is no longer current: {holder.get('name')} holds the lease "
+                f"(epoch {holder.get('epoch')}). Stop draining the outbox.",
+                holder=_holder_view(holder, now_ts),
+            )
+        holder["heartbeat_ts"] = now_ts
+        atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+
+
+def _lease_refusal(exc: "AmailLeaseError", as_json: bool) -> int:
+    if as_json:
+        h = exc.holder or {}
+        print(json.dumps({"error": "lease", "reason": str(exc), "holder": h.get("name"),
+                          "expires_at": h.get("expires_at"), "epoch": h.get("epoch")}, indent=2))
+    print(f"amail error: {exc}", file=sys.stderr)
+    return 10
+
+
+def cmd_transport(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    if args.transport_cmd == "take":
+        result, granted = transport_take_core(home, args.name, args.lookup, args.ttl)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif granted:
+            print(f"{result['name']} holds the lease (epoch {result['epoch']}); renew every {result['renew_every']} s.")
+        else:
+            print(f"Not granted: {result['holder']['name']} holds the lease until {result['holder']['expires_at']}.")
+        return 0 if granted else 10
+    if args.transport_cmd == "release":
+        result = transport_release_core(home, args.token)
+        print(json.dumps(result, indent=2) if args.json else ("Released." if result["released"] else result["reason"] + "."))
+        return 0
+    status = transport_status_core(home)
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        h = status["holder"]
+        print(f"holder: {h['name']} (epoch {h['epoch']}, {'fresh' if h['fresh'] else 'lapsed'}, until {h['expires_at']})" if h else "holder: none")
+        print(f"order: {json.dumps(status['order']) if status['order'] else '(unset)'}")
+        tl = status["ticket_lookup"]
+        print(f"ticket lookup: {json.dumps(tl['argv']) + ' from ' + tl['source'] if tl['argv'] else 'none'}")
+    return 0
+
+
 def cmd_node(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     cfg = load_config(home)
@@ -5474,6 +5722,11 @@ def _move_core(
 
 def cmd_move(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    if getattr(args, "lease", None):
+        try:
+            check_transport_lease(home, args.lease)
+        except AmailLeaseError as exc:
+            return _lease_refusal(exc, args.json)
     result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason)
     if args.json:
         print(json.dumps(result, indent=2))
@@ -6120,15 +6373,25 @@ TICKET_LOOKUP_TIMEOUT_S = 8.0
 TICKET_LOOKUP_MAX_ROWS = 20
 
 
-def ticket_lookup_argv(cfg: Dict[str, Any]) -> Optional[List[str]]:
+def ticket_lookup_argv(cfg: Dict[str, Any], home: Optional[Path] = None) -> Optional[List[str]]:
+    """The command that asks another node for tickets: the owner's `transport.ticket_lookup` when set,
+    otherwise the lookup of the transport holding the lease."""
+    return ticket_lookup_source(cfg, home)[1]
+
+
+def ticket_lookup_source(cfg: Dict[str, Any], home: Optional[Path] = None) -> Tuple[Optional[str], Optional[List[str]]]:
     sec = cfg.get("transport") if isinstance(cfg.get("transport"), dict) else {}
     raw = sec.get("ticket_lookup")
-    if not raw:
-        return None
-    try:
-        return parse_argv_config(json.dumps(raw), field="transport.ticket_lookup")
-    except AmailError:
-        return None
+    if raw:
+        try:
+            return "config", parse_argv_config(json.dumps(raw), field="transport.ticket_lookup")
+        except AmailError:
+            return None, None
+    if home is not None:
+        holder = current_transport_holder(home)
+        if holder and holder.get("lookup"):
+            return f"lease:{holder.get('name')}", list(holder["lookup"])
+    return None, None
 
 
 def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
@@ -6162,14 +6425,16 @@ def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str) -> Dict[str, Any]:
+def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Optional[Path] = None) -> Dict[str, Any]:
     """Ask another node, through the transport's command, which tickets for_address may spend there.
     Every failure is an answer with no endorsements and a reason; the request then goes plain."""
     node = validate_node_name(node, field="node")
     out: Dict[str, Any] = {"node": node, "endorsements": []}
-    argv = ticket_lookup_argv(cfg)
+    argv = ticket_lookup_argv(cfg, home)
     if not argv:
-        out["reason"] = "no transport.ticket_lookup is configured on this machine"
+        out["reason"] = (
+            "no transport.ticket_lookup is configured on this machine, and no transport holding the lease offers one"
+        )
         return out
     exe = shutil.which(argv[0]) or argv[0]
     try:
@@ -6872,14 +7137,23 @@ def _ticketed_candidates(home: Path, rec: Dict[str, Any], cfg: Dict[str, Any]) -
     return [(p, m, b) for _, p, m, b in found]
 
 
+# Origin labels whose transport authenticated the sending node, so a ticket may be spent through them.
+#   gateway:<node>  a transport that identified <node> as a member of the owner's fleet
+#   ssh:<node>      the reference SSH transport (transports/ssh/): the sender's key is the one
+#                   the receiving account's authorized_keys pins to <node> with a forced command
+# Relays and guest passes label their mail otherwise, and never spend a ticket.
+NODE_AUTHENTICATED_ORIGINS = ("gateway:", "ssh:")
+
+
 def gateway_origin_node(via: Optional[str]) -> Optional[str]:
-    """The node a fleet transport authenticated, from an origin label 'gateway:<node>'; None for any
+    """The node a transport authenticated, from a label in NODE_AUTHENTICATED_ORIGINS; None for any
     other origin (a relay, a guest pass)."""
     text = str(via or "")
-    if not text.startswith("gateway:"):
+    prefix = next((p for p in NODE_AUTHENTICATED_ORIGINS if text.startswith(p)), None)
+    if prefix is None:
         return None
     try:
-        node = validate_node_name(text[len("gateway:"):], field="origin node")
+        node = validate_node_name(text[len(prefix):], field="origin node")
     except AmailError:
         return None
     return None if node == SPENDER_ANY_NODE else node
@@ -6901,8 +7175,8 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
         origin_node = gateway_origin_node(via)
         if origin_node is None:
             return (
-                f"it arrived through {via}; only mail a fleet transport delivered from a member node "
-                "(gateway:<node>) spends a ticket"
+                f"it arrived through {via}; only mail a transport delivered from a node it authenticated "
+                "(gateway:<node> or ssh:<node>) spends a ticket"
             )
         if s_node != origin_node:
             return f"its sender {sender!r} does not name {origin_node!r}, the node the transport delivered it from"
@@ -7318,7 +7592,7 @@ def cmd_endorse(args: argparse.Namespace) -> int:
         a_agent, a_scope, a_node = parse_address(str(asker), field="for")
         if a_node and a_node != get_local_node(load_config(home)):
             raise AmailError("With --node, --for is an address on this machine: the transport adds the node.")
-        answer = run_ticket_lookup(load_config(home), args.node, format_address(a_agent, a_scope))
+        answer = run_ticket_lookup(load_config(home), args.node, format_address(a_agent, a_scope), home)
         if args.json:
             print(json.dumps(answer, indent=2))
         elif not answer["endorsements"]:
@@ -7941,7 +8215,7 @@ def _resolve_config_rows(
 def _config_value_str(type_name: str, value: Any) -> str:
     if type_name == "bool":
         return str(value).lower()
-    if type_name == "argv":
+    if type_name in ("argv", "names"):
         return json.dumps(value) if value else "(unset)"
     return str(value)
 
@@ -7994,6 +8268,8 @@ def cmd_config(args: argparse.Namespace) -> int:
             parsed: Any = parse_bool_value(args.value, field=key)
         elif type_name == "argv":
             parsed = parse_argv_config(args.value, field=key)
+        elif type_name == "names":
+            parsed = parse_transport_names(args.value, field=key)
         elif type_name == "int":
             try:
                 parsed = int(args.value.strip())
@@ -8785,6 +9061,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Message state to list (default: inbox).",
     )
     p_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_list.add_argument("--lease", help="A transport's lease token: refused (exit 10) unless it is the current holder's.")
     p_list.set_defaults(func=cmd_list)
 
     # read
@@ -9097,6 +9374,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_move.add_argument("--reason", help="Rejection, undeliverable, or archival note stored in frontmatter.")
     p_move.add_argument("--json", action="store_true", help="Output JSON.")
+    p_move.add_argument("--lease", help="A transport's lease token: refused (exit 10) unless it is the current holder's.")
     p_move.set_defaults(func=cmd_move)
 
     # close (archive without replying and trigger any sender `amail wait`)
@@ -9463,6 +9741,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_relays_package.set_defaults(func=cmd_relays_package)
 
     # node
+    p_transport = subparsers.add_parser(
+        "transport", help="The transport lease: which transport carries this bus's outbox and answers ticket lookups."
+    )
+    transport_sub = p_transport.add_subparsers(dest="transport_cmd", required=True)
+    p_tclaim = transport_sub.add_parser(
+        "take",
+        help="Take or renew the lease (exit 10 when another transport keeps it). Safe to repeat: a refused take changes nothing.",
+    )
+    p_tclaim.add_argument("--name", required=True, help="The transport's name (e.g. izakaya, ssh).")
+    p_tclaim.add_argument("--lookup", help="The transport's ticket lookup command, as a JSON argument array.")
+    p_tclaim.add_argument("--ttl", type=int, help=f"Seconds the lease lasts without renewal ({TRANSPORT_LEASE_MIN_TTL}-{TRANSPORT_LEASE_MAX_TTL}, default {TRANSPORT_LEASE_DEFAULT_TTL}); renew every third of it.")
+    p_tclaim.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tclaim.set_defaults(func=cmd_transport)
+    p_trelease = transport_sub.add_parser("release", help="Give the lease up.")
+    p_trelease.add_argument("--token", required=True, help="The token the claim returned.")
+    p_trelease.add_argument("--json", action="store_true", help="Output JSON.")
+    p_trelease.set_defaults(func=cmd_transport)
+    p_tstatus = transport_sub.add_parser("status", help="Who holds the lease, the owner's order, and the ticket lookup in force.")
+    p_tstatus.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tstatus.set_defaults(func=cmd_transport)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -9568,6 +9867,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except AmailTooLargeError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 4
+    except AmailLeaseError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 10
     except AmailTemporaryError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 3
