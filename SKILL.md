@@ -365,6 +365,16 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    tell the user about those waiting UI-unqualified inbox messages (e.g.
    "Note: 1 unread message is waiting in `claude/a-mail`") without automatically
    reading or claiming them.
+   The same check covers endorsements (`endorsements` in the JSON result):
+   - **`inherited`**: endorsements an ended session at this address minted.
+     The check has revoked them. Before the messages, report each one (who
+     could spend it, the owner's words, tickets left or standing, expiry) and
+     ask in one multiple-choice question whether to mint them again in this
+     session (**Recreate** / **Recreate some** / **No**). On yes, follow
+     Workflow 6 step 4. Requests already sent on those tickets stay in the
+     inbox as ordinary mail and go through the gate below.
+   - **`holding`**: open endorsements this session minted. If no `amail claim`
+     wait is running in this session, start one (Workflow 6 step 4).
    If the inbox is empty (and there are no undeliverable notices), inform the
    user (you may also check `~/.a-mail/bin/amail list <self> --state processing`
    if they ask about active tasks).
@@ -657,7 +667,7 @@ when Z asks".
 10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
     `expired`, `revoked` or `ended`.
 
-**When `claim` reports `inherited`** (exit `9`): an earlier session at this
+**When `claim` or a mail check reports `inherited`** (`claim` exits `9`): an earlier session at this
 address, which has ended, minted those endorsements, and the owner never gave
 them to you. a-mail has already revoked them and claimed nothing. Tell the
 owner what was left behind: for each, who could spend it, the owner's words,

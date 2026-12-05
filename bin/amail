@@ -4123,6 +4123,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
     ticket_spends = get_ticket_spends_for(home, harness, scope)
     also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope)
+    endorsements = endorsement_check_core(home, display_addr)
 
     limit = max(1, int(args.limit))
     shown = entries[:limit]
@@ -4144,6 +4145,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                     "omitted": len(remaining),
                     "undeliverable": undeliverable,
                     "ticket_spends": ticket_spends,
+                    "endorsements": endorsements,
                     "also_unread": also_unread,
                 },
                 indent=2,
@@ -4162,7 +4164,20 @@ def cmd_check(args: argparse.Namespace) -> int:
                 f"      Run `amail check {hint['agent']}` if meant for this session."
             )
 
+    def _print_endorsements() -> None:
+        if endorsements["inherited"]:
+            print(f"\n=== {len(endorsements['inherited'])} endorsement(s) an earlier session at this address left behind (now revoked) ===")
+            for old in endorsements["inherited"]:
+                _print_endorsement(old)
+            print("    Tell the owner, and ask whether to mint them again in this session.")
+        if endorsements["holding"]:
+            print(f"\n=== {len(endorsements['holding'])} open endorsement(s) this session minted ===")
+            for own in endorsements["holding"]:
+                _print_endorsement(own)
+            print("    Requests on them arrive through `amail claim`; keep one claim wait running.")
+
     def _print_ticket_spends() -> None:
+        _print_endorsements()
         if not ticket_spends:
             return
         print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name (last 24 hours) ===")
@@ -6717,6 +6732,47 @@ def _left_behind(rec: Dict[str, Any], now_ts: float) -> bool:
     return endorsement_status(rec, now_ts) == "stale"
 
 
+def _dispose_left_behind_locked(
+    table: Dict[str, Dict[str, Any]], caller: str, cfg: Dict[str, Any], brand: Optional[str], now_ts: float
+) -> List[Dict[str, Any]]:
+    """Revoke, in table, the open endorsements an ended session at caller's address left behind,
+    and return them. The caller holds the endorsements lock and saves the table."""
+    left = [
+        rec
+        for _, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
+        if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
+        and endorsement_status(rec, now_ts) in ("live", "stale")
+        and not owned_by_session(rec, brand)
+        and _left_behind(rec, now_ts)
+    ]
+    for rec in left:
+        rec["revoked_at"] = format_iso_timestamp(now_local())
+        rec["revoke_reason"] = "minted by an earlier session at this address; revoked by its successor"
+    return left
+
+
+def endorsement_check_core(home: Path, caller: str) -> Dict[str, Any]:
+    """The endorsement part of a mail check: 'inherited' lists what an ended session at caller's
+    address left behind (revoked now, so the owner can decide whether to mint it again here), and
+    'holding' lists the open endorsements this session minted."""
+    cfg = load_config(home)
+    brand = session_brand()
+    now_ts = time.time()
+    with _StateTableLock(_endorsements_path(home)):
+        table = load_endorsements(home)
+        left = _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
+        if left:
+            _save_endorsements(home, table)
+        holding = [
+            endorsement_view(rec, now_ts)
+            for _, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
+            if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
+            and owned_by_session(rec, brand)
+            and endorsement_status(rec, now_ts) in ("live", "stale")
+        ]
+    return {"inherited": [endorsement_view(rec, now_ts) for rec in left], "holding": holding}
+
+
 def caller_is_minter(caller: str, minter: str, cfg: Dict[str, Any]) -> bool:
     """The caller's derived address is the minter's: same harness and project, and the minter's UI
     when the minter names one."""
@@ -6800,17 +6856,8 @@ def claim_core(
                 # they are revoked, and the owner hears about them and decides whether to mint
                 # them again here. Those of a session still running are not touched.
                 now_ts = time.time()
-                left = [
-                    rec
-                    for _, rec in at_address
-                    if not owned_by_session(rec, brand)
-                    and endorsement_status(rec, now_ts) != "spent"
-                    and _left_behind(rec, now_ts)
-                ]
+                left = _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
                 if left:
-                    for rec in left:
-                        rec["revoked_at"] = format_iso_timestamp(now_local())
-                        rec["revoke_reason"] = "minted by an earlier session at this address; revoked by its successor"
                     _save_endorsements(home, table)
                     views = []
                     return (

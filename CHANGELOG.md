@@ -26,6 +26,7 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - `SKILL.md` Workflow 6: when the owner asks only for tickets and names no work, the card says they are for general-purpose requests (`General-purpose requests from <who>`).
 - The MCP server notices when its own code changes on disk while it runs, and adds `server_stale` to each tool result until it is reconnected.
 - `SKILL.md`: the skill loads for ticket requests ("Mint a ticket for /my-repo"); a spender given as a bare project takes this session's harness; a purpose with no task is general-purpose.
+- `amail check` and `amail_check` report endorsements under `endorsements`: `inherited` (an ended session's, revoked by the check) and `holding` (this session's open ones), so the first `/a-mail` of a new session reports tickets left behind. `amail_check` also returns `ticket_spends`, as the CLI does.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

@@ -1619,6 +1619,19 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(json.loads(as_session("new-session", "expect", "--revoke-all", "--json").stdout)["revoked"], [])
         self.assertEqual(as_session("live-sibling", "claim", "--json", expect_ok=False).returncode, 5)
 
+        # The first mail check of a new session does the same, so the owner hears at once.
+        later = mint("old-session", "deploy the docs site")
+        self._edit_endorsement(later["id"], heartbeat_ts=time.time() - 3600)
+        checked = json.loads(as_session("newer-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual([e["id"] for e in checked["inherited"]], [later["id"]])
+        self.assertEqual(checked["inherited"][0]["words"], "deploy the docs site")
+        self.assertEqual(checked["holding"], [])
+        again = json.loads(as_session("newer-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual(again["inherited"], [])
+        text = as_session("live-sibling", "check").stdout
+        self.assertIn("open endorsement(s) this session minted", text)
+        self.assertIn(sibling["id"], text)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
