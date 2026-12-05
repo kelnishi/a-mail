@@ -232,7 +232,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "skip sending 1-line acknowledgements or pointers to artifacts already on a PR/commit, and "
             "set rsvp='no' when FYI/closing a thread or rsvp='yes' when expecting a reply. Local recipients "
             "deliver to inbox/<harness>/; remote @<node> recipients spool to outbox/<node>/. Chat sessions on "
-            "@cloud cannot receive mail, so a recipient on @cloud is an error. Never embed secrets."
+            "@cloud cannot receive mail, so a recipient on @cloud is an error. Never embed secrets. Before "
+            "asking another session for work, call amail_tickets (with node for a recipient @<node>): a ticket "
+            "its minter gave this session lets the work start without the owner's approval there. When the "
+            "result carries 'notice', tell the user what it says."
         ),
         "inputSchema": {
             "type": "object",
@@ -760,12 +763,24 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "'ended' when none is open), or 'none_found' when this session's address never minted an "
             "endorsement ('nearby' lists open ones minted at another project of the same harness: usually "
             "the session was named differently where it minted). Requests "
-            "it cannot claim are listed under 'held' and wait in the inbox for the usual approval."
+            "it cannot claim are listed under 'held' and wait in the inbox for the usual approval. An endorsement "
+            "without spend codes also covers a request its spender sent without the ticket: 'claimed' then "
+            "carries message.untagged true, and when that request does not fit the endorsement's words, call "
+            "amail_claim with release: <message id> instead of doing it: the ticket comes back and the request "
+            "returns to the inbox for the owner's approval."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "endorsement": {"type": "string", "description": "Endorsement ID (end_...)."},
+                "release": {
+                    "type": "string",
+                    "description": (
+                        "Message id of an untagged claim that does not fit the endorsement's words: return its "
+                        "ticket and put it back in the inbox for the owner's approval. Nothing is claimed."
+                    ),
+                },
+                "reason": {"type": "string", "description": "With release: why it does not fit."},
                 "endorsements": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -1525,6 +1540,8 @@ def _dispatch_tool(
         caller = sess_id.resolve(core, home, cwd=cwd_arg).get("address")
         if not caller:
             raise core.AmailError("Could not auto-identify this session; only the minter claims.")
+        if arguments.get("release"):
+            return core.release_claim_core(home, str(arguments["release"]), str(caller), reason=arguments.get("reason"))
         hit, _code = core.claim_core(
             home,
             eids,

@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.12.0] - 2026-12-05
+
+### Changed
+
+- An endorsement without spend codes also covers a request its spender sends without the ticket, after the mint. The minter's `claim` takes it, spends one ticket and marks it `untagged`. In the fleet test, Codex sent to a minter that held a ticket for it and skipped the lookup, so the request waited for approval the owner had already given. A request sent before the mint, a reply, or one that fails a ticketed request's checks stays ordinary mail. An endorsement with spend codes covers only ticketed requests.
+
+### Added
+
+- `amail claim --release <message id>` (MCP `amail_claim` with `release`): the minter hands back an untagged request that does not fit the owner's words. Its ticket returns, it goes back to the inbox for the usual approval, and `claim` does not take it again. A ticketed request is not released.
+- A plain send that a ticket covers returns a `notice` sentence for the sending agent to pass on, saying whether the minter will spend a ticket on it. `ticket_available` rows carry `requires_spend_code` and `covers_untagged`, and so do ticket lookups between nodes; a transport passes `covers_untagged` on (the SSH reference transport does), and an answer without it reads as false.
+- MCP `amail_send`'s description says to call `amail_tickets` before asking another session for work, and to relay a `notice`.
+
 ## [0.11.0] - 2026-12-05
 
 ### Added

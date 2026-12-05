@@ -37,7 +37,7 @@ NAME = "ssh"
 NODE_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,62}[a-z0-9])?$")
 ADDRESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})?$")
 ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}$")
-LOOKUP_FIELDS = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code")
+LOOKUP_FIELDS = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code", "covers_untagged")
 GIVE_UP_AFTER_S = 3600
 MAX_MESSAGE_BYTES = 64 * 1024
 

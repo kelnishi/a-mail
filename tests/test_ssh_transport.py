@@ -97,6 +97,20 @@ class TestSshTransport(unittest.TestCase):
         replies = json.loads(self.amail(self.mac, "list", "claude", "--json").stdout)
         self.assertEqual([r["from"] for r in replies], ["cli.claude/a-mail@box"])
 
+        # A plain request sent after a mint crosses the transport and is claimed without its ticket.
+        # The lookup told the sender so; "Hello", sent before any mint, stays for the usual approval.
+        again = json.loads(self.amail(self.box, "expect", "--for", "claude/a-mail@mac", "--words", "run the tests",
+                                      "--tickets", "1", "--expires", "1h", "--json").stdout)
+        plain = json.loads(self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--subject", "Run again",
+                                      "--body", "b", "--json").stdout)
+        self.assertEqual([r["id"] for r in plain["ticket_available"]], [again["id"]])
+        self.assertTrue(plain["ticket_available"][0]["covers_untagged"])
+        self.transport(self.mac, "forward")
+        hit = json.loads(self.amail(self.box, "claim", again["id"], "--json").stdout)
+        self.assertEqual(hit["message"]["frontmatter"]["id"], plain["id"])
+        self.assertTrue(hit["message"]["untagged"])
+        self.assertIn(sent["id"], [r["id"] for r in json.loads(self.amail(self.box, "list", "claude", "--json").stdout)])
+
     def test_it_yields_refuses_and_gives_up(self) -> None:
         # Another transport holding the lease: the reference transport drains nothing.
         self.amail(self.mac, "transport", "take", "--name", "izakaya")

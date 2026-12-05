@@ -1209,6 +1209,7 @@ class TestAmailCLI(unittest.TestCase):
         ).stdout)
         self.assertNotIn("ticket", plain)
         self.assertEqual([a["id"] for a in plain["ticket_available"]], [first])
+        self.assertIn("the minter's claim spends a ticket on it if it fits", plain["notice"])
         self.assertIn(f"endorsement {first}", self._as(
             "claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain 2", "--body", "y"
         ).stdout)
@@ -1230,6 +1231,13 @@ class TestAmailCLI(unittest.TestCase):
         refused = self.run_amail("receive", "--file", "-", "--local", stdin_text=local, expect_ok=False)
         self.assertEqual(refused.returncode, 1)
         self.assertIn("refuses a 'ticket' header", refused.stderr)
+
+        # The two plain requests from first's spender are claimed without a ticket; this minter
+        # releases both, so the wait below meets only the later endorsement's request.
+        for _ in range(2):
+            took = json.loads(self._claim("--json").stdout)
+            self.assertTrue(took["message"].get("untagged"), took)
+            self._claim("--release", took["message"]["frontmatter"]["id"], "--json")
 
         # With no IDs, claim covers every open endorsement this session minted, including one minted
         # after the wait started, and refreshes each one's heartbeat.
@@ -1273,6 +1281,63 @@ class TestAmailCLI(unittest.TestCase):
         # Once nothing this session minted is open, a bare claim exits 6.
         self.run_amail("endorse", "--revoke-all", "--minter", "cli.claude/a-mail")
         self.assertEqual(self._claim(expect_ok=False).returncode, 6)
+
+    def test_minter_claims_a_ticketless_request_its_endorsement_covers_and_can_release_it(self) -> None:
+        # A plain request from the spender, sent after the mint, is claimed under the endorsement;
+        # one that does not fit the words is released: the ticket comes back and the request waits
+        # in the inbox for the usual approval. Earlier mail, replies and spend-code endorsements are
+        # left alone.
+        self.run_amail("init")
+        early = json.loads(self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "Before",
+                                       "--body", "b", "--json").stdout)
+        time.sleep(0.05)
+        eid = self._endorse()["id"]
+        sent = json.loads(self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "Run tests",
+                                      "--body", "b", "--json").stdout)
+        self.assertNotIn("ticket", sent)
+        self.assertEqual([a["id"] for a in sent["ticket_available"]], [eid])
+        self.assertTrue(sent["ticket_available"][0]["covers_untagged"])
+        self.assertTrue(sent["notice"].startswith("Tell the user: this request was sent without a ticket."))
+
+        took = json.loads(self._claim("--json").stdout)
+        self.assertEqual(took["event"], "claimed")
+        self.assertEqual(took["message"]["frontmatter"]["id"], sent["id"])
+        self.assertTrue(took["message"]["untagged"])
+        self.assertEqual(took["endorsement"]["tickets_left"], 1)
+        self.assertIn("No claim of nope", self._claim("--release", "nope", expect_ok=False).stderr)
+
+        released = json.loads(self._claim("--release", sent["id"], "--reason", "not tests", "--json").stdout)
+        self.assertEqual((released["event"], released["endorsement"]["tickets_left"]), ("released", 2))
+        back = self.run_amail("read", sent["id"]).stdout
+        self.assertNotIn("picked_up_at", back)
+        listed = [m["id"] for m in json.loads(self.run_amail("list", "claude", "--json").stdout)]
+        self.assertIn(sent["id"], listed)
+        self.assertIn(early["id"], listed)
+        # Neither the released request nor the one sent before the mint is claimed again.
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 5)
+
+        # A request that named the ticket is not released: its sender chose to spend it.
+        tagged = json.loads(self._spend("claude/other", "--ticket", eid, "--subject", "Tagged", "--body", "b",
+                                        "--json").stdout)
+        self.assertEqual(json.loads(self._claim("--json").stdout)["message"]["frontmatter"]["id"], tagged["id"])
+        refused = self._claim("--release", tagged["id"], expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("chose to spend it", refused.stderr)
+
+        # A reply on a thread is not a request, so it spends nothing.
+        asked = json.loads(self._as("cli.claude/a-mail", "send", "--to", "claude/other", "--subject", "Q",
+                                    "--body", "q", "--json").stdout)
+        self._as("claude/other", "reply", asked["id"], "--body", "answer")
+        self.assertEqual(self._claim("--json", expect_ok=False).returncode, 5)
+
+        # A spend-code endorsement covers only ticketed mail.
+        self._as("cli.claude/a-mail", "endorse", "--revoke", eid, "--json")
+        coded = self._endorse("--spend-codes")["id"]
+        plain = json.loads(self._spend("claude/other", "--to", "cli.claude/a-mail", "--subject", "Coded",
+                                       "--body", "b", "--json").stdout)
+        self.assertIn("needs a spend code", plain["notice"])
+        self.assertFalse(plain["ticket_available"][0]["covers_untagged"])
+        self.assertEqual(self._claim(coded, "--json", expect_ok=False).returncode, 5)
 
     def test_endorsement_spend_codes_bind_the_ticket_to_a_handed_code(self) -> None:
         self.run_amail("init")
@@ -1616,7 +1681,7 @@ out = subprocess.run(
     [sys.executable, os.environ["FAKE_AMAIL_BIN"], "expect", "--list", "--for", addr + "@" + os.environ["FAKE_ASKER_NODE"], "--json"],
     env=dict(os.environ, AMAIL_HOME=os.environ["FAKE_MINTER_HOME"]), capture_output=True, text=True, check=True,
 )
-keep = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code")
+keep = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code", "covers_untagged")
 rows = [{k: r[k] for k in keep} for r in json.loads(out.stdout)["endorsements"] if r["status"] == "live"]
 answer = {"node": node, "endorsements": rows}
 if not rows:
@@ -4224,7 +4289,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.11.0")
+        self.assertEqual(ver_out, "amail 0.12.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
