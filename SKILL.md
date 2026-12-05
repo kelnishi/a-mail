@@ -652,7 +652,10 @@ when Z asks".
    outside the sandbox (it exits `3` with `Operation not permitted` inside one). Tell the owner, in one
    line, what you are watching for and until when. With spend codes, show the
    owner every code in the result: they are not shown again, the owner hands
-   one to each asking session, and they never go in mail. Askers see the
+   one to each asking session, and they never go in mail. The owner copies a
+   code into another session, so put each one alone in its own fenced code
+   block, one block per code, and write it nowhere else in the reply: an
+   example send names `--spend-code <code>`. Askers see the
    tickets only while this session waits, claims or replies; after
    `--stale-after` (default 30 minutes) without one of those, they see none,
    so set it above how long the work takes.
