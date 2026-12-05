@@ -649,6 +649,17 @@ when Z asks".
 10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
     `expired`, `revoked` or `ended`.
 
+**When `claim` reports `inherited`** (exit `9`): an earlier session at this
+address, which has ended, minted those endorsements, and the owner never gave
+them to you. a-mail has already revoked them and claimed nothing. Tell the
+owner what was left behind: for each, who could spend it, the owner's words,
+tickets left (or standing), and expiry. Then ask in one question whether to
+mint them again in this session (**Recreate** / **Recreate some** / **No**). On
+yes, mint each again with the same spender and words, the tickets left, and
+the time left, through step 4 (a mint PIN, when set, applies). Then start the
+wait again. Never claim, extend or act on an endorsement another session
+minted.
+
 **Asked "Are you waiting on any mail?" or "Is there any outstanding mail?"**
 Call `amail_pending` (CLI `amail pending --json`), which reads the bus rather
 than your memory, and report its three parts: what this session expects
@@ -688,7 +699,7 @@ offer to revoke what is still open rather than leaving it to go stale.
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --tickets <n> --expires <2h\|1d\|ISO> [--spend-codes] [--mint-pin <PIN>] [--stale-after 30m] [--json]` *(alias: `endorse`)* | Workflow 6: approve work ahead of time from this session (the minter), minting single-use tickets (at most 100, expiring within 7 days) |
 | `~/.a-mail/bin/amail expect --list [--for <address>] [--minter <address>] [--all] [--json]` \| `--revoke <id>` \| `--revoke-all` | List endorsements (with `--for`, the live ones that address may spend; with `--minter`, one session's), or revoke them; unclaimed tickets stop at once |
 | `~/.a-mail/bin/amail pending [<self>] [--json]` | What this session is waiting on: open endorsements it minted, subagent runs on mail it sent, and its `rsvp: yes` requests that are neither closed nor answered |
-| `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `4` an endorsement is about to expire, `5` timeout, `6` ended) |
+| `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `4` an endorsement is about to expire, `5` timeout, `6` ended, `9` an ended session's endorsements were revoked: tell the owner) |
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --standing --expires <8h\|1d\|ISO> [--warn-before 30m]` \| `--extend <id> --expires <...>` | Mint a standing endorsement (any number of requests until it expires), or, as its minter, move an open endorsement's expiry later (Workflow 6, step 9) |
 | `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter, `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
 | `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |

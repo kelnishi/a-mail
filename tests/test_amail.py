@@ -1570,6 +1570,55 @@ class TestAmailCLI(unittest.TestCase):
         gone = self._as(minter, "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
         self.assertIn("is revoked", gone.stderr)
 
+    def test_endorsements_are_branded_with_their_session_and_never_inherited(self) -> None:
+        self.run_amail("init")
+        minter, asker = "cli.claude/a-mail", "cli.claude/other"
+
+        def as_session(sid: str, *args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            saved = self.env
+            self.env = dict(saved, AMAIL_SESSION_ID=sid)
+            try:
+                return self._as(minter, *args, expect_ok=expect_ok)
+            finally:
+                self.env = saved
+
+        def mint(sid: str, words: str) -> dict:
+            return json.loads(as_session(sid, "expect", "--for", "claude/other", "--words", words,
+                                         "--tickets", "2", "--expires", "2h", "--json").stdout)
+
+        old = mint("old-session", "run the tests")
+        self.assertEqual(old["session"], "env:old-session")
+        sibling = mint("live-sibling", "lint the docs")
+
+        # A request on the old session's ticket is not claimed by a new session at the same address.
+        self._spend(asker, "--ticket", old["id"], "--to", minter, "--subject", "Tests", "--body", "x", "--rsvp", "yes")
+        named = as_session("new-session", "claim", old["id"], "--json", expect_ok=False)
+        self.assertIn("another session", named.stderr)
+        ext = as_session("new-session", "expect", "--extend", old["id"], "--expires", "4h", expect_ok=False)
+        self.assertIn("another session", ext.stderr)
+
+        # While the sibling is fresh it is left alone; once the old session has gone stale, a new
+        # session's claim revokes what it left behind, claims nothing, and reports it (exit 9).
+        self._edit_endorsement(old["id"], heartbeat_ts=time.time() - 3600)
+        hit = as_session("new-session", "claim", "--json", expect_ok=False)
+        self.assertEqual(hit.returncode, 9)
+        body = json.loads(hit.stdout)
+        self.assertEqual(body["event"], "inherited")
+        self.assertEqual([e["id"] for e in body["inherited"]], [old["id"]])
+        self.assertEqual(body["inherited"][0]["words"], "run the tests")
+        listed = {e["id"]: e for e in json.loads(self._as(minter, "expect", "--list", "--all", "--json").stdout)["endorsements"]}
+        self.assertEqual(listed[old["id"]]["status"], "revoked")
+        self.assertEqual(listed[sibling["id"]]["status"], "live")
+        self.assertEqual(len(list((self.home / "processing").glob("*.md"))), 0)
+
+        # The new session holds nothing; it times out rather than claiming the sibling's.
+        self.assertEqual(as_session("new-session", "claim", "--json", expect_ok=False).returncode, 6)
+        # The sibling still claims its own, and pending/revoke-all see only a session's own.
+        self.assertEqual([e["id"] for e in json.loads(as_session("live-sibling", "pending", "--json").stdout)["expecting"]], [sibling["id"]])
+        self.assertEqual(json.loads(as_session("new-session", "pending", "--json").stdout)["expecting"], [])
+        self.assertEqual(json.loads(as_session("new-session", "expect", "--revoke-all", "--json").stdout)["revoked"], [])
+        self.assertEqual(as_session("live-sibling", "claim", "--json", expect_ok=False).returncode, 5)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")

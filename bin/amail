@@ -6196,6 +6196,7 @@ def endorsement_view(rec: Dict[str, Any], now_ts: Optional[float] = None) -> Dic
         "heartbeat_at": _ts_iso(float(rec.get("heartbeat_ts") or 0)) if rec.get("heartbeat_ts") else None,
         "stale_after_seconds": rec.get("stale_after"),
         "requires_spend_code": bool(rec.get("codes")),
+        "session": rec.get("session"),
         "claims": list(rec.get("claims") or []),
     }
     if rec.get("warn_ts"):
@@ -6368,6 +6369,7 @@ def endorse_core(
         "warn_ts": _warn_ts(expires_ts, now_ts, warn_s),
         "heartbeat_ts": now_ts,
         "stale_after": stale_s,
+        "session": session_brand(),
         "claims": [],
     }
     codes: List[str] = []
@@ -6395,8 +6397,10 @@ def list_endorsements_core(
     spender_for: Optional[str] = None,
     minter: Optional[str] = None,
     include_ended: bool = False,
+    session: Any = False,
 ) -> List[Dict[str, Any]]:
-    """Endorsements on this bus. With spender_for, only live ones that address may spend."""
+    """Endorsements on this bus. With spender_for, only live ones that address may spend. With
+    session (a brand, or None for an unbranded session), only those that session minted."""
     cfg = load_config(home)
     now_ts = time.time()
     out: List[Dict[str, Any]] = []
@@ -6412,6 +6416,8 @@ def list_endorsements_core(
         elif not include_ended and status in ("revoked", "expired", "spent"):
             continue
         if minter_norm and rec.get("minter") != minter_norm:
+            continue
+        if session is not False and not owned_by_session(rec, session):
             continue
         out.append(endorsement_view(rec, now_ts))
     return out
@@ -6433,8 +6439,11 @@ def extend_endorsement_core(
         rec = table.get(eid)
         if rec is None:
             raise AmailError(f"No endorsement {eid} on this bus.")
-        if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg):
-            raise AmailError(f"Endorsement {eid} was minted by {rec.get('minter')}; only that session extends it.")
+        if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg) or not owned_by_session(rec, session_brand()):
+            raise AmailError(
+                f"Endorsement {eid} was minted by {rec.get('minter')} in another session; only that session extends it. "
+                "Mint a new one here if the owner asks."
+            )
         now_ts = time.time()
         status = endorsement_status(rec, now_ts)
         if status in ("revoked", "expired", "spent"):
@@ -6455,7 +6464,11 @@ def extend_endorsement_core(
 
 
 def revoke_endorsements_core(
-    home: Path, eid: Optional[str] = None, minter: Optional[str] = None, reason: Optional[str] = None
+    home: Path,
+    eid: Optional[str] = None,
+    minter: Optional[str] = None,
+    reason: Optional[str] = None,
+    session: Any = False,
 ) -> List[Dict[str, Any]]:
     """Revoke one endorsement, or every open one a minter holds. Unclaimed tickets stop at once."""
     if not eid and not minter:
@@ -6477,6 +6490,8 @@ def revoke_endorsements_core(
             if wanted and key != wanted:
                 continue
             if minter_norm and rec.get("minter") != minter_norm:
+                continue
+            if session is not False and not owned_by_session(rec, session):
                 continue
             if endorsement_status(rec, now_ts) in ("revoked", "expired", "spent"):
                 continue
@@ -6605,6 +6620,101 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
     return None
 
 
+# Session brands. An address names a project and a UI, and every later session there derives the
+# same one, so an endorsement is also branded with the session that minted it, and only that
+# session claims or extends it. The brand is the harness process both the session's MCP server and
+# its shell commands descend from (pid plus start time, so a reused pid does not match);
+# AMAIL_SESSION_ID overrides it where the process list is not available.
+SESSION_HARNESS_NEEDLES = ("claude", "codex", "antigravity", "agy", "opencode")
+_SESSION_BRAND_CACHE: Dict[str, Optional[str]] = {}
+
+
+def _process_start(pid: int) -> Optional[str]:
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    start = " ".join(out.stdout.split())
+    return start or None
+
+
+def session_brand(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """This session's brand, or None when it cannot be told (no process list and no AMAIL_SESSION_ID)."""
+    env = os.environ if env is None else env
+    explicit = str(env.get("AMAIL_SESSION_ID") or "").strip()
+    if explicit:
+        return "env:" + explicit[:128]
+    if os.name == "nt" or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
+        return None
+    if "brand" in _SESSION_BRAND_CACHE:
+        return _SESSION_BRAND_CACHE["brand"]
+    found: Optional[str] = None
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,comm="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        table: Dict[int, Tuple[int, str]] = {}
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                table[int(parts[0])] = (int(parts[1]), parts[2])
+        pid, seen = os.getppid(), set()
+        for _ in range(16):
+            if pid <= 1 or pid in seen or pid not in table:
+                break
+            seen.add(pid)
+            parent, comm = table[pid]
+            base = comm.rsplit("/", 1)[-1].lower()
+            if any(needle in base for needle in SESSION_HARNESS_NEEDLES):
+                start = _process_start(pid)
+                if start:
+                    found = f"proc:{pid}:{start}"
+                break
+            pid = parent
+    except (OSError, subprocess.SubprocessError):
+        found = None
+    _SESSION_BRAND_CACHE["brand"] = found
+    return found
+
+
+def _brand_alive(brand: Optional[str]) -> Optional[bool]:
+    """Whether the session behind a brand still runs: True, False, or None when it cannot be told."""
+    if not brand or not brand.startswith("proc:"):
+        return None
+    try:
+        _, pid_s, start = brand.split(":", 2)
+        pid = int(pid_s)
+    except ValueError:
+        return None
+    now = _process_start(pid)
+    if now is None:
+        # Not listed: gone, unless this process cannot list others at all (a sandbox, say).
+        return False if _process_start(os.getpid()) else None
+    return now == start
+
+
+def owned_by_session(rec: Dict[str, Any], brand: Optional[str]) -> bool:
+    """The endorsement was minted by this session. Where neither side can tell sessions apart,
+    the address decides, as it is the only identity left."""
+    rec_brand = rec.get("session")
+    if rec_brand is None and brand is None:
+        return True
+    return rec_brand == brand
+
+
+def _left_behind(rec: Dict[str, Any], now_ts: float) -> bool:
+    """An endorsement another session at this address minted, whose session has ended: its
+    process is gone, or (when that cannot be told) it has gone stale."""
+    alive = _brand_alive(rec.get("session"))
+    if alive is not None:
+        return not alive
+    return endorsement_status(rec, now_ts) == "stale"
+
+
 def caller_is_minter(caller: str, minter: str, cfg: Dict[str, Any]) -> bool:
     """The caller's derived address is the minter's: same harness and project, and the minter's UI
     when the minter names one."""
@@ -6642,9 +6752,12 @@ def claim_core(
     claim whose message is still in the inbox; the next claim finishes the move without burning a
     second ticket.
 
+    Only endorsements this session minted (its brand) are claimed. With no IDs, open endorsements
+    an ended session at the same address left behind are revoked and returned as 'inherited'.
+
     Exit codes: 0 claimed, 4 an endorsement entered its expiry warning (once per expiry), 5 nothing
     arrived before the timeout, 6 every listed endorsement has ended (with no IDs: this session holds
-    no open endorsement).
+    no open endorsement), 9 inherited endorsements were revoked and need the owner's word.
     """
     eids: List[str] = []
     for raw in eids_raw:
@@ -6652,6 +6765,7 @@ def claim_core(
         if eid not in eids:
             eids.append(eid)
     all_mine = not eids
+    brand = session_brand()
     cfg = load_config(home)
     path = _endorsements_path(home)
     deadline = time.time() + max(0.0, float(timeout_s))
@@ -6674,12 +6788,39 @@ def claim_core(
         with _StateTableLock(path):
             table = load_endorsements(home)
             if all_mine:
-                eids = [
-                    eid
+                at_address = [
+                    (eid, rec)
                     for eid, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
                     if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
                     and endorsement_status(rec) not in ("revoked", "expired")
                 ]
+                # Endorsements an ended session at this address left behind are never claimed:
+                # they are revoked, and the owner hears about them and decides whether to mint
+                # them again here. Those of a session still running are not touched.
+                now_ts = time.time()
+                left = [
+                    rec
+                    for _, rec in at_address
+                    if not owned_by_session(rec, brand)
+                    and endorsement_status(rec, now_ts) != "spent"
+                    and _left_behind(rec, now_ts)
+                ]
+                if left:
+                    for rec in left:
+                        rec["revoked_at"] = format_iso_timestamp(now_local())
+                        rec["revoke_reason"] = "minted by an earlier session at this address; revoked by its successor"
+                    _save_endorsements(home, table)
+                    views = []
+                    return (
+                        {
+                            "event": "inherited",
+                            "endorsement": None,
+                            "inherited": [endorsement_view(rec, now_ts) for rec in left],
+                            "held": [],
+                        },
+                        9,
+                    )
+                eids = [eid for eid, rec in at_address if owned_by_session(rec, brand)]
                 if not eids:
                     views = []
                     return _result("ended", None), 6
@@ -6691,6 +6832,11 @@ def claim_core(
                     raise AmailError(
                         f"Endorsement {eid} was minted by {rec.get('minter')}; only that session claims it "
                         f"(this session is {caller})."
+                    )
+                if not owned_by_session(rec, brand):
+                    raise AmailError(
+                        f"Endorsement {eid} was minted by another session at {rec.get('minter')}; this session does "
+                        "not claim it. Tell the owner, who can revoke it or mint a new one here."
                     )
             now_ts = time.time()
             # A spent endorsement still finishes a claim it recorded before a crash.
@@ -6799,11 +6945,14 @@ def cmd_endorse(args: argparse.Namespace) -> int:
         return 0
     if args.revoke or args.revoke_all:
         minter = None
+        own: Any = False
         if args.revoke_all:
             minter = args.minter or detect_session_identity(home).get("address")
             if not minter:
                 raise AmailError("Could not auto-detect the minter; pass --minter.")
-        revoked = revoke_endorsements_core(home, eid=args.revoke, minter=minter, reason=args.reason)
+            if not args.minter:
+                own = session_brand()  # this session's own, not another live session's at the same address
+        revoked = revoke_endorsements_core(home, eid=args.revoke, minter=minter, reason=args.reason, session=own)
         if args.json:
             print(json.dumps({"revoked": revoked}, indent=2))
         elif not revoked:
@@ -6877,6 +7026,11 @@ def cmd_claim(args: argparse.Namespace) -> int:
         print(f"Subject:    {meta.get('subject')}")
         print(wrap_untrusted_body(hit["message"]["body"]))
         print(f"Reply with: amail reply {meta.get('id')} (it goes to {meta.get('from')} only)")
+    elif hit["event"] == "inherited":
+        print("An earlier session at this address left endorsements behind. They are revoked; none was claimed:")
+        for old in hit.get("inherited") or []:
+            _print_endorsement(old)
+        print("Tell the owner, and ask whether to mint them again in this session. Then start the wait again.")
     elif hit["event"] == "expiring":
         print(
             f"Endorsement {view['id']} ({tickets_label(view)}, \"{view['words']}\") expires at {view['expires_at']}. "
@@ -6902,7 +7056,7 @@ def pending_core(home: Path, self_addr: str) -> Dict[str, Any]:
     me = format_address(agent, scope)
     current = now_local()
 
-    expecting = list_endorsements_core(home, minter=me)
+    expecting = list_endorsements_core(home, minter=me, session=session_brand())
 
     replied_to: set = set()
     open_sent: List[Tuple[str, Path, Dict[str, Any]]] = []

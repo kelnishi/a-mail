@@ -78,7 +78,9 @@ Each code works once, with one request, so a code that shows up in a transcript 
 
 ## Claiming
 
-Only the minter claims. `claim` derives the caller's address and refuses an endorsement another session minted, the same derivation a spend uses.
+Only the minting session claims. An address names a project and a UI, and every later session there derives the same one, so an address alone would hand one session's endorsements to the next. Each endorsement is therefore **branded** at mint with the session that minted it: the harness process that both the session's MCP server and its shell commands run under, by process ID and start time. `AMAIL_SESSION_ID` sets the brand where the process list is not available. `claim` and `extend` act only on endorsements with the caller's address and brand. Where neither the endorsement nor the caller has a brand, the address alone decides, because it is the only identity left.
+
+**Endorsements left behind.** When a session's `claim` (with no IDs) finds open endorsements at its address that another session minted, and that session has ended (its process is gone or, where that cannot be told, the endorsement has gone stale), it revokes them, claims nothing, and returns `inherited` (exit `9`) with their details. The minter's agent tells the owner and asks whether to mint them again in this session. Endorsements of a session still running are left alone. `--revoke-all` and `pending` cover only the calling session's own.
 
 The minter runs `amail claim --timeout 7200 --json` as a background task (MCP `amail_claim` waits at most 45 seconds). With no IDs it covers every open endorsement this session minted and reads that list again on each poll, so one wait started after the first mint also covers later ones. Naming IDs (`amail claim <id> [<id> ...]`) limits it to those. Each poll refreshes the heartbeat of each endorsement it covers and reads the minter's inbox for requests whose `ticket` names one, oldest first. The first that passes every check is claimed: one ticket burns and the message moves to `processing/`, under one lock, so two claims never spend one ticket.
 
@@ -95,6 +97,7 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 | :--- | :--- |
 | `0` | `claimed`: the request, with its frontmatter and untrusted body |
 | `4` | `expiring`: an open endorsement entered its warning window; reported once per expiry |
+| `9` | `inherited`: endorsements an ended session at this address left behind were revoked; the result lists them |
 | `5` | `timeout`: nothing arrived |
 | `6` | `revoked`, `expired` or `spent`: the endorsement has ended (`ended` when several are covered and all have ended, or when this session holds no open endorsement) |
 
@@ -137,11 +140,11 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | :--- | :--- |
 | Expiry required, at most 7 days; 1 to 100 tickets | `amail endorse` |
 | A mint PIN, when the owner set one; five wrong PINs lock minting for an hour | `amail endorse` |
-| Only the minter extends, to a later expiry within 7 days of now | `amail endorse --extend` |
+| Only the minting session extends, to a later expiry within 7 days of now | `amail endorse --extend` |
 | An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; no tickets on other nodes; a valid unused spend code where required | `amail send --ticket` |
-| Only the minter claims; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
+| Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
 | Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
