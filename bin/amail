@@ -19,6 +19,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.9.1"
+VERSION = "0.10.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -915,6 +916,39 @@ def collect_unqualified_inbox_hints(
             "count": len(unqualified_threads),
             "threads": unqualified_threads[:5],
         }
+    ]
+
+
+def collect_other_scope_hints(
+    home: Path,
+    cfg: Dict[str, Any],
+    harness: str,
+    ui: Optional[str],
+    scope: Optional[str],
+) -> List[Dict[str, Any]]:
+    """When checking '[<ui>.]<harness>/<scope>', name unread mail in the same harness inbox addressed
+    to another project, which the check hides. A session named differently from what its senders
+    expect (a folder name, a project they guessed) otherwise never learns the mail is there."""
+    if not scope:
+        return []
+    registered = set((cfg.get("agents") or {}).keys())
+    by_addr: Dict[str, List[str]] = {}
+    for _, path in iter_state_files(home, state="inbox", agent=harness):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        msg_scope = address_scope(meta.get("to"))
+        if msg_scope is None or msg_scope == scope:
+            continue
+        _, msg_ui, _ = resolve_agent_routing(meta.get("to"), registered_agents=registered)
+        if msg_ui is not None and ui is not None and msg_ui != ui:
+            continue
+        addr = format_address(f"{msg_ui}.{harness}" if msg_ui else harness, msg_scope)
+        by_addr.setdefault(addr, []).append(str(meta.get("thread_name") or meta.get("id") or path.stem))
+    return [
+        {"agent": addr, "count": len(threads), "threads": threads[:5], "kind": "other_project"}
+        for addr, threads in sorted(by_addr.items())
     ]
 
 
@@ -4205,7 +4239,9 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     undeliverable = get_undeliverable_for_sender(home, harness, scope=scope, model=model, ui=ui, acknowledge=True)
     ticket_spends = get_ticket_spends_for(home, harness, scope)
-    also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope)
+    also_unread = collect_unqualified_inbox_hints(home, cfg, harness, ui, scope) + collect_other_scope_hints(
+        home, cfg, harness, ui, scope
+    )
     endorsements = endorsement_check_core(home, display_addr)
 
     limit = max(1, int(args.limit))
@@ -7386,6 +7422,31 @@ def endorsement_check_core(home: Path, caller: str) -> Dict[str, Any]:
     return out
 
 
+def _nearby_open_endorsements(table: Dict[str, Any], caller: str, cfg: Dict[str, Any], now_ts: float) -> List[Dict[str, Any]]:
+    """Open endorsements minted at an address of the caller's harness and UI but another project."""
+    registered = set((cfg.get("agents") or {}).keys())
+    try:
+        c_harness = agent_harness(caller, registered_agents=registered)
+        c_ui = agent_ui(caller, registered_agents=registered)
+    except AmailError:
+        return []
+    found: List[Dict[str, Any]] = []
+    for rec in table.values():
+        minter = str(rec.get("minter") or "")
+        if endorsement_status(rec, now_ts) not in ("live", "stale") or caller_is_minter(caller, minter, cfg):
+            continue
+        try:
+            if agent_harness(minter, registered_agents=registered) != c_harness:
+                continue
+            m_ui = agent_ui(minter, registered_agents=registered)
+        except AmailError:
+            continue
+        if m_ui and c_ui and m_ui != c_ui:
+            continue
+        found.append({"id": rec.get("id"), "minter": minter, "spender": rec.get("spender"), "expires_at": rec.get("expires_at")})
+    return found
+
+
 def caller_is_minter(caller: str, minter: str, cfg: Dict[str, Any]) -> bool:
     """The caller's derived address is the minter's: same harness and project, and the minter's UI
     when the minter names one."""
@@ -7428,9 +7489,9 @@ def claim_core(
     once when this session holds none of its own; otherwise with the result the wait ends on).
 
     Exit codes: 0 claimed, 4 an endorsement entered its expiry warning (once per expiry), 5 nothing
-    arrived before the timeout, 6 every listed endorsement has ended (with no IDs: this session holds
-    no open endorsement), 9 inherited endorsements were revoked and need the owner's word.
-    """
+    arrived before the timeout, 6 every listed endorsement has ended (with no IDs: 'ended' when this
+    wait covered endorsements that have all ended, 'none_found' when none was ever open at this
+    address), 9 inherited endorsements were revoked and need the owner's word."""
     eids: List[str] = []
     for raw in eids_raw:
         eid = validate_endorsement_id(raw, field="endorsement")
@@ -7489,6 +7550,11 @@ def claim_core(
                     # Nothing of this session's own to wait on: the owner's word comes first.
                     views = []
                     return _result("inherited", None), 9
+                if not eids and not seen:
+                    # Nothing was ever open at this address: say so, and name open endorsements of the
+                    # same harness at another project, the usual cause (a session named differently
+                    # where it minted).
+                    return _result("none_found", None, address=caller, nearby=_nearby_open_endorsements(table, caller, cfg, now_ts)), 6
                 if not eids:
                     # Name what ended (expired, revoked or spent), not just that nothing is left.
                     views = [endorsement_view(table[eid], now_ts) for eid in seen if eid in table]
@@ -7739,6 +7805,14 @@ def cmd_claim(args: argparse.Namespace) -> int:
     elif hit["event"] == "timeout":
         names = ", ".join(args.endorsement) or "this session's endorsements"
         print(f"No request spent a ticket of {names} within {hit['timeout_seconds']:g}s.", file=sys.stderr)
+    elif hit["event"] == "none_found":
+        print(f"{hit.get('address')} minted no open endorsement, so there is nothing to claim.", file=sys.stderr)
+        for near in hit.get("nearby") or []:
+            print(
+                f"  {near['id']} was minted at {near['minter']} (for {near['spender']}, until {near['expires_at']}); "
+                f"claim it from that address (amail whoami shows this session's).",
+                file=sys.stderr,
+            )
     elif hit["event"] == "ended":
         ended = ", ".join(f"{v['id']} ({v['status']})" for v in hit.get("endorsements") or []) if not args.endorsement else ""
         print(f"No open endorsement is left to claim from{': ' + ended if ended else ''}.", file=sys.stderr)
@@ -8759,7 +8833,12 @@ def detect_project_scope(
     start_dir: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Derive a clean project scope from git repo root (or host project root / explicit CWD)."""
+    """Derive a clean project scope: the enclosing git root, else a control-plane project root, else
+    the folder itself.
+
+    The CLI and the MCP server name one session the same way, so a ticket minted through either is
+    claimed by the other. Home, the filesystem root and temporary folders name no project: a command
+    run there is not working in one."""
     environ = env if env is not None else os.environ
     try:
         cwd = Path(start_dir).expanduser().resolve() if start_dir else Path.cwd().resolve()
@@ -8788,13 +8867,7 @@ def detect_project_scope(
             break
         probe = probe.parent
 
-    # 2. If caller explicitly passed a non-git project cwd (not $HOME or /), use its basename
-    if start_dir and cwd not in ignored_dirs and cwd.name:
-        slug = _slugify_scope_name(cwd.name)
-        if slug:
-            return slug, f"cwd:{cwd}"
-
-    # 3. Control-plane project root env var (e.g. T3CODE_PROJECT_ROOT)
+    # 2. Control-plane project root env var (e.g. T3CODE_PROJECT_ROOT), when no cwd was named
     if not start_dir:
         for key in ("T3CODE_PROJECT_ROOT", "CONDUCTOR_WORKSPACE_PATH"):
             raw_root = str(environ.get(key, "")).strip()
@@ -8809,7 +8882,30 @@ def detect_project_scope(
                 if slug:
                     return slug, f"env:{key}"
 
+    # 3. The folder itself, named or the process's own, unless it is home, / or a temporary folder
+    if cwd not in ignored_dirs and cwd.name and not _is_temporary_dir(cwd, environ):
+        slug = _slugify_scope_name(cwd.name)
+        if slug:
+            return slug, f"cwd:{cwd}"
+
     return None, None
+
+
+def _is_temporary_dir(path: Path, environ: Mapping[str, str]) -> bool:
+    """A folder under a temporary root (/tmp, /var/folders, $TMPDIR, %TEMP%) is scratch space, not a project."""
+    roots: List[Path] = []
+    for raw in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders",
+                environ.get("TMPDIR", ""), environ.get("TEMP", ""), environ.get("TMP", ""), tempfile.gettempdir()):
+        if not raw:
+            continue
+        try:
+            roots.append(Path(raw).expanduser().resolve())
+        except OSError:
+            continue
+    for root in roots:
+        if path == root or root in path.parents:
+            return True
+    return False
 
 
 def detect_session_identity(

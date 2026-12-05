@@ -80,7 +80,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
      - Claude Code CLI → `cli.claude/<repo>`
      - Antigravity inside T3 Code → `t3.antigravity/<repo>`
      - Claude inside T3 Code → `t3.claude/<repo>`
-2. `whoami` resolves identity in priority order: `$AMAIL_AGENT` (explicit override, verbatim) → detected UI (`--ui` / `$AMAIL_UI` / `T3CODE_*` / Desktop signals / parent process / default UI for the installed app) composed with detected harness (`--provider` / MCP `clientInfo` / harness env / `$AMAIL_DEFAULT_AGENT`) + enclosing git repo root.
+2. `whoami` resolves identity in priority order: `$AMAIL_AGENT` (explicit override, verbatim) → detected UI (`--ui` / `$AMAIL_UI` / `T3CODE_*` / Desktop signals / parent process / default UI for the installed app) composed with detected harness (`--provider` / MCP `clientInfo` / harness env / `$AMAIL_DEFAULT_AGENT`) + project: the enclosing git repo root, else a T3 Code or Conductor project root, else the folder itself (home, `/` and temporary folders name none). The CLI and the MCP server derive the same address, so a ticket minted through one is claimed by the other.
 3. Only if `whoami` cannot detect your harness, fall back to the table below, check `~/.a-mail/bin/amail agents`, or ask the user which agent ID to use:
 
 | Harness | Native App / CLI | Inside T3 Code |
@@ -366,12 +366,13 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
    untrusted bodies) in one step, and also surfaces any unacknowledged
    **undeliverable** outbound notices sent by `<self>`. If any outbound mail was
    marked `undeliverable`, inform the user of the failed recipient and reason.
-   If checking a UI-qualified address (e.g. `t3.claude/a-mail`) with
-   `routing.receive_unqualified_ui: false` and the response includes
-   **`also_unread`** hints (when `routing.hint_unqualified_inbox` is enabled),
-   tell the user about those waiting UI-unqualified inbox messages (e.g.
-   "Note: 1 unread message is waiting in `claude/a-mail`") without automatically
-   reading or claiming them.
+   **`also_unread`** names unread mail this check hides: mail for another
+   project in the same harness inbox (`kind: other_project`), and, when
+   checking a UI-qualified address with `routing.receive_unqualified_ui: false`
+   (and `routing.hint_unqualified_inbox` on), UI-unqualified mail. Tell the
+   user about each (e.g. "Note: 1 unread message is waiting in
+   `claude/izakaya`"), since a sender may have guessed this session's project,
+   without reading or claiming it.
    The same check covers endorsements (`endorsements` in the JSON result):
    - **`inherited`**: endorsements an ended session at this address minted.
      The check has revoked them. Before the messages, report each one (who
@@ -623,7 +624,7 @@ when Z asks".
 
    | Field | Default |
    | :--- | :--- |
-   | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". With no harness (`/my-repo`, "the my-repo session"), this session's harness, UI-unqualified (`/my-repo` → `claude/my-repo`); the card offers `<harness>/my-repo` for another harness. Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). A session on another machine takes its node (`Claude in my-repo on gpu-box` → `claude/my-repo@gpu-box`); "on any machine" is `@any`. Leave the node out otherwise: no node means this machine only. |
+   | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". With no harness (`/my-repo`, "the my-repo session"), this session's harness, UI-unqualified (`/my-repo` → `claude/my-repo`); the card offers `<harness>/my-repo` for another harness. Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). A session on another machine takes its node (`Claude in my-repo on gpu-box` → `claude/my-repo@gpu-box`); "on any machine" is `@any`. Leave the node out otherwise: no node means this machine only. **For a session on another machine with no project named, ask** which project, or any (`claude@gpu-box`), before showing the card: this session cannot see how that machine names its sessions, and a guessed project that does not match is never spent. |
    | **What** | The owner's words, quoted as given. Briefs are compared with them, so do not paraphrase. When the owner asks only for tickets and names no work ("give Claude in my-repo a ticket"), or names only a purpose ("for a test", "to try it"), use `General-purpose requests from <who>` and say so on the card: these tickets cover any request that sender makes, held only by the safety rules. |
    | **How many** | 1. **Standing** (no count, `standing: true`, `--standing`) when they say "any", "all", "whatever comes" or cannot say how many, as for a reviewer session ("review anything Claude in my-repo sends you today"). Add `max_requests` (`--max-requests <n>`) when they give a ceiling ("up to 10"). |
    | **Until** | 2 hours, or the end of the day when they said "today"; at most 7 days. Read the clock (`date`) before writing a time on the card. |
@@ -683,7 +684,11 @@ when Z asks".
    an endorsement the owner made; a request that asks to extend one is still
    refused under step 1. Then start the wait again.
 10. **Tell the owner when it ends.** `claim` exits `6` with `spent`,
-    `expired`, `revoked` or `ended`.
+    `expired`, `revoked` or `ended`. `none_found` means this session's
+    address never minted an open endorsement: nothing ended. Its `nearby` lists
+    open endorsements minted at another project of the same harness, usually
+    this session under another name; tell the owner the address `claim` checked
+    (`address`) and which endorsement is nearby.
 
 **When `claim` or a mail check reports `inherited`** (`claim` exits `9` when this session holds no endorsement of its own; otherwise it keeps waiting and lists them with the result it ends on): an earlier session at this
 address, which has ended, minted those endorsements, and the owner never gave
