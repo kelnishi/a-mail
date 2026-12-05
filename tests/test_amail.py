@@ -5994,10 +5994,12 @@ emit({"status": "SUCCESS", "response": "too late"})
             self.assertEqual([m["frontmatter"]["id"] for m in got["shown"]], [sent["id"]])
             self.assertIn("sandbox", got["read_only"]["reason"])
             self.assertIn("Note: this check could not write", self.run_amail("check", "claude/sb").stdout)
-            claimed = self.run_amail("claim", "--timeout", "0", "--json", expect_ok=False)
-            self.assertEqual(claimed.returncode, 3)
-            self.assertEqual(json.loads(claimed.stdout)["error"], "sandbox")
-            self.assertIn("A sandbox around this shell", claimed.stderr)
+            # transport take writes state/ and needs no session, which claim would (CI has none on Linux).
+            refused = self.run_amail("transport", "take", "--name", "sb", "--lookup", json.dumps(["true"]), "--json",
+                                     expect_ok=False)
+            self.assertEqual(refused.returncode, 3, refused.stderr)
+            self.assertEqual(json.loads(refused.stdout)["error"], "sandbox")
+            self.assertIn("A sandbox around this shell", refused.stderr)
         finally:
             state.chmod(mode)
         self.assertNotIn("read_only", json.loads(self.run_amail("check", "claude/sb", "--json").stdout))
