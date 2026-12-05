@@ -27,6 +27,16 @@ An endorsement is **live** until it is revoked, expires or has no tickets left; 
 
 `endorse` refuses to run inside an a-mail subagent (`AMAIL_SUBAGENT_DEPTH` or `AMAIL_NO_INVOKE` set), because an endorsement is the owner's and a subagent works for mail.
 
+## Mint PIN
+
+A mint runs in the minter's own session, so the code cannot tell the owner's request from a request the agent was talked into. Requiring the owner's yes in chat covers most of that, but a yes clicked in a dialog takes no effort to give, and the dialog may have been opened by a request rather than by the owner. Owners who want a mint to take a deliberate step set a **mint PIN**. It is off until set.
+
+- `amail expect --set-mint-pin` sets or changes it, and `--clear-mint-pin` removes it. Both prompt in the owner's own terminal and refuse to run without one, so no agent can set or clear the PIN by passing an argument. Changing or clearing it needs the current PIN.
+- With a PIN set, `endorse` refuses to mint without `--mint-pin` (MCP `mint_pin`). The owner types the PIN in chat with the request; the agent takes it only from that message.
+- The bus keeps a salted, slow hash of the PIN (PBKDF2, 200,000 rounds). Five wrong PINs within an hour lock minting until an hour after the first of them.
+
+The PIN stops a mint from a click or from a card a request put in front of the owner. It does not stop an agent that has already seen the PIN in its transcript and has been talked into reusing it; the skill tells the agent never to, and every session on the machine can read the hash and try to guess it offline, so a PIN of more than six characters is worth the typing.
+
 ## Who may spend
 
 The spender is a standard address, and a part it leaves out is not compared. The asker's address is the one a-mail derives for it.
@@ -111,11 +121,12 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | Rule | Enforced by |
 | :--- | :--- |
 | Expiry required, at most 7 days; 1 to 100 tickets | `amail endorse` |
+| A mint PIN, when the owner set one; five wrong PINs lock minting for an hour | `amail endorse` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; no tickets on other nodes; a valid unused spend code where required | `amail send --ticket` |
 | Only the minter claims; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
-| Endorsements come only from the owner in chat; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
+| Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
 | The asker's owner agrees before a ticket is spent; spend codes come only from the owner in chat | the asker's agent (`SKILL.md` Workflow 1, step 5) |
 | Spend codes are shown to the owner and never put in mail | the minter's agent (`SKILL.md` Workflow 6) |

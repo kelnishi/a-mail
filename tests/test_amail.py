@@ -1451,6 +1451,60 @@ class TestAmailCLI(unittest.TestCase):
         out = json.loads(self.run_amail("read", msg_id, "--json").stdout)
         return out.get("frontmatter") or out.get("meta") or out
 
+    def test_mint_pin_is_optional_and_gates_minting_when_set(self) -> None:
+        self.run_amail("init")
+        mod = self._load_amail_module()
+        # Off by default: minting needs no PIN.
+        self.assertFalse(mod.mint_pin_required(self.home))
+        self.assertTrue(self._endorse()["id"].startswith("end_"))
+
+        # Setting and clearing need an interactive terminal, so an agent cannot pass a PIN as an argument.
+        out = self.run_amail("endorse", "--set-mint-pin", expect_ok=False)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("in your own terminal", out.stderr)
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, "12345", None)  # too short
+
+        mod.set_mint_pin_core(self.home, "correct-horse", None)
+        self.assertTrue(mod.mint_pin_required(self.home))
+        stored = (self.home / "state" / "mint_pin.json").read_text(encoding="utf-8")
+        self.assertNotIn("correct-horse", stored)
+
+        refused = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                           "--expires", "1h", expect_ok=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("mint PIN", refused.stderr)
+        wrong = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                         "--expires", "1h", "--mint-pin", "nope-nope", expect_ok=False)
+        self.assertIn("Wrong mint PIN (1 of 5", wrong.stderr)
+        self.assertTrue(self._endorse("--mint-pin", "correct-horse")["id"].startswith("end_"))
+
+        # Five wrong PINs in an hour lock minting, even with the right one.
+        for _ in range(5):
+            self._endorse_raw_fail("--mint-pin", "bad-guess!")
+        locked = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                          "--expires", "1h", "--mint-pin", "correct-horse", expect_ok=False)
+        self.assertIn("locked", locked.stderr)
+
+        # Changing or clearing needs the current PIN (and is also refused while locked).
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, None, "correct-horse")
+        rec = json.loads(stored)
+        rec_now = json.loads((self.home / "state" / "mint_pin.json").read_text(encoding="utf-8"))
+        rec_now["failures"] = []
+        (self.home / "state" / "mint_pin.json").write_text(json.dumps(rec_now), encoding="utf-8")
+        with self.assertRaises(mod.AmailError):
+            mod.set_mint_pin_core(self.home, None, "wrong-pin")
+        self.assertFalse(mod.set_mint_pin_core(self.home, None, "correct-horse"))
+        self.assertFalse(mod.mint_pin_required(self.home))
+        self.assertTrue(self._endorse()["id"].startswith("end_"))
+        self.assertTrue(rec["salt"])
+
+    def _endorse_raw_fail(self, *extra: str) -> None:
+        out = self._as("cli.claude/a-mail", "endorse", "--for", "claude/other", "--words", "w", "--tickets", "1",
+                       "--expires", "1h", *extra, expect_ok=False)
+        self.assertNotEqual(out.returncode, 0)
+
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")
         self.run_amail("node", "set", "gpu-box")
