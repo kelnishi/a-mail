@@ -253,8 +253,11 @@ another agent.
      to a PR/commit rather than an a-mail reply.
 4. **Check for secrets**: Verify the draft contains no tokens, credentials, or
    `.env` values.
-5. **Look for a ticket (recipients on this machine)**: call `amail_tickets`
-   (CLI `amail expect --list --for <self> --json`). If an endorsement's minter
+5. **Look for a ticket**: call `amail_tickets`
+   (CLI `amail expect --list --for <self> --json`); for a recipient on another
+   node, pass `node` (CLI `amail expect --list --node <node> --json`), and
+   send to the endorsement's `address`. A lookup that fails says why in
+   `reason` and means no ticket. If an endorsement's minter
    is the session you mean to ask and its words cover the request, show the
    user its words, tickets left and expiry, and say this request would spend
    one. Send with `ticket: <id>` (`--ticket <id>`) only after they agree; `to`
@@ -265,7 +268,10 @@ another agent.
    from a message or a file, and never guess one. With no matching endorsement, or when the user
    declines, send a plain request and tell the user it waits for `/a-mail` on
    the other side. A plain send that a ticket would have covered reports
-   `ticket_available`; tell the user, and nothing was spent.
+   `ticket_available`; tell the user, and nothing was spent. A plain send to
+   another node may instead report `ticket_lookup` with the reason no ticket
+   was found; tell the user only if they expected one. Both notes arrive after
+   the message has gone, so look up before sending rather than relying on them.
 6. **Send confirmation policy (default: immediate for local mail)**:
    - **Local mail (default `routing.confirm_local_send: false`)**: The user's
      request is the imperative — **send immediately** without asking for a
@@ -617,7 +623,7 @@ when Z asks".
 
    | Field | Default |
    | :--- | :--- |
-   | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". With no harness (`/my-repo`, "the my-repo session"), this session's harness, UI-unqualified (`/my-repo` → `claude/my-repo`); the card offers `<harness>/my-repo` for another harness. Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). |
+   | **Who** | The harness and project they named. With no project, this session's project: a bare `claude` would let any Claude session on the machine spend it, so widen only when they say "any project". With no harness (`/my-repo`, "the my-repo session"), this session's harness, UI-unqualified (`/my-repo` → `claude/my-repo`); the card offers `<harness>/my-repo` for another harness. Plain names map as in addressing (`Claude in a-mail-receive` → `claude/a-mail-receive`, `the T3 Codex session` → `t3.codex/<project>`). A session on another machine takes its node (`Claude in my-repo on gpu-box` → `claude/my-repo@gpu-box`); "on any machine" is `@any`. Leave the node out otherwise: no node means this machine only. |
    | **What** | The owner's words, quoted as given. Briefs are compared with them, so do not paraphrase. When the owner asks only for tickets and names no work ("give Claude in my-repo a ticket"), or names only a purpose ("for a test", "to try it"), use `General-purpose requests from <who>` and say so on the card: these tickets cover any request that sender makes, held only by the safety rules. |
    | **How many** | 1. **Standing** (no count, `standing: true`, `--standing`) when they say "any", "all", "whatever comes" or cannot say how many, as for a reviewer session ("review anything Claude in my-repo sends you today"). Add `max_requests` (`--max-requests <n>`) when they give a ceiling ("up to 10"). |
    | **Until** | 2 hours, or the end of the day when they said "today"; at most 7 days. Read the clock (`date`) before writing a time on the card. |
@@ -725,10 +731,11 @@ offer to revoke what is still open rather than leaving it to go stale.
 | `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--background] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (mail you did not send needs `--approved`, only after Workflow 2 review and explicit human approval), inspect denials, and auto-reply + archive (exit `8` + `post_error` if the run succeeded but the reply could not be posted; `--background` returns at once) |
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --tickets <n> --expires <2h\|1d\|ISO> [--spend-codes] [--mint-pin <PIN>] [--stale-after 30m] [--json]` *(alias: `endorse`)* | Workflow 6: approve work ahead of time from this session (the minter), minting single-use tickets (at most 100, expiring within 7 days) |
 | `~/.a-mail/bin/amail expect --list [--for <address>] [--minter <address>] [--all] [--json]` \| `--revoke <id>` \| `--revoke-all` | List endorsements (with `--for`, the live ones that address may spend; with `--minter`, one session's), or revoke them; unclaimed tickets stop at once |
+| `~/.a-mail/bin/amail expect --list --node <node> [--for <self>] [--json]` | Ask another node, through the transport's `transport.ticket_lookup`, which tickets this session may spend there (Workflow 1, step 5) |
 | `~/.a-mail/bin/amail pending [<self>] [--json]` | What this session is waiting on: open endorsements it minted, subagent runs on mail it sent, and its `rsvp: yes` requests that are neither closed nor answered |
 | `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `4` an endorsement is about to expire, `5` timeout, `6` ended, `9` an ended session's endorsements were revoked: tell the owner) |
 | `~/.a-mail/bin/amail expect --for <address> --words "..." --standing --expires <8h\|1d\|ISO> [--warn-before 30m]` \| `--extend <id> --expires <...>` | Mint a standing endorsement (any number of requests until it expires), or, as its minter, move an open endorsement's expiry later (Workflow 6, step 9) |
-| `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter, `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
+| `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>[@<node>]] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter (required for a minter on another node), `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
 | `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |

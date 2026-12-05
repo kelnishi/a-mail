@@ -1036,11 +1036,12 @@ class TestAmailCLI(unittest.TestCase):
             "claude/other", "--to", "codex/a-mail", "--ticket", eid, "--subject", "x", "--body", "y", expect_ok=False
         )
         self.assertIn("minted by cli.claude/a-mail", wrong_to.stderr)
-        remote = self._spend(
+        # A ticket for another node's minter is spooled with the request; that node's claim checks it.
+        remote = json.loads(self._spend(
             "claude/other", "--to", "cli.claude/a-mail@gpu-box", "--ticket", eid,
-            "--subject", "x", "--body", "y", expect_ok=False,
-        )
-        self.assertIn("this machine", remote.stderr)
+            "--subject", "x", "--body", "y", "--json",
+        ).stdout)
+        self.assertEqual((remote["target_node"], remote["ticket"]), ("gpu-box", eid))
         sent = json.loads(self._spend(
             "t3.claude/other", "--ticket", eid, "--reply-to", "codex/third",
             "--subject", "Run tests", "--body", "Please run them.", "--json",
@@ -1125,7 +1126,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("at least one minute", mint_fails("--tickets", "1", "--expires", "10s"))
         self.assertIn("1 to 100", mint_fails("--tickets", "0", "--expires", "1h"))
         self.assertIn("1 to 100", mint_fails("--tickets", "101", "--expires", "1h"))
-        self.assertIn("another node", mint_fails("--for", "claude/other@gpu-box", "--tickets", "1", "--expires", "1h"))
+        self.assertIn("names a model", mint_fails("--for", "claude.opus/other@gpu-box", "--tickets", "1", "--expires", "1h"))
         # The minter is the session that mints; it cannot mint for another.
         self.assertIn("minted by this session", mint_fails("--minter", "claude/elsewhere", "--tickets", "1", "--expires", "1h"))
         # A headless subagent never mints: the endorsement is the owner's, given in chat.
@@ -1170,7 +1171,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(self._claim(stale, expect_ok=False).returncode, 5)
         send_with(stale)
 
-        # Mail from another machine or a relay is never claimed, even with a matching ticket.
+        # Mail from another machine is held when the spender names only this machine.
         remote = (
             "---\n"
             'id: "amail_remote_1"\n'
@@ -1185,7 +1186,7 @@ class TestAmailCLI(unittest.TestCase):
         hit = json.loads(self._claim(stale, "--json").stdout)
         self.assertEqual(hit["event"], "claimed")
         self.assertNotEqual(hit["message"]["frontmatter"]["id"], "amail_remote_1")
-        self.assertIn("another machine", hit["held"][0]["reason"])
+        self.assertIn("does not match the endorsement's spender", hit["held"][0]["reason"])
         dup_ticket = remote.replace('id: "amail_remote_1"', 'id: "amail_remote_2"').replace(
             "subject:", f'ticket: "{stale}"\nsubject:'
         )
@@ -1275,7 +1276,7 @@ class TestAmailCLI(unittest.TestCase):
         rec = self._endorse("--spend-codes")
         eid, codes = rec["id"], rec["spend_codes"]
         self.assertEqual(len(codes), 2)
-        self.assertTrue(all(re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}", c) for c in codes))
+        self.assertTrue(all(re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{3}-[0-9A-HJKMNP-TV-Z]{3}", c) for c in codes))
         # The codes are shown once: never in a listing or on the bus.
         listed = json.loads(self.run_amail("endorse", "--list", "--for", "claude/other", "--json").stdout)["endorsements"][0]
         self.assertTrue(listed["requires_spend_code"])
@@ -1290,6 +1291,8 @@ class TestAmailCLI(unittest.TestCase):
             return self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "y", *extra, expect_ok=expect_ok)
 
         self.assertIn("needs a spend code", spend(expect_ok=False).stderr)
+        self.assertIn("not valid", spend("--spend-code", "000-000", expect_ok=False).stderr)
+        # A 12-character code, as 0.8.0 minted, is still read as a code.
         self.assertIn("not valid", spend("--spend-code", "0000-0000-0000", expect_ok=False).stderr)
         self.assertIn("Invalid spend code", spend("--spend-code", "short", expect_ok=False).stderr)
         self.assertIn("goes with --ticket", self._spend(
@@ -1586,6 +1589,266 @@ class TestAmailCLI(unittest.TestCase):
         self._as(minter, "expect", "--revoke", eid)
         gone = self._as(minter, "expect", "--extend", eid, "--expires", "4h", expect_ok=False)
         self.assertIn("is revoked", gone.stderr)
+
+    FAKE_LOOKUP = """
+import json, os, subprocess, sys, time
+mode, node, _flag, addr = sys.argv[1:5]
+if mode == "fail":
+    print("gateway is not running")
+    sys.exit(1)
+if mode == "slow":
+    time.sleep(5)
+if mode == "garbage":
+    print("not json")
+    sys.exit(0)
+if mode == "none":
+    print(json.dumps({"node": node, "endorsements": [], "reason": "the node lists none"}))
+    sys.exit(0)
+# As the transport does: the minter's node lists what this address, on the node it authenticated, may spend.
+out = subprocess.run(
+    [sys.executable, os.environ["FAKE_AMAIL_BIN"], "expect", "--list", "--for", addr + "@" + os.environ["FAKE_ASKER_NODE"], "--json"],
+    env=dict(os.environ, AMAIL_HOME=os.environ["FAKE_MINTER_HOME"]), capture_output=True, text=True, check=True,
+)
+keep = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code")
+rows = [{k: r[k] for k in keep} for r in json.loads(out.stdout)["endorsements"] if r["status"] == "live"]
+answer = {"node": node, "endorsements": rows}
+if not rows:
+    answer["reason"] = "the node lists none"
+print(json.dumps(answer))
+"""
+
+    def test_tickets_between_nodes_are_looked_up_spent_and_claimed(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        self.assertIn("reserved", self.run_amail("node", "set", "any", expect_ok=False).stderr)
+        minter = "cli.claude/a-mail"
+
+        def mint(spender: str, *extra: str) -> dict:
+            return json.loads(self._as(
+                minter, "expect", "--for", spender, "--words", "run the tests", "--tickets", "3", "--expires", "2h",
+                *extra, "--json",
+            ).stdout)
+
+        # A spender may name a node, or '@any'; this machine's own name means this machine.
+        on_box, anywhere, local = mint("claude/other@gpu-box"), mint("claude/other@any"), mint("claude/other@mac")
+        self.assertEqual((on_box["spender"], anywhere["spender"], local["spender"]),
+                         ("claude/other@gpu-box", "claude/other@any", "claude/other"))
+
+        def listed(addr: str) -> set:
+            rows = json.loads(self.run_amail("expect", "--list", "--for", addr, "--json").stdout)["endorsements"]
+            return {r["id"] for r in rows}
+
+        self.assertEqual(listed("cli.claude/other@gpu-box"), {on_box["id"], anywhere["id"]})
+        self.assertEqual(listed("cli.claude/other@elsewhere"), {anywhere["id"]})
+        self.assertEqual(listed("cli.claude/other"), {anywhere["id"], local["id"]})
+        self.assertIn("one node", self._as(
+            "cli.claude/other", "send", "--to", "claude/x@any", "--subject", "s", "--body", "b", expect_ok=False
+        ).stderr)
+
+        # The asking node: its own bus, and the transport's lookup command.
+        box_home = (Path(self._tmpdir.name) / "box" / ".a-mail").resolve()
+        hook = Path(self._tmpdir.name) / "fake_lookup.py"
+        hook.write_text(self.FAKE_LOOKUP, encoding="utf-8")
+        self.env.update(
+            FAKE_AMAIL_BIN=str(AMAIL_BIN), FAKE_MINTER_HOME=str(self.home), FAKE_ASKER_NODE="gpu-box",
+            AMAIL_TICKET_LOOKUP_TIMEOUT_S="2",
+        )
+
+        def as_box(*args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            saved = self.env
+            self.env = dict(saved, AMAIL_HOME=str(box_home), AMAIL_AGENT="cli.claude/other")
+            try:
+                return self.run_amail(*args, expect_ok=expect_ok)
+            finally:
+                self.env = saved
+
+        def set_hook(mode: str) -> None:
+            as_box("config", "set", "transport.ticket_lookup", json.dumps([sys.executable, str(hook), mode]))
+
+        def deliver(path: str, via: str = "gateway:gpu-box", from_node: str = "gpu-box",
+                    expect_ok: bool = True) -> subprocess.CompletedProcess:
+            args = ["receive", "--file", "-", "--via", via, "--json"]
+            if from_node:
+                args += ["--expected-from-node", from_node]
+            return self.run_amail(*args, stdin_text=Path(path).read_text(encoding="utf-8"), expect_ok=expect_ok)
+
+        as_box("init")
+        as_box("node", "set", "gpu-box")
+        self.assertIn("JSON array", as_box("config", "set", "transport.ticket_lookup", "node x", expect_ok=False).stderr)
+        no_hook = json.loads(as_box("expect", "--list", "--node", "mac", "--json").stdout)
+        self.assertEqual(no_hook["endorsements"], [])
+        self.assertIn("no transport.ticket_lookup", no_hook["reason"])
+
+        set_hook("list")
+        answer = json.loads(as_box("expect", "--list", "--node", "mac", "--json").stdout)
+        self.assertEqual({r["id"] for r in answer["endorsements"]}, {on_box["id"], anywhere["id"]})
+        self.assertEqual({r["address"] for r in answer["endorsements"]}, {"cli.claude/a-mail@mac"})
+        # A plain request to that node says which tickets would have covered it, and spends none.
+        plain = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Plain", "--body", "b",
+                                  "--json").stdout)
+        self.assertEqual({r["id"] for r in plain["ticket_available"]}, {on_box["id"], anywhere["id"]})
+        self.assertNotIn("ticket", plain)
+        for mode, reason in (("none", "lists none"), ("fail", "exited 1"), ("slow", "within 2 s"), ("garbage", "not JSON")):
+            set_hook(mode)
+            got = json.loads(as_box("expect", "--list", "--node", "mac", "--json").stdout)
+            self.assertEqual(got["endorsements"], [], mode)
+            self.assertIn(reason, got["reason"], mode)
+        lookup_failed = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Plain 2", "--body", "b",
+                                          "--json").stdout)
+        self.assertNotIn("ticket_available", lookup_failed)
+        self.assertIn("not JSON", lookup_failed["ticket_lookup"]["reason"])
+
+        # A ticketed request is spooled for the transport, delivered, and claimed by the minter.
+        hint = as_box("send", "--ticket", on_box["id"], "--subject", "x", "--body", "y", expect_ok=False)
+        self.assertIn("--to <minter>@<node>", hint.stderr)
+        spent = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", on_box["id"],
+                                  "--subject", "Run the tests", "--body", "Please run them.", "--json").stdout)
+        self.assertEqual((spent["from"], spent["ticket"], spent["target_node"]), ("cli.claude/other@gpu-box", on_box["id"], "mac"))
+        self.assertIn(f"ticket: {on_box['id']}", Path(spent["path"]).read_text(encoding="utf-8").replace('"', ""))
+        deliver(spent["path"])
+        hit = json.loads(self._claim(on_box["id"], "--json").stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], spent["id"])
+        # The spend names a project on another bus, so the minter's project is shown it.
+        spends = json.loads(self.run_amail("check", "desktop.claude/a-mail", "--json").stdout)["ticket_spends"]
+        self.assertEqual([(s["from"], s.get("from_another_node")) for s in spends], [("cli.claude/other@gpu-box", True)])
+        self.assertEqual(json.loads(self.run_amail("check", "cli.claude/other", "--json").stdout)["ticket_spends"], [])
+
+        # Its reply goes to the sender's node, and to no other address.
+        refused = self.run_amail("reply", spent["id"], "--from", minter, "--to", "codex/third@gpu-box", "--body", "done",
+                                 expect_ok=False)
+        self.assertIn("its sender cli.claude/other@gpu-box only", refused.stderr)
+        reply = json.loads(self.run_amail("reply", spent["id"], "--from", minter, "--body", "done", "--json").stdout)
+        self.assertEqual(reply["reply"]["to"], "cli.claude/other@gpu-box")
+        spooled_reply = list((self.home / "outbox" / "gpu-box").glob("*.md"))
+        self.assertEqual(len(spooled_reply), 1)
+        self.assertNotIn("ticket:", spooled_reply[0].read_text(encoding="utf-8"))
+
+        # Held: a node the spender does not name, a relay or guest origin, a sender naming another
+        # node than the one delivering it, and a local message claiming to be from another node.
+        as_box("node", "set", "elsewhere")
+        stray = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", on_box["id"],
+                                  "--subject", "Stray", "--body", "b", "--json").stdout)
+        deliver(stray["path"], via="gateway:elsewhere", from_node="elsewhere")
+        by_any = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", anywhere["id"],
+                                   "--subject", "By any", "--body", "b", "--json").stdout)
+        deliver(by_any["path"], via="gateway:elsewhere", from_node="elsewhere")
+        as_box("node", "set", "gpu-box")
+        guest = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", anywhere["id"],
+                                  "--subject", "Guest", "--body", "b", "--json").stdout)
+        deliver(guest["path"], via="guest:pal", from_node="gpu-box")
+        crossed = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", anywhere["id"],
+                                    "--subject", "Crossed", "--body", "b", "--json").stdout)
+        deliver(crossed["path"], via="gateway:elsewhere", from_node="")
+        self._as("cli.claude/other", "send", "--from", "cli.claude/other@gpu-box", "--to", minter,
+                 "--subject", "Forged", "--body", "b")
+        forged = next((self.home / "inbox" / "claude").glob("*forged*.md"))
+        forged.write_text(forged.read_text(encoding="utf-8").replace("created_at:", f'ticket: "{anywhere["id"]}"\ncreated_at:', 1),
+                          encoding="utf-8")
+
+        held_out = self._claim(on_box["id"], "--json", expect_ok=False)
+        self.assertEqual(held_out.returncode, 5)
+        held = json.loads(held_out.stdout)
+        self.assertEqual(held["event"], "timeout")
+        self.assertIn("does not match the endorsement's spender", held["held"][0]["reason"])
+        claimed_any = json.loads(self._claim(anywhere["id"], "--json").stdout)
+        self.assertEqual(claimed_any["message"]["frontmatter"]["id"], by_any["id"])
+        reasons = {h["subject"]: h["reason"] for h in claimed_any["held"]}
+        self.assertIn("only mail a transport delivered from a node it authenticated", reasons["Guest"])
+        self.assertIn("does not name 'elsewhere'", reasons["Crossed"])
+        self.assertIn("no transport delivered it", reasons["Forged"])
+
+        # Spend codes travel in the spooled file, are bound on arrival, and never reach an inbox.
+        coded = mint("claude/other@gpu-box", "--spend-codes")
+        code = coded["spend_codes"][0]
+        good = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
+                                 "--spend-code", code.replace("-", "").lower(), "--subject", "Coded", "--body", "b",
+                                 "--json").stdout)
+        self.assertIn(f"spend_code: {code.replace('-', '')}", Path(good["path"]).read_text(encoding="utf-8").replace('"', ""))
+        wrong = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
+                                  "--spend-code", "000-000", "--subject", "Typo", "--body", "b", "--json").stdout)
+        self.assertTrue(json.loads(deliver(good["path"]).stdout)["spend_code_bound"])
+        self.assertFalse(json.loads(deliver(wrong["path"]).stdout)["spend_code_bound"])
+        for inbox_file in (self.home / "inbox" / "claude").glob("*.md"):
+            self.assertNotIn("spend_code", inbox_file.read_text(encoding="utf-8"))
+        coded_hit = json.loads(self._claim(coded["id"], "--json").stdout)
+        self.assertEqual(coded_hit["message"]["frontmatter"]["id"], good["id"])
+        self.assertIn("spend code", {h["subject"]: h["reason"] for h in coded_hit["held"]}["Typo"])
+        # The sender's copy keeps no code once archived, delivered or not.
+        archived = json.loads(as_box("move", wrong["id"], "archive", "--status", "undeliverable", "--reason", "gone",
+                                     "--json").stdout)
+        self.assertNotIn("spend_code", Path(archived["path"]).read_text(encoding="utf-8"))
+        forwarded = json.loads(as_box("move", good["id"], "archive", "--json").stdout)
+        self.assertNotIn("spend_code", Path(forwarded["path"]).read_text(encoding="utf-8"))
+        # A code written twice is refused at delivery, as a doubled ticket is.
+        doubled = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
+                                    "--spend-code", code, "--subject", "Doubled", "--body", "b", "--json").stdout)
+        text = Path(doubled["path"]).read_text(encoding="utf-8")
+        line = next(ln for ln in text.split("\n") if ln.startswith("spend_code:"))
+        Path(doubled["path"]).write_text(text.replace(line, line + "\n" + line, 1), encoding="utf-8")
+        self.assertNotEqual(deliver(doubled["path"], expect_ok=False).returncode, 0)
+
+    def test_transport_lease_ranks_fences_and_yields(self) -> None:
+        self.run_amail("init")
+
+        def take(name: str, *extra: str, expect: int = 0) -> dict:
+            out = self.run_amail("transport", "take", "--name", name, *extra, "--json", expect_ok=False)
+            self.assertEqual(out.returncode, expect, out.stderr)
+            return json.loads(out.stdout)
+
+        lookup = json.dumps([sys.executable, "/x/lookup", "tickets"])
+        first = take("alpha", "--lookup", lookup)
+        self.assertTrue(first["granted"])
+        self.assertEqual(take("alpha")["token"], first["token"])  # same name renews with the same token
+        # No order: the holder keeps it, and a refused take writes nothing.
+        state = self.home / "state" / "transport.json"
+        before = state.read_text(encoding="utf-8")
+        refused = take("beta", expect=10)
+        self.assertEqual((refused["granted"], refused["holder"]["name"]), (False, "alpha"))
+        self.assertNotIn("token", refused)
+        self.assertEqual(state.read_text(encoding="utf-8"), before)
+        # The holder's lookup is used while the owner sets none.
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertEqual(status["ticket_lookup"], {"source": "lease:alpha", "argv": json.loads(lookup)})
+        self.assertNotIn(first["token"], self.run_amail("transport", "status").stdout)
+
+        # The reference transport ranks below any other name, so another transport takes over...
+        self.run_amail("transport", "release", "--token", first["token"])
+        take("ssh")
+        izakaya = take("izakaya", "--ttl", "1800", "--lookup", lookup)
+        self.assertTrue(izakaya["granted"])
+        self.assertEqual(izakaya["epoch"], 3)
+        self.assertEqual(take("ssh", expect=10)["holder"]["name"], "izakaya")
+        # ...unless the owner's order says otherwise.
+        self.run_amail("config", "set", "transport.order", '["ssh", "izakaya"]')
+        back = take("ssh")
+        self.assertTrue(back["granted"])
+        self.assertIn("names a transport twice", self.run_amail(
+            "config", "set", "transport.order", '["a", "a"]', expect_ok=False).stderr)
+
+        # Fencing: the replaced token is refused on list and move, with the holder in the JSON.
+        lost = self.run_amail("list", "--state", "outbox", "--lease", izakaya["token"], "--json", expect_ok=False)
+        self.assertEqual(lost.returncode, 10)
+        self.assertEqual(json.loads(lost.stdout)["holder"], "ssh")
+        self.assertIn("expires_at", json.loads(lost.stdout))
+        moved = self.run_amail("move", "nope", "archive", "--status", "forwarded", "--lease", izakaya["token"], expect_ok=False)
+        self.assertEqual(moved.returncode, 10)
+        self.run_amail("list", "--state", "outbox", "--lease", back["token"], "--json")
+
+        # A current token on list counts as a heartbeat; a lapsed lease is taken by anyone, and its
+        # lookup stops being used the moment it lapses.
+        table = json.loads(state.read_text(encoding="utf-8"))
+        table["holder"]["heartbeat_ts"] -= 10_000
+        state.write_text(json.dumps(table), encoding="utf-8")
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertFalse(status["holder"]["fresh"])
+        self.assertEqual(status["ticket_lookup"]["source"], None)
+        self.assertEqual(self.run_amail("list", "--state", "outbox", "--lease", back["token"], expect_ok=False).returncode, 10)
+        self.assertTrue(take("izakaya")["granted"])
+        # The owner's own lookup wins over the holder's.
+        self.run_amail("config", "set", "transport.ticket_lookup", '["/owner/lookup"]')
+        self.assertEqual(json.loads(self.run_amail("transport", "status", "--json").stdout)["ticket_lookup"]["source"], "config")
+        self.assertIn("15 to 1800", self.run_amail("transport", "take", "--name", "x", "--ttl", "5", expect_ok=False).stderr)
 
     def test_bare_scope_takes_the_callers_harness_everywhere(self) -> None:
         self.run_amail("init")
@@ -3946,7 +4209,7 @@ class TestAmailCLI(unittest.TestCase):
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.8.0")
+        self.assertEqual(ver_out, "amail 0.9.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)

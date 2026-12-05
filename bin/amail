@@ -27,7 +27,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -271,6 +271,20 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         False,
         "Ask for confirmation before sending local a-mail (false = send immediately on user request; cross-node/guest always confirms).",
     ),
+    "transport.order": (
+        "transport",
+        "order",
+        "names",
+        None,
+        "The owner's ranking of transports for the lease, as a JSON array of names (e.g. [\"izakaya\", \"ssh\"]); an earlier name takes the lease from a later one.",
+    ),
+    "transport.ticket_lookup": (
+        "transport",
+        "ticket_lookup",
+        "argv",
+        None,
+        "Command that asks another node which tickets this session may spend: a JSON argument array, run as <argv...> <node> --for <address>, never through a shell.",
+    ),
     "coda.enabled": (
         "coda",
         "enabled",
@@ -412,6 +426,14 @@ class AmailTemporaryError(AmailError):
 
 class AmailTooLargeError(AmailError):
     """Message exceeds MAX_MESSAGE_BYTES (exit code 4 — do not retry)."""
+
+
+class AmailLeaseError(AmailError):
+    """Another transport holds the lease, or a fencing token was replaced (exit code 10 — stop draining)."""
+
+    def __init__(self, message: str, holder: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.holder = holder
 
 
 def get_amail_home(override: Optional[str] = None) -> Path:
@@ -1610,6 +1632,11 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    if getattr(args, "lease", None):
+        try:
+            check_transport_lease(home, args.lease)
+        except AmailLeaseError as exc:
+            return _lease_refusal(exc, args.json)
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     routing = load_routing_config(cfg)
@@ -2003,6 +2030,11 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             recipient_raw = str(ticket_rec.get("minter") or "")
 
     if not recipient_raw:
+        if ticket_raw:
+            raise AmailError(
+                f"Endorsement {validate_endorsement_id(ticket_raw)} is not on this bus. For a ticket another node "
+                "minted, give --to <minter>@<node> as its lookup listed it."
+            )
         raise AmailError("Recipient (--to) is required.")
     to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
     # Resolve model/harness aliases (e.g. 'opus' -> 'claude' + requested_model='Opus', 't3.agy' -> 't3.antigravity').
@@ -2046,6 +2078,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         else alias_requested_model
     )
     is_remote = bool(to_node and to_node != local_node)
+    if to_node == SPENDER_ANY_NODE:
+        raise AmailError(f"'@{SPENDER_ANY_NODE}' names every node in a spender; a message goes to one node.")
     # MCP callers set strict_recipient: an unresolvable local recipient throws instead of
     # landing in an inbox no session reads. A remote node's harnesses are not known here.
     # For an inherited reply to a legacy '<harness>.<model>' local sender whose harness is
@@ -2067,9 +2101,16 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     sender = format_address(sender_agent, sender_scope, sender_node)
     recipient = format_address(to_agent, to_scope, to_node)
 
-    if ticket_raw:
-        if is_remote:
-            raise AmailError("Tickets cover sessions on this machine; a request to another node goes without one.")
+    remote_ticket: Optional[str] = None
+    remote_spend_code: Optional[str] = None
+    if ticket_raw and is_remote:
+        # The ticket lives on the minter's bus, which this machine cannot read: the minter's claim
+        # checks it. A spend code travels in the spooled file, and the minter's `receive` binds it
+        # and strips it before filing.
+        remote_ticket = validate_endorsement_id(ticket_raw)
+        if getattr(args, "spend_code", None):
+            remote_spend_code = normalize_spend_code(args.spend_code)
+    elif ticket_raw:
         ticket_rec = check_ticket_for_send(
             home, cfg, validate_endorsement_id(ticket_raw), sender, getattr(args, "spend_code", None)
         )
@@ -2184,6 +2225,10 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         frontmatter["rsvp"] = rsvp
     if ticket_rec is not None:
         frontmatter["ticket"] = ticket_rec["id"]
+    elif remote_ticket is not None:
+        frontmatter["ticket"] = remote_ticket
+        if remote_spend_code:
+            frontmatter["spend_code"] = remote_spend_code
     frontmatter["sent_at"] = format_iso_ms(dt)
     if args.model:
         frontmatter["model"] = args.model.strip()
@@ -2268,6 +2313,23 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         result["request_id"] = request_id
     if ticket_rec is not None:
         result["ticket"] = ticket_rec["id"]
+    elif remote_ticket is not None:
+        result["ticket"] = remote_ticket
+    elif is_remote and parent_claim is None and ticket_lookup_argv(cfg, home):
+        # A plain request to another node: ask that node whether a ticket would have covered it.
+        lookup = run_ticket_lookup(cfg, to_node, format_address(sender_agent, sender_scope), home)
+        local_recipient = format_address(to_agent, to_scope)
+        available = []
+        for row in lookup["endorsements"]:
+            try:
+                if _recipient_reaches_minter(local_recipient, row["minter"], cfg):
+                    available.append(row)
+            except AmailError:
+                continue
+        if available:
+            result["ticket_available"] = available
+        elif lookup.get("reason"):
+            result["ticket_lookup"] = {"node": to_node, "reason": lookup["reason"]}
     elif not is_remote and parent_claim is None:
         # A plain request that a live endorsement would have covered: say so, spend nothing.
         available = []
@@ -4207,7 +4269,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         _print_endorsements()
         if not ticket_spends:
             return
-        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name (last 24 hours) ===")
+        print(f"\n=== {len(ticket_spends)} ticket spend(s) in this project's name or of its endorsements from another node (last 24 hours) ===")
         for spend in ticket_spends:
             print(
                 f"  - {spend.get('from')} spent a ticket of {spend.get('endorsement')} (minted by {spend.get('minter')}) "
@@ -4417,7 +4479,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
 # Inbound headers that route or identify a message. A transport that checks the first copy while
 # the parser keeps the last would let a message claim one sender and be stored as another.
-INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to", "ticket")
+INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to", "ticket", "spend_code")
 
 # Characters that some line splitters treat as line ends (str.splitlines among them). The parser
 # splits on '\n' only, but a transport reading the same text another way would see extra headers.
@@ -4562,6 +4624,25 @@ def deliver_inbound(
     except OSError as exc:
         raise AmailTemporaryError(f"Failed to prepare inbox directory {inbox_dir}: {exc}") from exc
 
+    # A spend code never reaches the inbox. From a fleet node it is bound to the request's ticket
+    # here, as `send --spend-code` binds it on one machine; a code that is wrong, or that came any
+    # other way, is dropped, and the claim then holds the request for the owner.
+    code_bound: Optional[bool] = None
+    bound_ticket: Optional[str] = None
+    if "spend_code" in meta:
+        raw_content = strip_frontmatter_key(raw_content, "spend_code")
+        raw_bytes = raw_content.encode("utf-8")
+        code_bound = False
+        ticket_id = str(meta.get("ticket") or "").strip()
+        if ticket_id and gateway_origin_node(via):
+            try:
+                reserve_spend_code(
+                    home, validate_endorsement_id(ticket_id), normalize_spend_code(meta.get("spend_code")), msg_id
+                )
+                code_bound, bound_ticket = True, ticket_id
+            except AmailError:
+                pass
+
     # Always derive a sanitized destination filename from validated frontmatter.
     created_raw = str(meta.get("created_at") or "")
     stamp_digits = re.sub(r"[^0-9]", "", created_raw)[:14]
@@ -4582,8 +4663,10 @@ def deliver_inbound(
             record_message_via(home, msg_id, via)
         atomic_write_bytes(target, raw_bytes)
     except OSError as exc:
+        if bound_ticket:
+            release_spend_code(home, bound_ticket, msg_id)
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
-    return {
+    result = {
         "id": msg_id,
         "duplicate": False,
         "state": f"inbox/{to_harness}",
@@ -4592,6 +4675,23 @@ def deliver_inbound(
         "via": via,
         "path": str(target),
     }
+    if code_bound is not None:
+        result["spend_code_bound"] = code_bound
+    return result
+
+
+def strip_frontmatter_key(text: str, key: str) -> str:
+    """Remove every frontmatter line that sets key, leaving the rest of the text byte for byte."""
+    lines = text.split("\n")
+    if not lines or lines[0].lstrip("\ufeff").strip() != "---":
+        return text
+    for end in range(1, len(lines)):
+        if lines[end].strip() == "---":
+            break
+    else:
+        return text
+    head = [ln for ln in lines[1:end] if not ln.lstrip().startswith(key + ":")]
+    return "\n".join([lines[0], *head, *lines[end:]])
 
 
 # --- Relays: relays/<name>/relay.json (docs/RELAYS.md) -----------------------------------------
@@ -5239,11 +5339,241 @@ def cmd_relays(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- The transport lease: state/transport.json ----------------------------------------------------
+#
+# One transport at a time drains a bus's outbox and answers its ticket lookups; two draining one
+# outbox race to send and archive the same file. The holder keeps the lease with a heartbeat. The
+# owner's `transport.order` ranks transports, and a higher one takes the lease from a lower one;
+# without an order the holder keeps it while fresh, and the reference transport ('ssh') ranks below
+# any other.
+# Each grant to a new holder changes the token, which `list --lease` and `move --lease` check, so a
+# transport that lost the lease in the middle of a send cannot archive what the new holder carries.
+# A refused take writes nothing, so a lower-ranked transport may retry it on every interval.
+# The token fences; it is not a secret, and the lease is not a permission. Receiving needs no lease.
+
+TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+TRANSPORT_LEASE_DEFAULT_TTL = 90
+TRANSPORT_LEASE_MIN_TTL = 15
+TRANSPORT_LEASE_MAX_TTL = 1800
+REFERENCE_TRANSPORT = "ssh"
+TRANSPORT_HISTORY_MAX = 20
+
+
+def validate_transport_name(name: Any, field: str = "transport") -> str:
+    cleaned = str(name or "").strip().lower()
+    if not TRANSPORT_NAME_RE.match(cleaned):
+        raise AmailError(f"Invalid {field} name {name!r}: lowercase letters, digits, '-' and '_', at most 32.")
+    return cleaned
+
+
+def parse_transport_names(raw: str, field: str) -> List[str]:
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise AmailError(f'{field} takes a JSON array of transport names, such as \'["izakaya", "ssh"]\'.') from exc
+    if not isinstance(value, list) or len(value) > 16:
+        raise AmailError(f"{field} takes a JSON array of at most 16 transport names.")
+    names = [validate_transport_name(v, field=field) for v in value]
+    if len(set(names)) != len(names):
+        raise AmailError(f"{field} names a transport twice.")
+    return names
+
+
+def _transport_path(home: Path) -> Path:
+    return home / "state" / "transport.json"
+
+
+def transport_order(cfg: Dict[str, Any]) -> List[str]:
+    sec = cfg.get("transport") if isinstance(cfg.get("transport"), dict) else {}
+    try:
+        return parse_transport_names(json.dumps(sec.get("order") or []), field="transport.order")
+    except AmailError:
+        return []
+
+
+def _transport_rank(name: str, order: List[str]) -> int:
+    if name in order:
+        return order.index(name)
+    return len(order) + 1 if name == REFERENCE_TRANSPORT else len(order)
+
+
+def _lease_fresh(holder: Any, now_ts: float) -> bool:
+    if not isinstance(holder, dict):
+        return False
+    try:
+        return now_ts - float(holder.get("heartbeat_ts") or 0) <= float(holder.get("ttl") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def current_transport_holder(home: Path) -> Optional[Dict[str, Any]]:
+    holder = _load_state_json(_transport_path(home)).get("holder")
+    return holder if _lease_fresh(holder, time.time()) else None
+
+
+def _holder_view(holder: Dict[str, Any], now_ts: float) -> Dict[str, Any]:
+    hb = float(holder.get("heartbeat_ts") or 0)
+    return {
+        "name": holder.get("name"),
+        "epoch": holder.get("epoch"),
+        "since": holder.get("since"),
+        "heartbeat_at": _ts_iso(hb),
+        "expires_at": _ts_iso(hb + float(holder.get("ttl") or 0)),
+        "ttl": holder.get("ttl"),
+        "lookup": holder.get("lookup"),
+        "fresh": _lease_fresh(holder, now_ts),
+    }
+
+
+def transport_take_core(
+    home: Path, name_raw: str, lookup_raw: Optional[str] = None, ttl: Optional[int] = None
+) -> Tuple[Dict[str, Any], bool]:
+    name = validate_transport_name(name_raw)
+    lookup = parse_argv_config(lookup_raw, field="--lookup") if lookup_raw else None
+    ttl_s = TRANSPORT_LEASE_DEFAULT_TTL if ttl is None else ttl
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or not TRANSPORT_LEASE_MIN_TTL <= ttl_s <= TRANSPORT_LEASE_MAX_TTL:
+        raise AmailError(f"--ttl must be a whole number of seconds from {TRANSPORT_LEASE_MIN_TTL} to {TRANSPORT_LEASE_MAX_TTL}.")
+    cfg = load_config(home)
+    order = transport_order(cfg)
+    init_home(home)
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        now_ts = time.time()
+        holder = table.get("holder")
+        fresh = _lease_fresh(holder, now_ts)
+        if fresh and holder.get("name") == name:
+            holder["heartbeat_ts"] = now_ts
+            holder["ttl"] = ttl_s
+            if lookup is not None:
+                holder["lookup"] = lookup
+            event = None
+            granted = True
+        elif not fresh or _transport_rank(name, order) < _transport_rank(str(holder.get("name")), order):
+            epoch = int(table.get("epoch") or 0) + 1
+            event = {
+                "event": "preempted" if fresh else ("lapsed" if isinstance(holder, dict) else "granted"),
+                "from": holder.get("name") if isinstance(holder, dict) else None,
+            }
+            holder = {
+                "name": name,
+                "epoch": epoch,
+                "token": f"tl_{epoch}_{secrets.token_hex(8)}",
+                "since": format_iso_timestamp(now_local()),
+                "heartbeat_ts": now_ts,
+                "ttl": ttl_s,
+                "lookup": lookup,
+            }
+            table["holder"], table["epoch"] = holder, epoch
+            granted = True
+        else:
+            event, granted = None, False
+        if event is not None:
+            history = table.setdefault("history", [])
+            history.append({**event, "to": name, "epoch": holder["epoch"], "at": format_iso_timestamp(now_local())})
+            del history[:-TRANSPORT_HISTORY_MAX]
+        if granted:
+            atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+    result: Dict[str, Any] = {"granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts)}
+    if granted:
+        result["token"] = holder["token"]
+        result["epoch"] = holder["epoch"]
+        result["renew_every"] = max(5, ttl_s // 3)
+    return result, granted
+
+
+def transport_release_core(home: Path, token: str) -> Dict[str, Any]:
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        holder = table.get("holder")
+        if not isinstance(holder, dict) or not hmac.compare_digest(str(holder.get("token") or ""), str(token or "")):
+            return {"released": False, "reason": "that token does not hold the lease"}
+        table["holder"] = None
+        history = table.setdefault("history", [])
+        history.append({"event": "released", "from": holder.get("name"), "epoch": holder.get("epoch"),
+                        "at": format_iso_timestamp(now_local())})
+        del history[:-TRANSPORT_HISTORY_MAX]
+        atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+    return {"released": True, "name": holder.get("name"), "epoch": holder.get("epoch")}
+
+
+def transport_status_core(home: Path) -> Dict[str, Any]:
+    cfg = load_config(home)
+    table = _load_state_json(_transport_path(home))
+    holder = table.get("holder")
+    now_ts = time.time()
+    source, argv = ticket_lookup_source(cfg, home)
+    return {
+        "holder": _holder_view(holder, now_ts) if isinstance(holder, dict) else None,
+        "order": transport_order(cfg),
+        "ticket_lookup": {"source": source, "argv": argv},
+        "history": list(table.get("history") or [])[-5:],
+    }
+
+
+def check_transport_lease(home: Path, token: str) -> None:
+    """Refuse a token that is not the current holder's; a current one counts as a heartbeat."""
+    path = _transport_path(home)
+    with _StateTableLock(path):
+        table = _load_state_json(path)
+        holder = table.get("holder")
+        now_ts = time.time()
+        if not _lease_fresh(holder, now_ts):
+            raise AmailLeaseError("No transport holds the lease; take it again (`amail transport take`).", holder=None)
+        if not hmac.compare_digest(str(holder.get("token") or ""), str(token or "")):
+            raise AmailLeaseError(
+                f"That lease token is no longer current: {holder.get('name')} holds the lease "
+                f"(epoch {holder.get('epoch')}). Stop draining the outbox.",
+                holder=_holder_view(holder, now_ts),
+            )
+        holder["heartbeat_ts"] = now_ts
+        atomic_write_text(path, json.dumps(table, indent=2) + "\n")
+
+
+def _lease_refusal(exc: "AmailLeaseError", as_json: bool) -> int:
+    if as_json:
+        h = exc.holder or {}
+        print(json.dumps({"error": "lease", "reason": str(exc), "holder": h.get("name"),
+                          "expires_at": h.get("expires_at"), "epoch": h.get("epoch")}, indent=2))
+    print(f"amail error: {exc}", file=sys.stderr)
+    return 10
+
+
+def cmd_transport(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    if args.transport_cmd == "take":
+        result, granted = transport_take_core(home, args.name, args.lookup, args.ttl)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif granted:
+            print(f"{result['name']} holds the lease (epoch {result['epoch']}); renew every {result['renew_every']} s.")
+        else:
+            print(f"Not granted: {result['holder']['name']} holds the lease until {result['holder']['expires_at']}.")
+        return 0 if granted else 10
+    if args.transport_cmd == "release":
+        result = transport_release_core(home, args.token)
+        print(json.dumps(result, indent=2) if args.json else ("Released." if result["released"] else result["reason"] + "."))
+        return 0
+    status = transport_status_core(home)
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        h = status["holder"]
+        print(f"holder: {h['name']} (epoch {h['epoch']}, {'fresh' if h['fresh'] else 'lapsed'}, until {h['expires_at']})" if h else "holder: none")
+        print(f"order: {json.dumps(status['order']) if status['order'] else '(unset)'}")
+        tl = status["ticket_lookup"]
+        print(f"ticket lookup: {json.dumps(tl['argv']) + ' from ' + tl['source'] if tl['argv'] else 'none'}")
+    return 0
+
+
 def cmd_node(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     cfg = load_config(home)
     if args.node_cmd == "set":
         node_name = validate_node_name(args.name, field="node")
+        if node_name == SPENDER_ANY_NODE:
+            raise AmailError(f"The node name {SPENDER_ANY_NODE!r} is reserved: in a spender it means every node.")
         owner = relay_reserved_nodes(home).get(node_name)
         if owner is not None:
             raise AmailError(f"The node name {node_name!r} is reserved by the {owner['display_name']}.")
@@ -5328,6 +5658,9 @@ def _move_core(
         dest_dir = home / "archive" / ym
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
+        # The sender's copy of a request to another node may carry a spend code; it is unspent if
+        # the request was never delivered, and every session here can read the archive.
+        had_code = meta.pop("spend_code", None) is not None
 
         if status or reason or close_note:
             resolved_status = status or ("rejected" if reason else "completed")
@@ -5361,6 +5694,10 @@ def _move_core(
                     reason or close_note,
                     dest_path,
                 )
+        elif had_code:
+            atomic_write_text(dest_path, render_message(meta, body))
+            if dest_path.resolve() != source_path.resolve() and source_path.exists():
+                source_path.unlink()
         else:
             if dest_path.resolve() != source_path.resolve():
                 os.replace(source_path, dest_path)
@@ -5385,6 +5722,11 @@ def _move_core(
 
 def cmd_move(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    if getattr(args, "lease", None):
+        try:
+            check_transport_lease(home, args.lease)
+        except AmailLeaseError as exc:
+            return _lease_refusal(exc, args.json)
     result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason)
     if args.json:
         print(json.dumps(result, indent=2))
@@ -6016,12 +6358,122 @@ ENDORSEMENT_MAX_TICKETS = 100
 ENDORSEMENT_DEFAULT_STALE_SECONDS = 1800
 ENDORSEMENT_MAX_WORDS_CHARS = 2000
 DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([smhd])\s*$", re.IGNORECASE)
-# Spend codes: 12 characters of Crockford base32 (60 bits), shown as XXXX-XXXX-XXXX. The bus keeps
-# only a salted hash, and every session can read the bus, so the code must be too long to guess
-# against that hash before the endorsement expires.
+# Spend codes: 6 characters of Crockford base32, shown as XXX-XXX. A code names the one session the
+# owner means to serve among those a spender address matches; the endorsement's guards do the
+# protecting. It is typed by hand, sometimes on a phone, so it is short. Codes of 12 characters,
+# minted by 0.8.0, are still accepted.
 SPEND_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-SPEND_CODE_LENGTH = 12
+SPEND_CODE_LENGTH = 6
+SPEND_CODE_LENGTHS = (6, 12)
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+# In a spender, '@any' means every node a transport delivers from. No machine may take the name.
+SPENDER_ANY_NODE = "any"
+# Asking another node for tickets: the transport waits 4 s for that node, so 8 s covers it.
+TICKET_LOOKUP_TIMEOUT_S = 8.0
+TICKET_LOOKUP_MAX_ROWS = 20
+
+
+def ticket_lookup_argv(cfg: Dict[str, Any], home: Optional[Path] = None) -> Optional[List[str]]:
+    """The command that asks another node for tickets: the owner's `transport.ticket_lookup` when set,
+    otherwise the lookup of the transport holding the lease."""
+    return ticket_lookup_source(cfg, home)[1]
+
+
+def ticket_lookup_source(cfg: Dict[str, Any], home: Optional[Path] = None) -> Tuple[Optional[str], Optional[List[str]]]:
+    sec = cfg.get("transport") if isinstance(cfg.get("transport"), dict) else {}
+    raw = sec.get("ticket_lookup")
+    if raw:
+        try:
+            return "config", parse_argv_config(json.dumps(raw), field="transport.ticket_lookup")
+        except AmailError:
+            return None, None
+    if home is not None:
+        holder = current_transport_holder(home)
+        if holder and holder.get("lookup"):
+            return f"lease:{holder.get('name')}", list(holder["lookup"])
+    return None, None
+
+
+def _lookup_row(row: Any, node: str) -> Optional[Dict[str, Any]]:
+    """One endorsement from another node's answer, kept only if every field has its expected shape."""
+    if not isinstance(row, dict):
+        return None
+    try:
+        eid = validate_endorsement_id(str(row.get("id") or ""))
+        m_agent, m_scope, m_node = parse_address(str(row.get("minter") or ""), field="minter")
+    except AmailError:
+        return None
+    if m_node:
+        return None
+    words, expires = row.get("words"), row.get("expires_at")
+    tickets_left = row.get("tickets_left")
+    if not isinstance(words, str) or not isinstance(expires, str):
+        return None
+    if tickets_left is not None and (isinstance(tickets_left, bool) or not isinstance(tickets_left, int)):
+        return None
+    minter = format_address(m_agent, m_scope)
+    return {
+        "id": eid,
+        "minter": minter,
+        "address": format_address(m_agent, m_scope, node),
+        "node": node,
+        "words": words[:ENDORSEMENT_MAX_WORDS_CHARS],
+        "standing": bool(row.get("standing")),
+        "tickets_left": tickets_left,
+        "expires_at": expires[:64],
+        "requires_spend_code": bool(row.get("requires_spend_code")),
+    }
+
+
+def run_ticket_lookup(cfg: Dict[str, Any], node: str, for_address: str, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Ask another node, through the transport's command, which tickets for_address may spend there.
+    Every failure is an answer with no endorsements and a reason; the request then goes plain."""
+    node = validate_node_name(node, field="node")
+    out: Dict[str, Any] = {"node": node, "endorsements": []}
+    argv = ticket_lookup_argv(cfg, home)
+    if not argv:
+        out["reason"] = (
+            "no transport.ticket_lookup is configured on this machine, and no transport holding the lease offers one"
+        )
+        return out
+    exe = shutil.which(argv[0]) or argv[0]
+    try:
+        timeout_s = float(os.environ.get("AMAIL_TICKET_LOOKUP_TIMEOUT_S") or TICKET_LOOKUP_TIMEOUT_S)
+    except ValueError:
+        timeout_s = TICKET_LOOKUP_TIMEOUT_S
+    try:
+        proc = subprocess.run(
+            [exe, *argv[1:], node, "--for", for_address],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout_s, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        out["reason"] = f"the ticket lookup did not answer within {timeout_s:g} s"
+        return out
+    except OSError as exc:
+        out["reason"] = f"the ticket lookup could not run: {exc}"
+        return out
+    if proc.returncode != 0:
+        first = (proc.stdout or proc.stderr or "").strip().splitlines()
+        out["reason"] = f"the ticket lookup exited {proc.returncode}" + (f": {first[0][:200]}" if first else "")
+        return out
+    try:
+        answer = json.loads(proc.stdout)
+    except ValueError:
+        out["reason"] = "the ticket lookup's answer was not JSON"
+        return out
+    if not isinstance(answer, dict) or not isinstance(answer.get("endorsements"), list):
+        out["reason"] = "the ticket lookup's answer had no endorsements list"
+        return out
+    if answer.get("node") not in (None, node):
+        out["reason"] = f"the ticket lookup answered for {answer.get('node')!r}, not {node!r}"
+        return out
+    rows = [r for r in (_lookup_row(row, node) for row in answer["endorsements"][:TICKET_LOOKUP_MAX_ROWS]) if r]
+    out["endorsements"] = rows
+    if not rows:
+        reason = answer.get("reason")
+        out["reason"] = str(reason)[:300] if isinstance(reason, str) and reason.strip() else f"{node} lists no ticket for {for_address}"
+    return out
 
 
 def _endorsements_path(home: Path) -> Path:
@@ -6156,14 +6608,14 @@ def _ts_iso(ts: float) -> str:
 
 def _generate_spend_code() -> str:
     raw = "".join(secrets.choice(SPEND_CODE_ALPHABET) for _ in range(SPEND_CODE_LENGTH))
-    return "-".join(raw[i : i + 4] for i in range(0, SPEND_CODE_LENGTH, 4))
+    return "-".join(raw[i : i + 3] for i in range(0, SPEND_CODE_LENGTH, 3))
 
 
 def normalize_spend_code(raw: Any) -> str:
     """Accept a code with or without dashes or spaces, in either case; I, L and O read as 1, 1 and 0."""
     cleaned = re.sub(r"[\s-]", "", str(raw or "")).upper().translate(str.maketrans("ILO", "110"))
-    if len(cleaned) != SPEND_CODE_LENGTH or any(ch not in SPEND_CODE_ALPHABET for ch in cleaned):
-        raise AmailError("Invalid spend code: expected 12 characters such as 'ABCD-EFGH-JKMN'.")
+    if len(cleaned) not in SPEND_CODE_LENGTHS or any(ch not in SPEND_CODE_ALPHABET for ch in cleaned):
+        raise AmailError("Invalid spend code: expected 6 characters such as 'ABC-123'.")
     return cleaned
 
 
@@ -6193,6 +6645,8 @@ def reserve_spend_code(home: Path, eid: str, code: str, msg_id: str) -> None:
         table = load_endorsements(home)
         rec = table.get(eid)
         entry = _find_spend_code(rec, code) if rec else None
+        if entry is not None and entry.get("reserved_by") == msg_id and not entry.get("used"):
+            return  # the same request delivered again: already bound
         if entry is None or entry.get("reserved_by") or entry.get("used"):
             raise AmailError(f"That spend code is not valid for endorsement {eid}, or it was already used.")
         entry["reserved_by"] = msg_id
@@ -6303,15 +6757,18 @@ def _local_address_parts(
 
 
 def address_matches_spender(sender: str, spender: str, cfg: Dict[str, Any]) -> bool:
-    """A part the spender leaves out is not compared; a part it names must match the sender's."""
+    """A part the spender leaves out is not compared; a part it names must match the sender's. The
+    node is the exception: a spender with no node means this machine, and '@any' means every node."""
     registered = set((cfg.get("agents") or {}).keys())
     local_node = get_local_node(cfg)
     try:
         s_agent, s_scope, s_node = parse_address(sender, field="from")
-        p_agent, p_scope, _ = parse_address(spender, field="spender")
+        p_agent, p_scope, p_node = parse_address(spender, field="spender")
     except AmailError:
         return False
-    if s_node and s_node != local_node:
+    s_node = None if s_node == local_node else s_node
+    p_node = None if p_node == local_node else p_node
+    if p_node != SPENDER_ANY_NODE and s_node != p_node:
         return False
     s_harness, s_ui, s_model = resolve_agent_routing(s_agent, registered_agents=registered)
     p_harness, p_ui, _ = resolve_agent_routing(p_agent, registered_agents=registered)
@@ -6355,6 +6812,21 @@ def _refuse_endorsing_in_subagent() -> None:
         )
 
 
+def _spender_address_parts(raw: str, cfg: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str]]:
+    """A spender is a local address, or one on another node, or on any node ('@any'). This machine's
+    own node name is dropped, so a spender with no node always means this machine."""
+    agent, scope, node = parse_address(raw, field="spender")
+    agent, scope, node, _ = resolve_recipient_alias(agent, scope, node, cfg)
+    if not node or node == get_local_node(cfg):
+        agent, scope, _, _ = _local_address_parts(format_address(agent, scope), "spender", cfg, expand_alias=False)
+        return agent, scope, None
+    registered = set((cfg.get("agents") or {}).keys())
+    _, _, model = resolve_agent_routing(agent, registered_agents=registered)
+    if model:
+        raise AmailError(f"spender {raw!r} names a model; a spender is a session address (<ui>.<harness>/<scope>).")
+    return agent, scope, node
+
+
 def endorse_core(
     home: Path,
     minter_raw: str,
@@ -6376,9 +6848,9 @@ def endorse_core(
     cfg = load_config(home)
     m_agent, m_scope, _, _ = _local_address_parts(minter_raw, "minter", cfg, expand_alias=False)
     spender_raw = expand_bare_scope(spender_raw, minter_raw) or spender_raw
-    p_agent, p_scope, _, _ = _local_address_parts(spender_raw, "spender", cfg, expand_alias=True)
+    p_agent, p_scope, p_node = _spender_address_parts(spender_raw, cfg)
     minter = format_address(m_agent, m_scope)
-    spender = format_address(p_agent, p_scope)
+    spender = format_address(p_agent, p_scope, p_node)
     cleaned_words = str(words or "").strip()
     if not cleaned_words:
         raise AmailError("An endorsement needs the owner's words for the work it covers (--words).")
@@ -6585,11 +7057,13 @@ SPEND_NOTICE_SECONDS = 24 * 3600
 
 
 def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str]) -> List[Dict[str, Any]]:
-    """Ticket spends made in the name of this harness and project in the last 24 hours.
+    """Ticket spends made in the name of this harness and project in the last 24 hours, and spends
+    from another node of endorsements this project minted.
 
     Within one machine a session's address is stated, not proven, so every spend is shown to the
     sessions it names, and reading it clears nothing: a spend none of them made stays visible to
-    each of them, whoever checked first, and the owner can revoke."""
+    each of them, whoever checked first, and the owner can revoke. A spend from another node names
+    a project on another bus, which never sees it, so the minter's project is shown it instead."""
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     cutoff = time.time() - SPEND_NOTICE_SECONDS
@@ -6599,11 +7073,21 @@ def get_ticket_spends_for(home: Path, harness: str, scope: Optional[str]) -> Lis
             if not isinstance(claim, dict) or float(claim.get("claimed_ts") or 0) < cutoff:
                 continue
             sender = str(claim.get("from") or "")
-            if agent_harness(sender, registered_agents=registered) != harness:
+            try:
+                _, _, s_node = parse_address(sender, field="from")
+            except AmailError:
                 continue
-            if address_scope(sender) != scope:
+            remote = bool(s_node and s_node != get_local_node(cfg))
+            minter = str(rec.get("minter") or "")
+            if remote:
+                if agent_harness(minter, registered_agents=registered) != harness or address_scope(minter) != scope:
+                    continue
+            elif agent_harness(sender, registered_agents=registered) != harness or address_scope(sender) != scope:
                 continue
-            found.append({**{k: v for k, v in claim.items() if k != "claimed_ts"}, "endorsement": rec.get("id"), "minter": rec.get("minter")})
+            entry = {**{k: v for k, v in claim.items() if k != "claimed_ts"}, "endorsement": rec.get("id"), "minter": minter}
+            if remote:
+                entry["from_another_node"] = True
+            found.append(entry)
     found.sort(key=lambda f: str(f.get("claimed_at") or ""))
     return found
 
@@ -6667,15 +7151,51 @@ def _ticketed_candidates(home: Path, rec: Dict[str, Any], cfg: Dict[str, Any]) -
     return [(p, m, b) for _, p, m, b in found]
 
 
+# Origin labels whose transport authenticated the sending node, so a ticket may be spent through them.
+#   gateway:<node>  a transport that identified <node> as a member of the owner's fleet
+#   ssh:<node>      the reference SSH transport (transports/ssh/): the sender's key is the one
+#                   the receiving account's authorized_keys pins to <node> with a forced command
+# Relays and guest passes label their mail otherwise, and never spend a ticket.
+NODE_AUTHENTICATED_ORIGINS = ("gateway:", "ssh:")
+
+
+def gateway_origin_node(via: Optional[str]) -> Optional[str]:
+    """The node a transport authenticated, from a label in NODE_AUTHENTICATED_ORIGINS; None for any
+    other origin (a relay, a guest pass)."""
+    text = str(via or "")
+    prefix = next((p for p in NODE_AUTHENTICATED_ORIGINS if text.startswith(p)), None)
+    if prefix is None:
+        return None
+    try:
+        node = validate_node_name(text[len(prefix):], field="origin node")
+    except AmailError:
+        return None
+    return None if node == SPENDER_ANY_NODE else node
+
+
 def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
     """Why a ticketed request cannot be claimed, or None. A refused request stays in the inbox."""
     if rec.get("codes"):
         entry = _reserved_code_for(rec, str(meta.get("id") or ""))
         if entry is None:
-            return "the endorsement needs a spend code, and none was given with this request"
-    if get_message_via(home, meta.get("id")):
-        return "it arrived from another machine or a relay; endorsements cover this machine's sessions only"
+            return "the endorsement needs a spend code, and no valid one came with this request"
     sender = str(meta.get("from") or "")
+    try:
+        _, _, s_node = parse_address(sender, field="from")
+    except AmailError as exc:
+        return str(exc)
+    via = get_message_via(home, meta.get("id"))
+    if via:
+        origin_node = gateway_origin_node(via)
+        if origin_node is None:
+            return (
+                f"it arrived through {via}; only mail a transport delivered from a node it authenticated "
+                "(gateway:<node> or ssh:<node>) spends a ticket"
+            )
+        if s_node != origin_node:
+            return f"its sender {sender!r} does not name {origin_node!r}, the node the transport delivered it from"
+    elif s_node and s_node != get_local_node(cfg):
+        return f"its sender {sender!r} names another node, but no transport delivered it"
     if not address_matches_spender(sender, str(rec.get("spender") or ""), cfg):
         return f"its sender {sender!r} does not match the endorsement's spender {rec.get('spender')!r}"
     try:
@@ -7078,6 +7598,26 @@ def _print_endorsement(view: Dict[str, Any]) -> None:
 
 def cmd_endorse(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    if args.list and getattr(args, "node", None):
+        me = _self_address(home)
+        asker = expand_bare_scope(args.spender, me) or me
+        if not asker:
+            raise AmailError("Could not auto-detect this session's address; pass --for <address>.")
+        a_agent, a_scope, a_node = parse_address(str(asker), field="for")
+        if a_node and a_node != get_local_node(load_config(home)):
+            raise AmailError("With --node, --for is an address on this machine: the transport adds the node.")
+        answer = run_ticket_lookup(load_config(home), args.node, format_address(a_agent, a_scope), home)
+        if args.json:
+            print(json.dumps(answer, indent=2))
+        elif not answer["endorsements"]:
+            print(f"No ticket on {answer['node']}: {answer.get('reason')}.")
+        else:
+            for row in answer["endorsements"]:
+                left = "standing" if row["standing"] else f"{row['tickets_left']} left"
+                code = ", needs a spend code" if row["requires_spend_code"] else ""
+                print(f"{row['id']}  {row['address']}  tickets {left}{code}  expires {row['expires_at']}")
+                print(f"    words: {row['words']}")
+        return 0
     if args.list:
         me = _self_address(home)
         views = list_endorsements_core(
@@ -7686,6 +8226,34 @@ def _resolve_config_rows(
     return rows
 
 
+def _config_value_str(type_name: str, value: Any) -> str:
+    if type_name == "bool":
+        return str(value).lower()
+    if type_name in ("argv", "names"):
+        return json.dumps(value) if value else "(unset)"
+    return str(value)
+
+
+def parse_argv_config(raw: str, field: str) -> List[str]:
+    """A command as a JSON array of strings: run without a shell, so no string is ever split or expanded."""
+    example = '\'["node", "/path/to/izakaya.mjs", "mail", "tickets"]\''
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise AmailError(f"{field} takes a JSON array of strings, such as {example}.") from exc
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > 32
+        or not all(isinstance(a, str) and a.strip() and len(a) <= 1024 for a in value)
+    ):
+        raise AmailError(f"{field} takes a JSON array of 1 to 32 non-empty strings, such as {example}.")
+    for arg in value:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in arg):
+            raise AmailError(f"Invalid value for {field}: control characters are not allowed.")
+    return value
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     """Show, get, set, or reset tunable a-mail preferences in config.json."""
     home = get_amail_home(args.home)
@@ -7701,8 +8269,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(row, indent=2))
         else:
-            val_str = str(row["value"]).lower() if row["type"] == "bool" else str(row["value"])
-            print(val_str)
+            print(_config_value_str(row["type"], row["value"]))
         return 0
 
     if args.config_cmd == "set":
@@ -7713,6 +8280,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         section, field, type_name, _, _ = specs[key]
         if type_name == "bool":
             parsed: Any = parse_bool_value(args.value, field=key)
+        elif type_name == "argv":
+            parsed = parse_argv_config(args.value, field=key)
+        elif type_name == "names":
+            parsed = parse_transport_names(args.value, field=key)
         elif type_name == "int":
             try:
                 parsed = int(args.value.strip())
@@ -7741,8 +8312,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            val_str = str(parsed).lower() if type_name == "bool" else str(parsed)
-            print(f"Set {key} = {val_str}")
+            print(f"Set {key} = {_config_value_str(type_name, parsed)}")
         return 0
 
     if args.config_cmd == "reset":
@@ -7759,8 +8329,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            val_str = str(default_val).lower() if type_name == "bool" else str(default_val)
-            print(f"Reset {key} -> {val_str} (default)")
+            print(f"Reset {key} -> {_config_value_str(type_name, default_val)} (default)")
         return 0
 
     rows = _resolve_config_rows(cfg, specs)
@@ -7768,7 +8337,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         print(json.dumps({"node": get_local_node(cfg), "settings": rows}, indent=2))
         return 0
     for r in rows:
-        val_str = str(r["value"]).lower() if r["type"] == "bool" else str(r["value"])
+        val_str = _config_value_str(r["type"], r["value"])
         print(f"{r['key']:<32} = {val_str:<6} ({r['source']})  # {r['description']}")
     return 0
 
@@ -8506,6 +9075,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Message state to list (default: inbox).",
     )
     p_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_list.add_argument("--lease", help="A transport's lease token: refused (exit 10) unless it is the current holder's.")
     p_list.set_defaults(func=cmd_list)
 
     # read
@@ -8818,6 +9388,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_move.add_argument("--reason", help="Rejection, undeliverable, or archival note stored in frontmatter.")
     p_move.add_argument("--json", action="store_true", help="Output JSON.")
+    p_move.add_argument("--lease", help="A transport's lease token: refused (exit 10) unless it is the current holder's.")
     p_move.set_defaults(func=cmd_move)
 
     # close (archive without replying and trigger any sender `amail wait`)
@@ -8910,6 +9481,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     endorse_mode = p_endorse.add_mutually_exclusive_group()
     endorse_mode.add_argument("--list", action="store_true", help="List open endorsements (with --for, only those that address may spend).")
+    p_endorse.add_argument(
+        "--node",
+        help="With --list: ask that node, through transport.ticket_lookup, which tickets this session (or --for) may spend there.",
+    )
     endorse_mode.add_argument("--revoke", metavar="ENDORSEMENT", help="Revoke one endorsement; its unclaimed tickets stop at once.")
     endorse_mode.add_argument("--revoke-all", action="store_true", help="Revoke every open endorsement the minter holds.")
     endorse_mode.add_argument(
@@ -9180,6 +9755,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_relays_package.set_defaults(func=cmd_relays_package)
 
     # node
+    p_transport = subparsers.add_parser(
+        "transport", help="The transport lease: which transport carries this bus's outbox and answers ticket lookups."
+    )
+    transport_sub = p_transport.add_subparsers(dest="transport_cmd", required=True)
+    p_tclaim = transport_sub.add_parser(
+        "take",
+        help="Take or renew the lease (exit 10 when another transport keeps it). Safe to repeat: a refused take changes nothing.",
+    )
+    p_tclaim.add_argument("--name", required=True, help="The transport's name (e.g. izakaya, ssh).")
+    p_tclaim.add_argument("--lookup", help="The transport's ticket lookup command, as a JSON argument array.")
+    p_tclaim.add_argument("--ttl", type=int, help=f"Seconds the lease lasts without renewal ({TRANSPORT_LEASE_MIN_TTL}-{TRANSPORT_LEASE_MAX_TTL}, default {TRANSPORT_LEASE_DEFAULT_TTL}); renew every third of it.")
+    p_tclaim.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tclaim.set_defaults(func=cmd_transport)
+    p_trelease = transport_sub.add_parser("release", help="Give the lease up.")
+    p_trelease.add_argument("--token", required=True, help="The token the claim returned.")
+    p_trelease.add_argument("--json", action="store_true", help="Output JSON.")
+    p_trelease.set_defaults(func=cmd_transport)
+    p_tstatus = transport_sub.add_parser("status", help="Who holds the lease, the owner's order, and the ticket lookup in force.")
+    p_tstatus.add_argument("--json", action="store_true", help="Output JSON.")
+    p_tstatus.set_defaults(func=cmd_transport)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -9285,6 +9881,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except AmailTooLargeError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 4
+    except AmailLeaseError as exc:
+        print(f"amail error: {exc}", file=sys.stderr)
+        return 10
     except AmailTemporaryError as exc:
         print(f"amail error: {exc}", file=sys.stderr)
         return 3

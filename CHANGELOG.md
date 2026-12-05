@@ -2,6 +2,24 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.9.0] - 2026-12-04
+
+Tickets between nodes (#22). A session can spend a ticket that a session on another node minted, through a transport that carries the question and the request, and the minter claims and answers it without a second visit.
+
+### Added
+- A spender may name a node (`expect --for claude/my-repo@gpu-box`) or `@any`, every node a transport delivers from. A spender with no node, or this machine's own node name, means this machine. `amail node set any` and a message to `@any` are refused.
+- `expect --list --for <address>@<node>` lists the endorsements whose spender names that node or `any`, for a transport answering another node.
+- Config key `transport.ticket_lookup`: the transport's command, as a JSON argument array, which a-mail runs as `<command...> <node> --for <address>` with no shell and an 8-second limit. `amail expect --list --node <node>` and MCP `amail_tickets` with `node` show its answer, each endorsement with the `address` to send to. A plain `send` to another node runs it too and reports `ticket_available`, or `ticket_lookup` with the reason none was found.
+- `send --ticket <id> --to <minter>@<node>` spools a ticketed request for the transport; the minter's `claim` checks the ticket.
+- `claim` takes a ticketed request a transport delivered when its origin is `gateway:<node>` (or `ssh:<node>`), its `from` names that node, and the spender names that node or `any`. A relay or guest origin is held, and so is a local message whose `from` names another node.
+- The transport lease, so one transport at a time carries a bus's outbox and answers its ticket lookups: `amail transport take | release | status`, the owner's ranking in `transport.order`, and fencing with `--lease <token>` on `list` and `move` (exit `10` when the token is not the holder's). The holder's `--lookup` is the ticket lookup unless the owner sets `transport.ticket_lookup`. `docs/RECEIVE-CONTRACT.md` describes the negotiation and the configuration. Izakaya's gateway takes the lease as `izakaya`.
+- Origin `ssh:<node>` counts as node-authenticated, beside `gateway:<node>`, for spending a ticket.
+- `transports/ssh/amail-ssh-transport`: a reference transport over SSH, with a forced command per peer key on the receiving machine. It shows the protocol in use; nothing installs or starts it.
+- Spend codes cross nodes: `send --spend-code` writes `spend_code:` into the spooled request, the minter's `receive` binds it to the ticket and removes the line before filing (`spend_code_bound` in its JSON), and a move to the archive removes it from the sender's copy. `spend_code` may appear only once in an inbound message.
+
+### Changed
+- Spend codes are 6 characters (`7K3-M9X`), down from 12, since they are typed by hand. Codes of 12 characters minted by 0.8.0 are accepted. A code names the session the owner means to serve; `docs/ENDORSEMENTS.md` describes it that way.
+
 ## [0.8.0] - 2026-12-04
 
 Approval ahead of time (#19). The owner can endorse work in the session that will do it before the request is written, so a matching request from another session on this machine is acted on and answered without a second visit. Between machines it waits for a transport that offers ticket lookup.

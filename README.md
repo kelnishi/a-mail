@@ -257,7 +257,7 @@ Every `a-mail` address follows a single canonical grammar:
 | `<ui>.` | No | Frontend or multi-agent control plane (`gemini`, `desktop`, `cli`, `t3`, `conductor`, `cursor`, `windsurf`, `opencode`). Shorthands `t3code` and `t3-code` normalize to `t3`. |
 | `<harness>` | Yes | Underlying AI harness that owns the inbox directory `~/.a-mail/inbox/<harness>/` (`antigravity`, `claude`, `codex`, or custom agents added with `amail agents add`). |
 | `/<scope>` | No | Project or repository slug (auto-detected from the enclosing `.git` root, or workspace env vars like `T3CODE_PROJECT_ROOT` / `CONDUCTOR_WORKSPACE_PATH`). |
-| `@<node>` | No | Target machine name for multi-machine forwarding (see [Multi-Machine Forwarding](#multi-machine-forwarding-node)). |
+| `@<node>` | No | Target machine name for multi-machine forwarding (see [Multi-Machine Forwarding](#multi-machine-forwarding-node)). In an endorsement's spender only, `@any` means every node. |
 
 Model preferences (such as `Opus` or `Gemini Neon`) travel in the `requested_model` frontmatter header rather than in the address, and are set automatically by model aliases or `--requested-model`.
 
@@ -461,6 +461,9 @@ Addresses support an optional `@<node>` suffix (`<agent>[/<scope>]@<node>`, e.g.
    ```bash
    ~/.a-mail/bin/amail move <id> archive --status forwarded
    ```
+5. Optionally, the transport answers ticket lookups, so a session can spend a ticket another node's session minted ([`docs/ENDORSEMENTS.md`](docs/ENDORSEMENTS.md#between-nodes)).
+
+One transport at a time carries a bus's outbox: it takes the transport lease (`amail transport take`), passes the lease token on `list` and `move`, and yields when the owner's `transport.order` ranks another above it. The contract has the negotiation and the settings. [`transports/ssh/`](transports/ssh/README.md) is a reference implementation over SSH; nothing installs or starts it.
 
 ### Running Tests
 
