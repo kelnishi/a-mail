@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _agy_mock import AGY_MOCK_PRELUDE  # noqa: E402
 
 
+# A process brand whose pid is not running: what a session that has ended leaves on its endorsements.
+DEAD_BRAND = "proc:999999:Thu Jan  1 00:00:00 2026"
+
+
 class TestAmailCLI(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
@@ -1615,9 +1619,15 @@ class TestAmailCLI(unittest.TestCase):
         ext = as_session("new-session", "expect", "--extend", old["id"], "--expires", "4h", expect_ok=False)
         self.assertIn("another session", ext.stderr)
 
-        # While the sibling is fresh it is left alone; once the old session has gone stale, a new
-        # session's claim revokes what it left behind, claims nothing, and reports it (exit 9).
+        # Gone stale is not ended: a session whose process cannot be checked (a brand set by
+        # AMAIL_SESSION_ID) keeps its endorsement, and a check lists it as unconfirmed.
         self._edit_endorsement(old["id"], heartbeat_ts=time.time() - 3600)
+        seen = json.loads(as_session("new-session", "check", "--json").stdout)["endorsements"]
+        self.assertEqual(seen["inherited"], [])
+        self.assertIn(old["id"], [e["id"] for e in seen["unconfirmed"]])
+        # Once its process is known to be gone, a new session's claim revokes what it left
+        # behind, claims nothing, and reports it (exit 9). The sibling is left alone.
+        self._edit_endorsement(old["id"], session=DEAD_BRAND)
         hit = as_session("new-session", "claim", "--json", expect_ok=False)
         self.assertEqual(hit.returncode, 9)
         body = json.loads(hit.stdout)
@@ -1639,7 +1649,7 @@ class TestAmailCLI(unittest.TestCase):
 
         # The first mail check of a new session does the same, so the owner hears at once.
         later = mint("old-session", "deploy the docs site")
-        self._edit_endorsement(later["id"], heartbeat_ts=time.time() - 3600)
+        self._edit_endorsement(later["id"], session=DEAD_BRAND)
         checked = json.loads(as_session("newer-session", "check", "--json").stdout)["endorsements"]
         self.assertEqual([e["id"] for e in checked["inherited"]], [later["id"]])
         self.assertEqual(checked["inherited"][0]["words"], "deploy the docs site")
@@ -1654,7 +1664,7 @@ class TestAmailCLI(unittest.TestCase):
         # reports it with the result the wait ends on.
         own = mint("third-session", "write the notes")
         gone = mint("old-session", "tidy the inbox")
-        self._edit_endorsement(gone["id"], heartbeat_ts=time.time() - 3600)
+        self._edit_endorsement(gone["id"], session=DEAD_BRAND)
         waited = as_session("third-session", "claim", "--timeout", "0.5", "--interval", "0.1", "--json", expect_ok=False)
         self.assertEqual(waited.returncode, 5)
         body = json.loads(waited.stdout)
@@ -1667,6 +1677,25 @@ class TestAmailCLI(unittest.TestCase):
         body = json.loads(ended.stdout)
         self.assertEqual(body["endorsement"]["id"], own["id"])
         self.assertEqual(body["endorsement"]["status"], "expired")
+
+        # A session that cannot be identified claims, lists and revokes nothing branded, and says why.
+        mine = mint("fourth-session", "check the logs")
+        saved = self.env
+        self.env = dict(saved, AMAIL_NO_PROC_DETECT="1")
+        try:
+            blind = self._as(minter, "claim", "--json", expect_ok=False)
+            self.assertNotEqual(blind.returncode, 0)
+            self.assertIn("could not be identified", blind.stderr)
+            self.assertIn("AMAIL_NO_PROC_DETECT", blind.stderr)
+            pend = json.loads(self._as(minter, "pending", "--json").stdout)
+            self.assertIn("could not be identified", pend["session_unknown"])
+            looked = json.loads(self._as(minter, "check", "--json").stdout)["endorsements"]
+            self.assertEqual(looked["inherited"], [])
+            self.assertIn(mine["id"], [e["id"] for e in looked["unconfirmed"]])
+        finally:
+            self.env = saved
+        status = {e["id"]: e["status"] for e in json.loads(self._as(minter, "expect", "--list", "--all", "--json").stdout)["endorsements"]}
+        self.assertEqual(status[mine["id"]], "live")
 
     def test_receive_requires_origin_and_refuses_ambiguous_frontmatter(self) -> None:
         self.run_amail("init")

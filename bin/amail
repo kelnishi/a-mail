@@ -4191,6 +4191,12 @@ def cmd_check(args: argparse.Namespace) -> int:
             for old in endorsements["inherited"]:
                 _print_endorsement(old)
             print("    Tell the owner, and ask whether to mint them again in this session.")
+        if endorsements.get("session_unknown"):
+            print(f"\n{endorsements['session_unknown']}")
+        if endorsements.get("unconfirmed"):
+            print(f"\n=== {len(endorsements['unconfirmed'])} open endorsement(s) at this address whose session could not be checked (left as they are) ===")
+            for other in endorsements["unconfirmed"]:
+                _print_endorsement(other)
         if endorsements["holding"]:
             print(f"\n=== {len(endorsements['holding'])} open endorsement(s) this session minted ===")
             for own in endorsements["holding"]:
@@ -6478,6 +6484,11 @@ def extend_endorsement_core(
         rec = table.get(eid)
         if rec is None:
             raise AmailError(f"No endorsement {eid} on this bus.")
+        if session_brand() is None and rec.get("session"):
+            raise AmailError(
+                "This session could not be identified: " + _SESSION_BRAND_REASON.get("reason", "no brand")
+                + f". It does not extend {eid}."
+            )
         if not caller_is_minter(caller, str(rec.get("minter") or ""), cfg) or not owned_by_session(rec, session_brand()):
             raise AmailError(
                 f"Endorsement {eid} was minted by {rec.get('minter')} in another session; only that session extends it. "
@@ -6666,6 +6677,7 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
 # AMAIL_SESSION_ID overrides it where the process list is not available.
 SESSION_HARNESS_NEEDLES = ("claude", "codex", "antigravity", "agy", "opencode")
 _SESSION_BRAND_CACHE: Dict[str, Optional[str]] = {}
+_SESSION_BRAND_REASON: Dict[str, str] = {}
 
 
 def _process_start(pid: int) -> Optional[str]:
@@ -6686,7 +6698,11 @@ def session_brand(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     explicit = str(env.get("AMAIL_SESSION_ID") or "").strip()
     if explicit:
         return "env:" + explicit[:128]
-    if os.name == "nt" or str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
+    if os.name == "nt":
+        _SESSION_BRAND_REASON["reason"] = "sessions are told apart by process only on macOS and Linux"
+        return None
+    if str(env.get("AMAIL_NO_PROC_DETECT", "")).strip() == "1":
+        _SESSION_BRAND_REASON["reason"] = "process detection is off (AMAIL_NO_PROC_DETECT)"
         return None
     if "brand" in _SESSION_BRAND_CACHE:
         return _SESSION_BRAND_CACHE["brand"]
@@ -6696,6 +6712,11 @@ def session_brand(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
             ["ps", "-eo", "pid=,ppid=,comm="],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.5, check=False,
         )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            _SESSION_BRAND_REASON["reason"] = (
+                "the process list could not be read (" + (proc.stderr.strip().splitlines() or ["ps failed"])[-1]
+                + "); a sandboxed shell cannot read it, so run this outside the sandbox or set AMAIL_SESSION_ID"
+            )
         table: Dict[int, Tuple[int, str]] = {}
         for line in proc.stdout.splitlines():
             parts = line.strip().split(None, 2)
@@ -6714,10 +6735,32 @@ def session_brand(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
                     found = f"proc:{pid}:{start}"
                 break
             pid = parent
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
         found = None
+        _SESSION_BRAND_REASON["reason"] = (
+            f"the process list could not be read ({exc}); a sandboxed shell cannot read it, so run this "
+            "outside the sandbox or set AMAIL_SESSION_ID"
+        )
+    if found is None and "reason" not in _SESSION_BRAND_REASON:
+        _SESSION_BRAND_REASON["reason"] = "no harness process was found among this process's parents"
     _SESSION_BRAND_CACHE["brand"] = found
     return found
+
+
+def session_unknown_reason(table: Dict[str, Dict[str, Any]], caller: str, cfg: Dict[str, Any]) -> Optional[str]:
+    """Why this session cannot claim the branded endorsements at its address, when it has no brand
+    of its own; None when it has one or when nothing at the address is branded."""
+    if session_brand() is not None:
+        return None
+    branded = any(
+        rec.get("session")
+        and caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
+        and endorsement_status(rec) in ("live", "stale")
+        for rec in table.values()
+    )
+    if not branded:
+        return None
+    return "This session could not be identified: " + _SESSION_BRAND_REASON.get("reason", "no brand") + "."
 
 
 def _brand_alive(brand: Optional[str]) -> Optional[bool]:
@@ -6746,12 +6789,10 @@ def owned_by_session(rec: Dict[str, Any], brand: Optional[str]) -> bool:
 
 
 def _left_behind(rec: Dict[str, Any], now_ts: float) -> bool:
-    """An endorsement another session at this address minted, whose session has ended: its
-    process is gone, or (when that cannot be told) it has gone stale."""
-    alive = _brand_alive(rec.get("session"))
-    if alive is not None:
-        return not alive
-    return endorsement_status(rec, now_ts) == "stale"
+    """An endorsement another session at this address minted, whose session is known to have
+    ended: its process is gone. Staleness does not show that (work longer than stale_after leaves
+    a running session's endorsement stale), so where the process cannot be checked, nothing is."""
+    return _brand_alive(rec.get("session")) is False
 
 
 def _dispose_left_behind_locked(
@@ -6785,14 +6826,28 @@ def endorsement_check_core(home: Path, caller: str) -> Dict[str, Any]:
         left = _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
         if left:
             _save_endorsements(home, table)
-        holding = [
-            endorsement_view(rec, now_ts)
+        at_address = [
+            rec
             for _, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
             if caller_is_minter(caller, str(rec.get("minter") or ""), cfg)
-            and owned_by_session(rec, brand)
             and endorsement_status(rec, now_ts) in ("live", "stale")
         ]
-    return {"inherited": [endorsement_view(rec, now_ts) for rec in left], "holding": holding}
+        holding = [endorsement_view(rec, now_ts) for rec in at_address if owned_by_session(rec, brand)]
+        # Another session's, whose process cannot be checked: listed, never revoked.
+        unconfirmed = [
+            endorsement_view(rec, now_ts)
+            for rec in at_address
+            if not owned_by_session(rec, brand) and _brand_alive(rec.get("session")) is None
+        ]
+        unknown = session_unknown_reason(table, caller, cfg)
+    out: Dict[str, Any] = {
+        "inherited": [endorsement_view(rec, now_ts) for rec in left],
+        "holding": holding,
+        "unconfirmed": unconfirmed,
+    }
+    if unknown:
+        out["session_unknown"] = unknown
+    return out
 
 
 def caller_is_minter(caller: str, minter: str, cfg: Dict[str, Any]) -> bool:
@@ -6887,6 +6942,9 @@ def claim_core(
                 if left:
                     _save_endorsements(home, table)
                     inherited.extend(endorsement_view(rec, now_ts) for rec in left)
+                unknown = session_unknown_reason(table, caller, cfg)
+                if unknown:
+                    raise AmailError(unknown + " It claims none of the endorsements minted at this address.")
                 eids = [eid for eid, rec in at_address if owned_by_session(rec, brand) and rec not in left]
                 for eid in eids:
                     if eid not in seen:
@@ -6907,6 +6965,12 @@ def claim_core(
                     raise AmailError(
                         f"Endorsement {eid} was minted by {rec.get('minter')}; only that session claims it "
                         f"(this session is {caller})."
+                    )
+                if not owned_by_session(rec, brand) and brand is None and rec.get("session"):
+                    raise AmailError(
+                        "This session could not be identified: "
+                        + _SESSION_BRAND_REASON.get("reason", "no brand")
+                        + f". It does not claim {eid}."
                     )
                 if not owned_by_session(rec, brand):
                     raise AmailError(
@@ -7188,7 +7252,11 @@ def pending_core(home: Path, self_addr: str) -> Dict[str, Any]:
             if job.get("status") == "running":
                 runs.append(_invocation_status_view(home, job))
 
-    return {"agent": me, "expecting": expecting, "runs": runs, "awaiting_reply": awaiting}
+    out: Dict[str, Any] = {"agent": me, "expecting": expecting, "runs": runs, "awaiting_reply": awaiting}
+    unknown = session_unknown_reason(load_endorsements(home), me, cfg)
+    if unknown:
+        out["session_unknown"] = unknown + " Its endorsements cannot be listed."
+    return out
 
 
 def _sent_by(home: Path, job: Dict[str, Any], me: str, cfg: Dict[str, Any]) -> bool:
@@ -7209,8 +7277,10 @@ def cmd_pending(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(out, indent=2))
         return 0
+    if out.get("session_unknown"):
+        print(out["session_unknown"])
     if not (out["expecting"] or out["runs"] or out["awaiting_reply"]):
-        print(f"{out['agent']} is not waiting on any mail.")
+        print(f"{out['agent']} is not waiting on any mail{' that it can see' if out.get('session_unknown') else ''}.")
         return 0
     if out["expecting"]:
         print(f"Expecting ({len(out['expecting'])}):")

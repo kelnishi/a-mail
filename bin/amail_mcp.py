@@ -1242,7 +1242,9 @@ def _dispatch_tool(
                 "If 'endorsements.inherited' is non-empty, an ended session at this address left those endorsements "
                 "behind and they are now revoked: report each (spender, words, tickets left, expiry) and ask the user "
                 "whether to mint them again in this session. If 'endorsements.holding' is non-empty and no claim wait "
-                "is running, start one."
+                "is running, start one. 'endorsements.unconfirmed' lists another session's endorsements whose session "
+                "cannot be checked: mention them and leave them. 'endorsements.session_unknown' means this session "
+                "could not be identified: tell the user the reason it gives."
             ),
         }
 

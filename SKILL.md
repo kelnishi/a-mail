@@ -376,6 +376,12 @@ Use this workflow when the user runs `/a-mail` or asks to check their inbox.
      inbox as ordinary mail and go through the gate below.
    - **`holding`**: open endorsements this session minted. If no `amail claim`
      wait is running in this session, start one (Workflow 6 step 4).
+   - **`unconfirmed`**: endorsements at this address another session minted,
+     whose session a-mail cannot check. They are left as they are; mention
+     them, and revoke one only when the owner asks.
+   - **`session_unknown`**: a-mail could not identify this session (often a
+     sandboxed shell, which cannot read the process list). Tell the owner the
+     reason, and run `amail check` / `amail claim` outside the sandbox.
    If the inbox is empty (and there are no undeliverable notices), inform the
    user (you may also check `~/.a-mail/bin/amail list <self> --state processing`
    if they ask about active tasks).
