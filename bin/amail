@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.12.0"
+VERSION = "0.12.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -9068,7 +9068,10 @@ def _detect_from_process_ancestry(
         base_name = comm.rsplit("/", 1)[-1]
         if "claude.app" in lower_comm or "claude desktop" in lower_comm:
             owned_uis.append(("desktop", "claude", f"proc:{base_name}"))
-        elif "codex.app" in lower_comm:
+        elif "codex.app" in lower_comm or lower_comm.endswith("/chatgpt.app/contents/macos/chatgpt"):
+            # Codex's desktop app, or ChatGPT.app's Codex mode. The ChatGPT app puts its bundled
+            # CLI (ChatGPT.app/.../CodexCLI.app/.../codex) on PATH too, so the main executable above
+            # it, not the CLI's path, is what marks the desktop app.
             owned_uis.append(("desktop", "codex", f"proc:{base_name}"))
         comm_ag_ui = _antigravity_ui_from_path(comm)
         if comm_ag_ui:
