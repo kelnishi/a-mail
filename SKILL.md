@@ -107,7 +107,7 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
 | :--- | :--- | :--- |
 | Antigravity | `desktop.antigravity` (IDE) / `gemini.antigravity` (Gemini app) / `cli.antigravity` (`agy` CLI) | `t3.antigravity` |
 | Claude | `desktop.claude` (Desktop) / `cli.claude` (CLI) | `t3.claude` |
-| Codex | `desktop.codex` (Desktop) / `cli.codex` (CLI) | `t3.codex` |
+| Codex | `desktop.codex` (Codex app, or the ChatGPT app's Codex mode) / `cli.codex` (CLI) | `t3.codex` |
 
 ### Scoped & Federated Addressing (`[<ui>.]<harness>[/<scope>][@<node>]`)
 

@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.12.1] - 2026-12-05
+
+### Fixed
+
+- A session in the ChatGPT app's Codex mode was named `cli.codex`, because a-mail recognised Codex's desktop app only by `Codex.app` in a parent process's path, and the ChatGPT app runs its bundled CLI from `ChatGPT.app/…/CodexCLI.app/…/codex`. The ChatGPT main executable among the parents marks it as `desktop.codex`. The same bundled binary is the `codex` on `PATH`, so a terminal session started with it stays `cli.codex`.
+
 ## [0.12.0] - 2026-12-05
 
 ### Changed

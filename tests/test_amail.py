@@ -4319,6 +4319,24 @@ print(json.dumps(answer))
         self.assertEqual(ancestry(agy_in_claude_desktop_ps, 8003)[:3], ("cli", "proc:agy", "antigravity"))
         claude_desktop_ps = "9001 1 /Applications/Claude.app/Contents/MacOS/Claude\n9002 9001 /bin/zsh\n"
         self.assertEqual(ancestry(claude_desktop_ps, 9002)[:3], ("desktop", "proc:Claude", "claude"))
+        # ChatGPT.app's Codex mode is Codex's desktop app. Its bundled CLI is also the `codex` on PATH,
+        # so the same binary under a terminal shell stays the CLI.
+        bundled = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        chatgpt_ps = (
+            "6001 1 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT\n"
+            "6002 6001 /Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/1/Helpers/"
+            "Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)\n"
+            f"6003 6002 {bundled}\n"
+            "6004 6003 /bin/zsh\n"
+        )
+        self.assertEqual(ancestry(chatgpt_ps, 6004, harness="codex")[0], "desktop")
+        terminal_codex_ps = (
+            "6101 1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\n"
+            "6102 6101 /bin/zsh\n"
+            f"6103 6102 {bundled}\n"
+            "6104 6103 /bin/zsh\n"
+        )
+        self.assertNotEqual(ancestry(terminal_codex_ps, 6104, harness="codex")[0], "desktop")
         with mock.patch.object(
             amail_mod,
             "_detect_from_process_ancestry",
@@ -4362,7 +4380,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.12.0")
+        self.assertEqual(ver_out, "amail 0.12.1")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
