@@ -1634,6 +1634,24 @@ def _dispatch_tool(
     raise core.AmailError(f"Unknown tool: {name!r}")
 
 
+SERVER_STALE_NOTICE = (
+    "a-mail's code changed on disk after this MCP server started, so these tools run the older code. "
+    "Tell the user to reconnect the a-mail MCP server (or restart the session); until then, use the "
+    "CLI (~/.a-mail/bin/amail) for anything the newer code changed."
+)
+
+
+def _code_stamp(core: Any) -> Tuple[Optional[float], ...]:
+    """Modification times of the files this server runs, to notice an update while it runs."""
+    stamps: List[Optional[float]] = []
+    for path in (getattr(core, "AMAIL_SCRIPT_PATH", None), __file__):
+        try:
+            stamps.append(os.stat(os.path.realpath(str(path))).st_mtime)
+        except (OSError, TypeError):
+            stamps.append(None)
+    return tuple(stamps)
+
+
 def _write_jsonrpc(out_stream: Any, payload: Dict[str, Any]) -> None:
     out_stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
     out_stream.flush()
@@ -1654,6 +1672,7 @@ def serve_stdio(core: Any, home: Path, in_stream: Any = None, out_stream: Any = 
     inp = in_stream if in_stream is not None else sys.stdin
     out = out_stream if out_stream is not None else sys.stdout
     identity = SessionIdentity()
+    started_stamp = _code_stamp(core)
 
     for raw_line in inp:
         line = raw_line.strip()
@@ -1738,6 +1757,8 @@ def serve_stdio(core: Any, home: Path, in_stream: Any = None, out_stream: Any = 
                 continue
             try:
                 data = _dispatch_tool(core, home, tool_name, tool_args, identity=identity)
+                if isinstance(data, dict) and _code_stamp(core) != started_stamp:
+                    data = dict(data, server_stale=SERVER_STALE_NOTICE)
                 _write_jsonrpc(
                     out,
                     {

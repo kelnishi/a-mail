@@ -24,6 +24,8 @@ Approval ahead of time (#19). The owner can endorse work in the session that wil
 - Endorsements are branded with the session that minted them (the harness process both its MCP server and shell commands run under; `AMAIL_SESSION_ID` overrides), and only that session claims or extends them. A new session at the same address no longer inherits them: its `claim` revokes the ones an ended session left behind and returns `inherited` (exit `9`) so the agent can tell the owner and offer to mint them again. `--revoke-all` and `pending` cover only the calling session's own.
 - Message IDs carry 8 random hex digits instead of 4 (`amail_<YYYYMMDD>_<HHMMSS>_<8 hex>`), so two messages written in the same second no longer risk the same ID. IDs with 4 hex digits stay valid everywhere.
 - `SKILL.md` Workflow 6: when the owner asks only for tickets and names no work, the card says they are for general-purpose requests (`General-purpose requests from <who>`).
+- The MCP server notices when its own code changes on disk while it runs, and adds `server_stale` to each tool result until it is reconnected.
+- `SKILL.md`: the skill loads for ticket requests ("Mint a ticket for /my-repo"); a spender given as a bare project takes this session's harness; a purpose with no task is general-purpose.
 - `docs/ENDORSEMENTS.md`, and `SKILL.md` Workflow 6 for the minter.
 
 ### Changed

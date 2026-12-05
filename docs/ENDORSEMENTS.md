@@ -4,6 +4,8 @@ A request sent with a-mail waits for its owner. Someone opens a session on the r
 
 Nothing here starts a harness. The work is done by a session the owner already has open.
 
+This document explains the design. An agent minting on the owner's behalf follows `SKILL.md` Workflow 6, which sets the card, the confirmation question and the refusals.
+
 ## Roles
 
 - **Minter:** the session that will do the work. The owner endorses work there, in chat.

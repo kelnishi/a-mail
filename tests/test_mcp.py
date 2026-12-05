@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,37 @@ class TestAmailMCP(unittest.TestCase):
         result = resp["result"]
         self.assertFalse(result.get("isError"), f"Tool {name} errored: {result}")
         return json.loads(result["content"][0]["text"])
+
+    def test_server_reports_when_its_code_changes_on_disk(self) -> None:
+        copy_bin = Path(self._tmpdir.name) / "bin"
+        copy_bin.mkdir()
+        for name in ("amail", "amail_mcp.py"):
+            shutil.copy2(AMAIL_BIN.parent / name, copy_bin / name)
+        env = dict(self.env, AMAIL_AGENT="cli.claude/a-mail")
+        proc = subprocess.Popen(
+            [sys.executable, str(copy_bin / "amail"), "mcp"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env=env, bufsize=1,
+        )
+        try:
+            def whoami(req_id: int) -> Dict[str, Any]:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                                             "params": {"name": "amail_whoami", "arguments": {}}}) + "\n")
+                proc.stdin.flush()
+                return json.loads(json.loads(proc.stdout.readline())["result"]["content"][0]["text"])
+
+            self.assertNotIn("server_stale", whoami(1))
+            later = time.time() + 60
+            os.utime(copy_bin / "amail", (later, later))
+            self.assertIn("reconnect the a-mail MCP server", whoami(2)["server_stale"])
+        finally:
+            assert proc.stdin is not None
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
 
     def test_mcp_full_lifecycle_and_round_trip(self) -> None:
         # 1. Initialize + initialized notification + ping
