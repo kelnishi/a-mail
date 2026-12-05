@@ -12,7 +12,7 @@ All notable changes to **a-mail** are documented in this file.
 
 ### Added
 
-- MCP `amail_whoami` reports the server's `version`, so a session can tell a long-running server from the installed CLI.
+- MCP `amail_whoami` reports the server's `version`, so a session can tell a long-running server from the installed CLI. The stale-server notice asks the user to confirm that version after restarting the server.
 
 ## [0.10.1] - 2026-12-04
 

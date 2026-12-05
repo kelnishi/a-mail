@@ -116,7 +116,7 @@ class TestAmailMCP(unittest.TestCase):
             self.assertNotIn("server_stale", whoami(1))
             later = time.time() + 60
             os.utime(copy_bin / "amail", (later, later))
-            self.assertIn("reconnect the a-mail MCP server", whoami(2)["server_stale"])
+            self.assertIn("restart the a-mail MCP server", whoami(2)["server_stale"])
         finally:
             assert proc.stdin is not None
             proc.stdin.close()

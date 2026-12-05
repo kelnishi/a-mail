@@ -1680,8 +1680,9 @@ def _dispatch_tool(
 
 SERVER_STALE_NOTICE = (
     "a-mail's code changed on disk after this MCP server started, so these tools run the older code. "
-    "Tell the user to reconnect the a-mail MCP server (or restart the session); until then, use the "
-    "CLI (~/.a-mail/bin/amail) for anything the newer code changed."
+    "Tell the user to restart the a-mail MCP server (reconnect it, or restart the session) and confirm "
+    "that amail_whoami then reports the installed version; until then, use the CLI (~/.a-mail/bin/amail) "
+    "for anything the newer code changed."
 )
 
 
