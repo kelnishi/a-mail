@@ -21,10 +21,10 @@ amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expect
 UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Markdown body.
 
 - A leading UTF-8 byte-order mark (`U+FEFF`, commonly written by PowerShell and Windows editors) is stripped before parsing in `receive`, `read`/`list`/`check`, `config.json` loading, and `amail-notify.sh`.
-- CRLF is accepted for parsing. The message is stored **byte-for-byte as received** (`receive` never rewrites frontmatter).
+- CRLF is accepted for parsing. The message is stored **byte-for-byte as received**, except that a `spend_code` line is removed (see [Fields](#fields)).
 - Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
 - Header lines end only at `\n` (after CRLF). `receive` refuses frontmatter holding a character that another line splitter treats as a line end (a carriage return not followed by a line feed, vertical tab, form feed, U+001C–U+001E, U+0085, U+2028, U+2029): a transport reading the same text with `str.splitlines()` or similar would otherwise see a header line a-mail does not.
-- `id`, `from`, `to` and `reply_to` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
+- `id`, `from`, `to`, `reply_to`, `ticket` and `spend_code` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
 
 ## Fields
 
@@ -35,6 +35,8 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `from` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Always validated regardless of `--file` source |
 | `subject` | No | No | Used for the sanitized filename slug |
 | `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
+| `ticket` | No | Refused with `--local` | The endorsement a request spends; the minter's `claim` checks it (`docs/ENDORSEMENTS.md`) |
+| `spend_code` | No | At most once | Never filed: the line is removed before the message is written. With a `ticket` and an origin `gateway:<node>`, the code is first bound to that ticket on this bus; a wrong code is dropped, and the request is then held at claim |
 | `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
 ### Address Patterns (lowercased before matching)
@@ -74,7 +76,7 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 
 | Exit | Meaning | Gateway Action | stdout (`--json`) | stderr |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}` | — |
+| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}`, plus `spend_code_bound` when the message carried a code | — |
 | `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
 | `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
 | `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
@@ -108,6 +110,13 @@ External gateway forwarders reading outbound mail from `~/.a-mail/outbox/<node>/
    ```
    - Moves the message to `archive/YYYY-MM/` with `status: undeliverable` and `undeliverable_reason: "<reason>"` in frontmatter.
    - Records an unacknowledged notice in `state/undeliverable.json` so the original sender sees it on their next `amail hook-check <sender>` (non-destructive peek) and `amail check <sender>` / `amail_check` (surfaces once and marks acknowledged).
+
+   A move to the archive removes a `spend_code` line from the sender's copy, whatever its status.
+4. **Answering a ticket lookup (optional).** A transport that lets a session ask another node for tickets provides a command and sets it on each node:
+   ```text
+   amail config set transport.ticket_lookup '["<program>", "<arg>", ...]'
+   ```
+   a-mail runs it as `<command...> <node> --for <address>` with no shell, waits 8 seconds at most, and reads `{"node", "endorsements", "reason"}` from stdout. On the answering node the transport runs `amail endorse --list --for <address>@<authenticated node> --json` and passes on, for each row with `status: live`, its `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. `docs/ENDORSEMENTS.md` (Between nodes) has the whole flow.
 
 ## Remaining Planned Work
 

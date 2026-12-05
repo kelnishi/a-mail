@@ -652,9 +652,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "amail_tickets",
         "description": (
             "List the live endorsements this session may spend a ticket of: who minted each, the owner's "
-            "words for the endorsed work, tickets left and expiry. Call before sending a request to a "
-            "session on this machine; when one fits, show it to the user and, with their yes, pass its ID "
-            "as amail_send's 'ticket'. Without one, send a plain request."
+            "words for the endorsed work, tickets left and expiry. Call before sending a request; for a "
+            "session on another node, pass 'node' and the node's transport is asked (a failure there means "
+            "no ticket, with a 'reason'). When one fits, show it to the user and, with their yes, pass its ID "
+            "as amail_send's 'ticket', with 'to' set to its 'address'. Without one, send a plain request."
         ),
         "inputSchema": {
             "type": "object",
@@ -662,9 +663,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "from": {"type": "string", "description": "Optional asker address; defaults to auto-identified self."},
                 "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
                 "minter": {"type": "string", "description": "Optional minter address to filter by (the intended recipient)."},
+                "node": {"type": "string", "description": "Optional node: ask that node, through transport.ticket_lookup, which tickets this session may spend there."},
             },
         },
-        "annotations": {"title": "List tickets I may spend", "readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"title": "List tickets I may spend", "readOnlyHint": True, "openWorldHint": True},
     },
     {
         "name": "amail_endorse",
@@ -1417,6 +1419,17 @@ def _dispatch_tool(
         sender_raw = arguments.get("from") or sess_id.resolve(core, home, cwd=cwd_arg).get("address")
         if not sender_raw:
             raise core.AmailError("Could not auto-identify this session; pass 'from' or set AMAIL_AGENT.")
+        node = _str_or_none(arguments.get("node"))
+        cfg = core.load_config(home)
+        if node and core.validate_node_name(node) != core.get_local_node(cfg):
+            s_agent, s_scope, _ = core.parse_address(str(sender_raw), field="from")
+            answer = core.run_ticket_lookup(cfg, node, core.format_address(s_agent, s_scope))
+            minter_filter = _str_or_none(arguments.get("minter"))
+            if minter_filter:
+                m_agent, m_scope, _ = core.parse_address(minter_filter, field="minter")
+                wanted = core.format_address(m_agent, m_scope)
+                answer["endorsements"] = [r for r in answer["endorsements"] if r["minter"] == wanted]
+            return {"from": str(sender_raw), **answer}
         return {
             "from": str(sender_raw),
             "endorsements": core.list_endorsements_core(

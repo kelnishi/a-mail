@@ -50,33 +50,46 @@ The spender is a standard address, and a part it leaves out is not compared. The
 | `claude` | any Claude session on this machine, in any project and any UI |
 | `claude/my-repo` | any Claude session in that project |
 | `t3.claude/my-repo` | a Claude session in that project under T3 Code |
+| `claude/my-repo@gpu-box` | a Claude session in that project on the node `gpu-box`, through a transport ([Between nodes](#between-nodes)) |
+| `claude/my-repo@any` | a Claude session in that project on this machine or any node a transport delivers from |
 
-A spender on another node is refused when the endorsement is minted.
+A spender with no node means this machine, and so does this machine's own node name. `any` is reserved for spenders: `amail node set any` and a message to `@any` are refused.
 
 ## Spending a ticket
 
 1. The asker looks for an endorsement it may spend: `amail endorse --list --for <self> --json`, or the MCP tool `amail_tickets`. Only live ones are listed.
 2. The asker's agent shows the owner the endorsement's words, tickets left and expiry, and that this request would spend one. It sends only after the owner agrees.
-3. `amail send --ticket <id>` (MCP `amail_send` with `ticket`) adds a `ticket:` header to the request. `--to` defaults to the minter. Any other recipient must reach the minter: the same harness and project, and the minter's UI or none. A recipient on another node is refused.
+3. `amail send --ticket <id>` (MCP `amail_send` with `ticket`) adds a `ticket:` header to the request. `--to` defaults to the minter. Any other recipient must reach the minter: the same harness and project, and the minter's UI or none. A minter on another node takes the steps in [Between nodes](#between-nodes).
 
 Sending spends nothing. `send` refuses a ticket that is revoked, expired, spent or stale, and one whose spender the sender does not match.
 
 A plain `send` (no `--ticket`) that a live endorsement would have covered says so: a note in its output and `ticket_available` in its JSON, with the endorsement's ID, minter, words, tickets left and expiry. It spends nothing, so an asker that skipped the lookup still learns a ticket was there.
 
-`receive --local` refuses a `ticket` header, so a file delivered by hand cannot carry one. Mail from a transport (`--via`) may carry one, and `claim` holds it.
+`receive --local` refuses a `ticket` header, so a file delivered by hand cannot carry one. Mail from a transport (`--via`) may carry one; [Between nodes](#between-nodes) says when `claim` takes it.
 
 **A spend takes the derived address.** `send --ticket` refuses `--from`, and the MCP tool refuses `from`. a-mail works out the sender from where the session runs (`amail whoami`).
 
+## Between nodes
+
+A session on another node cannot read the minter's bus, so a transport carries both the question and the request. a-mail ships no transport; it defines the hook a transport provides.
+
+1. **Lookup.** `transport.ticket_lookup` names the transport's command as a JSON argument array: `amail config set transport.ticket_lookup '["<program>", "<arg>", ...]'` (`config reset` clears it). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at` and `requires_spend_code`. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
+2. **Asking.** `amail expect --list --node <node>` (MCP `amail_tickets` with `node`) shows the answer, each endorsement with the `address` to send to, `<minter>@<node>`. A plain `send` to another node runs the same lookup when one is configured and reports `ticket_available`, or `ticket_lookup` with the reason.
+3. **Spending.** `send --ticket <id> --to <minter>@<node>` spools the request to `outbox/<node>/` with its `ticket:` header. `--to` is required, since the endorsement is not on the asker's bus, and so is the asker's owner's yes, as on one machine. The asker's a-mail cannot check the ticket; the minter's `claim` does.
+4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin is `gateway:<node>`, its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included. The reply goes to the sender only, through the outbox, and carries no ticket.
+
+Spend codes travel with the request. `send --spend-code` writes `spend_code:` into the spooled file; the minter's `receive` binds the code to the ticket and removes the line before filing; and the sender's copy loses it on any move to the archive, delivered or not. A wrong code is dropped, and the claim holds the request. An undelivered request leaves its code unspent.
+
 ## Spend codes
 
-A derived address tells sessions apart only as far as their working directories and environment do. Where the owner wants a ticket spent by one particular session, they mint with `--spend-codes` (MCP `spend_codes: true`), and identity becomes the session they hand a code to. The step costs the owner a hand-off per request, so it is off unless asked for.
+A spender address matches every session that fits it: `claude/my-repo` is every Claude session in that project, and `claude/my-repo@any` is every one on every node. Where the owner means one particular conversation, they mint with `--spend-codes` (MCP `spend_codes: true`) and hand a code to that conversation. A code names the session the owner means to serve; it is addressing, and the guards under [What an address proves](#what-an-address-proves) do the protecting. The step costs the owner a hand-off per request, so it is off unless asked for.
 
-- **Minting** prints one code per ticket, such as `7K3Q-M9XD-2HTV`, once. The bus keeps a salted hash of each and never the code. Listings show `requires_spend_code` and how many codes are unused.
+- **Minting** prints one code per ticket, such as `7K3-M9X`, once. The bus keeps a salted hash of each and never the code. Listings show `requires_spend_code` and how many codes are unused.
 - **Handing over** happens in chat: the minter's agent shows the codes to the owner, and the owner gives one to the asking session. A code never travels in mail, and an agent never takes one from a message or a file.
 - **Spending** passes the code with the ticket: `send --ticket <id> --spend-code <code>` (MCP `spend_code`). Dashes and case do not matter. `send` checks the code and binds it to this request in the endorsement record; the code is not written into the message, so no session can copy it from the inbox. A send that fails before the message is written releases the code.
 - **Claiming** takes a request only when a code is bound to it, and marks that code used. A ticketed request with no bound code is held.
 
-Each code works once, with one request, so a code that shows up in a transcript afterwards is spent. Codes are 12 characters (60 bits): every session can read the hashes on the bus, and that length keeps guessing a code from its hash out of reach before the endorsement expires.
+Each code works once, with one request, so a code that shows up in a transcript afterwards is spent. Codes are 6 characters, short enough to type on a phone; codes of 12 characters are also accepted. A wrong code is not counted against anything: `send` says it is not valid, and a request that arrives with one is held for the owner's approval.
 
 ## Claiming
 
@@ -94,7 +107,8 @@ The claim is recorded before the message moves. After a crash between the two, t
 
 A ticketed request is **held**, left in the inbox for the usual approval, when:
 
-- it arrived through a transport or a relay (it has a recorded `via` origin);
+- it has a recorded origin other than `gateway:<node>`, such as a relay or a guest pass;
+- its `from` names a node other than the one the transport delivered it from, or names another node with no transport at all;
 - its `from` does not match the spender;
 - its `to` does not reach the minter;
 - the endorsement needs a spend code and none is bound to it.
@@ -138,7 +152,7 @@ Four things bound what a session that states another address can do:
 - **Every spend is shown to the project it names.** For 24 hours, `amail check` lists each spend made in a project's name to every session there that checks (JSON `ticket_spends`). Reading the notice clears nothing, so the session that made a spend cannot hide it, and the owner can revoke.
 - **The work is capped.** One single-use ticket buys work the owner already described to the minter in their own words. A standing endorsement has no tickets: time and the owner's words bound it, and a count only when it was minted with `--max-requests`. A spoofer can burn a ticket and trigger that work; it can neither read the result nor widen the work. The minter compares each brief with the owner's words and holds anything outside them.
 
-Between machines, the sending node is proven by the transport (`receive --expected-from-node`). Until a transport offers ticket lookup, `claim` holds any request with a recorded origin.
+Between machines, the transport proves the sending node (`receive --expected-from-node`), and the rest of the address is stated, as on one machine. A spend from another node is shown on the minter's bus only, since the asker's project is on another bus.
 
 ## Where the rules live
 
@@ -149,7 +163,9 @@ Between machines, the sending node is proven by the transport (`receive --expect
 | Only the minting session extends, to a later expiry within 7 days of now | `amail endorse --extend` |
 | An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
-| Spender and recipient match; no `--from`; no tickets on other nodes; a valid unused spend code where required | `amail send --ticket` |
+| Spender and recipient match; no `--from`; a valid unused spend code where required (checked on this machine; for a minter on another node, at its `receive` and `claim`) | `amail send --ticket` |
+| A spend code from another node is bound to its ticket on arrival and never filed; only a `gateway:<node>` origin binds one | `amail receive` |
+| A request from another node is claimed only through `gateway:<node>`, from that node, for a spender naming that node or `any` | `amail claim` |
 | Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |

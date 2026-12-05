@@ -1178,6 +1178,10 @@ sys.exit(1)
             "action": "mint", "cwd": str(minter_repo), "for": "claude", "words": "w", "tickets": 1}})
         self.assertTrue(bad["result"].get("isError"))
         self.assertIn("expires", bad["result"]["content"][0]["text"])
+        # For another node, amail_tickets asks the transport; with none configured, no ticket and why.
+        remote = self.call_tool("amail_tickets", {"cwd": str(asker_repo), "node": "gpu-box"})
+        self.assertEqual((remote["node"], remote["endorsements"]), ("gpu-box", []))
+        self.assertIn("transport.ticket_lookup", remote["reason"])
 
     def test_mcp_post_and_relays(self) -> None:
         """Carriers post relay mail through amail_post, with draft text as arguments, never a shell."""
