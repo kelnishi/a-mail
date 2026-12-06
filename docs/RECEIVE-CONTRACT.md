@@ -187,10 +187,10 @@ Every subcommand takes the origin and sender node that `receive` will get, so a 
 
 | Subcommand | stdin | Does |
 | :--- | :--- | :--- |
-| `open` | The message file, byte for byte what `receive` will get | Checks it as `receive` would (sender node, recipient, this node, frontmatter, names, limits) without filing it. Records its digest and declared attachments, and reserves their total against the staging caps. Prints `have`'s answer with `"duplicate": false` and `reserved`, or `{"id", "duplicate": true}` when the message is already on the bus. Repeating it with the same bytes changes nothing; other bytes under the same id are refused |
+| `open` | The message file, byte for byte what `receive` will get | Checks it as `receive` would (sender node, recipient, this node, frontmatter, names, limits) without filing it. Records its digest and declared attachments, and reserves their total against the staging caps. Prints `have`'s answer with `"duplicate": false` and `reserved` (the bytes reserved), or `{"id", "duplicate": true}` when the message is already on the bus. Repeating it with the same bytes changes nothing; other bytes under the same id are refused |
 | `have` | — | Prints `{"id", "complete", "files": [{"name", "path", "bytes", "held"}]}`. A folder's manifest is a row with `"manifest": true` and `path` `null`; its files follow once the manifest is held |
 | `put` | A stream of records | Writes each record's bytes. Prints `have`'s answer for the files it touched |
-| `drop` | — | Removes the message's staging and releases its reservation. Prints `{"id", "dropped"}`, and succeeds when there is nothing to drop |
+| `drop` | — | Removes the message's staging and releases its reservation. Prints `{"id", "dropped"}`, and succeeds with `"dropped": false` when there is nothing to drop, including a message never opened |
 
 **The `put` stream** is a sequence of records. Each record is one JSON header line, `{"name", "path", "offset", "bytes"}`, at most 4 KiB, followed by exactly `bytes` raw bytes. `path` is present for a file inside a folder; `name` plus `"manifest": true` addresses a folder's manifest. The stream ends with `{"end": true}`. A transport sizes its batches; the reference transport sends up to 64 MiB or 1,000 files per call.
 
