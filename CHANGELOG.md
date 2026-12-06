@@ -2,6 +2,24 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.0] - 2026-12-06
+
+### Added
+
+- Attachments between nodes ([docs/RECEIVE-CONTRACT.md](docs/RECEIVE-CONTRACT.md#attachments)). `amail send --attach <path>` (repeatable) and `attachments` on MCP `amail_send` name files and folders; the message records each one's name, size and SHA-256 in a one-line JSON `attachments` header, and a folder's manifest is written beside it in the outbox. Folders are walked without following links and skip `.git/`. Links, names that are not portable to Windows, macOS and Linux, and secret names (`.env`, private keys, credential files, an `.npmrc` or `.pypirc` holding a credential) are refused, naming the file; `attachments.allow_names` lets the owner allow a name.
+- `amail stage open | have | put | drop`, a transport's calls for carrying a message's files into the receiving node's staging before delivery: `open` checks the message as `receive` would and reserves its declared size, `put` streams records from the held offset, and `have` reports what is held. Exit `7` means staging is full; link refusal holds on every OS, by `O_NOFOLLOW` on macOS and Linux and by reparse-point checks on Windows.
+- `receive` verifies every staged file against the message, moves them to `~/.a-mail/attachments/<id>/`, rewrites each `path` and keeps the sender's as `origin_path`. Exit `5` means something is missing (carry it and deliver again); exit `6` means a file failed verification.
+- Limits in `config.json`: `attachments.max_bytes` (1 GiB), `attachments.max_files` (10,000), `attachments.staging_max_bytes_per_node` (4 GiB), `attachments.staging_max_bytes` (16 GiB) and `attachments.staging_hours` (24).
+- `amail endorse --accept-attachments`: a request with attachments spends a ticket only from an endorsement minted with it, and ticket lookups carry `accepts_attachments`.
+- `amail cleanup` removes leftover attachments: received folders whose message is gone, staging older than `attachments.staging_hours`, and outbox manifests whose message has left (`--no-attachments` skips them). Journal event `attachments_pruned`.
+- The SSH reference transport carries attachments: `stage-open`, `stage-have`, `stage-put` and `stage-drop` on the forced command, batches of up to 64 MiB or 1,000 files, a lease renewed on a timer with a TTL of at least 300 seconds, and an hour without progress before it gives up.
+
+### Changed
+
+- `list --state outbox --json` rows, `check`, `read`, `amail_check`, `amail_read` and `amail_list` show a message's attachments; `check` and `read` list them inside the untrusted-content boundary.
+- The journal's `sent` and `delivered` records list each attachment's name, kind, size and digest, never its content; `endorsement_minted` records `accepts_attachments`.
+- `receive` and `post` refuse a second `attachments` header line, and `post` refuses relay mail that declares attachments.
+
 ## [0.15.4] - 2026-12-06
 
 ### Fixed

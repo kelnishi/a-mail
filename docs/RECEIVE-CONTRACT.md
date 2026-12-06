@@ -1,6 +1,6 @@
 # `amail receive`: the gateway contract
 
-What an external transport or gateway forwarder can rely on when it carries a-mail between machines: delivering into a bus, draining a bus's outbox, negotiating which transport does that, and answering ticket lookups. a-mail runs no transport of its own. Any program that carries files between machines and keeps this contract can carry mail; [`transports/ssh/`](../transports/ssh/README.md) is a reference implementation that nothing starts.
+What an external transport or gateway forwarder can rely on when it carries a-mail between machines: delivering into a bus, carrying a message's attachments, draining a bus's outbox, negotiating which transport does that, and answering ticket lookups. a-mail runs no transport of its own. Any program that carries files between machines and keeps this contract can carry mail; [`transports/ssh/`](../transports/ssh/README.md) is a reference implementation that nothing starts.
 
 ## Invocation
 
@@ -36,7 +36,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 - CRLF is accepted for parsing. The message is stored **byte-for-byte as received**, except that a `spend_code` line is removed (see [Fields](#fields)).
 - Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
 - Header lines end only at `\n` (after CRLF). `receive` refuses frontmatter holding a character that another line splitter treats as a line end (a carriage return not followed by a line feed, vertical tab, form feed, U+001C–U+001E, U+0085, U+2028, U+2029): a transport reading the same text with `str.splitlines()` or similar would otherwise see a header line a-mail does not.
-- `id`, `from`, `to`, `reply_to`, `ticket` and `spend_code` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
+- `id`, `from`, `to`, `reply_to`, `ticket`, `spend_code` and `attachments` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
 
 ## Fields
 
@@ -49,6 +49,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
 | `ticket` | No | Refused with `--local` | The endorsement a request spends; the minter's `claim` checks it (`docs/ENDORSEMENTS.md`) |
 | `spend_code` | No | At most once | Never filed: the line is removed before the message is written. With a `ticket` and an authenticated origin (`gateway:<node>` or `ssh:<node>`), the code is first bound to that ticket on this bus; a wrong code is dropped, and the request is then held at claim |
+| `attachments` | No | Names, sizes and digests against the staged files ([Attachments](#attachments)) | A one-line JSON array. Refused from a relay's `post`. With it, `receive` files the message only once the files are staged and verified, and rewrites each `path` to the received copy |
 | `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
 ### Address Patterns (lowercased before matching)
@@ -82,7 +83,7 @@ A transport starts a-mail from what the bus records, never from a path of its ow
 
 A send to another node reports `"waiting_for_transport": true`, with a `notice` saying so, when no transport holds the outbox lease.
 
-## Calling `receive` from a program on Windows
+## Calling `receive` and `stage` from a program on Windows
 
 `amail` is installed as a `sh` script with an `amail.cmd` shim, and a program cannot start either with an argument list (Node refuses to spawn a `.cmd` without a shell, and a shell would parse the arguments). Start the recorded Python with the recorded CLI instead (both from `state/install.json`, above):
 
@@ -90,22 +91,24 @@ A send to another node reports `"waiting_for_transport": true`, with a `notice` 
 <python> <cli> receive --file - --via gateway:<peer> --json
 ```
 
-`receive` reads stdin as bytes, so the stored message matches what was sent under any code page. Set `PYTHONUTF8=1` for the child anyway, so its own output and errors are UTF-8.
+`receive` and `stage` read stdin as bytes, so the stored message and the staged files match what was sent under any code page. Write to the child's stdin in binary mode: a text-mode pipe turns `\n` into `\r\n` and corrupts a `put` stream. A `.cmd` shim also cuts its argument list at a newline, which is a second reason to start Python directly. Set `PYTHONUTF8=1` for the child anyway, so its own output and errors are UTF-8.
 
 ## Size Limit
 
-Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)** UTF-8 ceiling. Oversized messages exit with code **`4`** and write nothing.
+Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)** UTF-8 ceiling. Oversized messages exit with code **`4`** and write nothing. The ceiling covers the message file only; attachments have their own [limits](#limits).
 
 ## Output and Exit Codes
 
 | Exit | Meaning | Gateway Action | stdout (`--json`) | stderr |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}`, plus `spend_code_bound` when the message carried a code | — |
+| `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}`, plus `spend_code_bound` when the message carried a code and `attachments_dir` when it carried attachments | — |
 | `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
 | `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
 | `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
+| `5` | The message declares attachments, and no `stage open` holds it or a file is missing or short | **Retry**: `stage have`, carry what is missing, then deliver again | nothing | `amail error: <reason>` |
+| `6` | An attachment fails its size or digest, a manifest fails, or a name breaks the rules | **Do not retry.** `receive` has removed the staging | nothing | `amail error: <reason>` |
 
 ## Writes
 
@@ -123,7 +126,7 @@ A transport drains `~/.a-mail/outbox/<node>/` only while it holds the transport 
    ```text
    amail list --state outbox --lease <token> --json
    ```
-   Each JSON row includes `id`, `target_node` (destination `@<node>`), `path` (exact `.md` path), `size` (bytes), `from`, `to`, `subject`, `created_at`, `state`, and `via`.
+   Each JSON row includes `id`, `target_node` (destination `@<node>`), `path` (exact `.md` path), `size` (bytes), `from`, `to`, `subject`, `created_at`, `state`, and `via`. A row for a message with attachments also has `attachments`: the frontmatter entries, plus `manifest_path` for a folder. Such a message is carried first ([Attachments](#attachments)).
 2. **Marking successful delivery:**
    ```text
    amail move <id> archive --status forwarded --lease <token>
@@ -136,7 +139,100 @@ A transport drains `~/.a-mail/outbox/<node>/` only while it holds the transport 
    - Records an unacknowledged notice in `state/undeliverable.json` so the original sender sees it on their next `amail hook-check <sender>` (non-destructive peek) and `amail check <sender>` / `amail_check` (surfaces once and marks acknowledged).
 
    A move to the archive removes a `spend_code` line from the sender's copy, whatever its status.
-4. **Answering a ticket lookup (optional).** A transport that lets a session ask another node for tickets offers a command when it takes the lease (`transport take --lookup '["<program>", "<arg>", ...]'`), so the command in force always belongs to the transport carrying the mail. a-mail runs it as `<command...> <node> --for <address>` with no shell, waits 8 seconds at most, and reads `{"node", "endorsements", "reason"}` from stdout. On the answering node the transport runs `amail endorse --list --for <address>@<authenticated node> --json` and passes on, for each row with `status: live`, its `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code` and `covers_untagged`. A row without `covers_untagged` reads as false, so the asking session reports that a plain request spends nothing. `docs/ENDORSEMENTS.md` (Between nodes) has the whole flow.
+4. **Answering a ticket lookup (optional).** A transport that lets a session ask another node for tickets offers a command when it takes the lease (`transport take --lookup '["<program>", "<arg>", ...]'`), so the command in force always belongs to the transport carrying the mail. a-mail runs it as `<command...> <node> --for <address>` with no shell, waits 8 seconds at most, and reads `{"node", "endorsements", "reason"}` from stdout. On the answering node the transport runs `amail endorse --list --for <address>@<authenticated node> --json` and passes on, for each row with `status: live`, its `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code`, `covers_untagged` and `accepts_attachments`. A row without `covers_untagged` or `accepts_attachments` reads as false, so the asking session reports that a plain request, or one with attachments, spends nothing. `docs/ENDORSEMENTS.md` (Between nodes) has the whole flow.
+
+## Attachments
+
+A message can name files and folders (`send --attach`). The message stays under 64 KiB and records each attachment's size and SHA-256; the files travel separately, into the receiving node's staging, before the message is delivered. `receive` files the message only when every staged file matches what the message declared, so a session never reads a message whose files are partial or changed.
+
+### What the message declares
+
+`attachments` is one frontmatter line holding a JSON array:
+
+| Field | Kind | Meaning |
+| :--- | :--- | :--- |
+| `name` | both | Unique in the message; the name the attachment is filed under |
+| `path` | both | The sender's path. After `receive`, the received copy, with the sender's path kept as `origin_path` |
+| `kind` | both | `file` or `dir` |
+| `bytes` | both | The file's size; for a folder, the sum of its files |
+| `sha256` | both | The file's digest; for a folder, the digest of its manifest's exact bytes |
+| `files` | `dir` | Files the folder holds |
+| `manifest_bytes` | `dir` | Size of the folder's manifest, so a receiver can reserve and bound it before it arrives |
+
+A folder's **manifest** is one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. `send` writes it beside the message as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder.
+
+**Names.** An attachment's `name`, and every path in a manifest, is one or more segments of letters, digits, `.`, `_`, `-` and space, joined by `/`. No segment is empty, `.` or `..`, ends in a dot or a space, or is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). No two entries differ only in case, no entry is both a file and a folder, and none is longer than 200 characters, which keeps `~/.a-mail/attachments/<id>/<name>` inside Windows' 260-character path limit. `stage` and `receive` apply these rules again, since a peer need not run a-mail's own `send`.
+
+### Carrying
+
+Each step is one call on the receiving node.
+
+1. **List.** `amail list --state outbox --lease <token> --json` gives the `attachments` rows above.
+2. **Open.** `amail stage open` with the message file on stdin. A refusal ends the carry before any file moves: archive the message `undeliverable` with the reason. `"duplicate": true` means the message is already on the receiving bus, so skip to delivery.
+3. **Have.** `amail stage have` lists every file the message declares, with its size and the bytes held.
+4. **Put.** Stream what is missing, many files per call, reading each file from the held offset. Hash every file from its first byte, re-reading the held prefix locally, so a file changed since `send` is caught. On a size or digest mismatch, call `amail stage drop` and archive the message `undeliverable` with a reason naming the file.
+5. **Deliver.** `receive`: `0` archives the message `forwarded`; `5` means something is missing, so go back to step 3; `6` archives it `undeliverable`.
+
+A folder's files appear in `have` once its manifest is held, so the first put carries the manifests. A carry can outlast the lease's 90-second default, so a transport carrying attachments takes a TTL of at least 300 seconds and renews on a timer, whatever the carry is doing. If it loses the lease, the next holder opens the same message (an open repeated with the same bytes changes nothing), asks `have` and resumes.
+
+A transport gives up on a message after an hour with no progress: the peer unreachable, or `have` showing no more bytes than an hour before. Time since the message was written is the wrong clock for a large carry that keeps moving.
+
+### `amail stage`
+
+```text
+amail stage <open|have|put|drop> --id <message id> --via <label> --expected-from-node <node> [--json]
+```
+
+Every subcommand takes the origin and sender node that `receive` will get, so a transport stages only for mail from the peer it authenticated. Staging lives under `state/staging/<from node>/<id>/`. Output is always JSON on stdout.
+
+| Subcommand | stdin | Does |
+| :--- | :--- | :--- |
+| `open` | The message file, byte for byte what `receive` will get | Checks it as `receive` would (sender node, recipient, this node, frontmatter, names, limits) without filing it. Records its digest and declared attachments, and reserves their total against the staging caps. Prints `have`'s answer with `"duplicate": false` and `reserved` (the bytes reserved), or `{"id", "duplicate": true}` when the message is already on the bus. Repeating it with the same bytes changes nothing; other bytes under the same id are refused |
+| `have` | — | Prints `{"id", "complete", "files": [{"name", "path", "bytes", "held"}]}`. A folder's manifest is a row with `"manifest": true` and `path` `null`; its files follow once the manifest is held |
+| `put` | A stream of records | Writes each record's bytes. Prints `have`'s answer for the files it touched |
+| `drop` | — | Removes the message's staging and releases its reservation. Prints `{"id", "dropped"}`, and succeeds with `"dropped": false` when there is nothing to drop, including a message never opened |
+
+**The `put` stream** is a sequence of records. Each record is one JSON header line, `{"name", "path", "offset", "bytes"}`, at most 4 KiB, followed by exactly `bytes` raw bytes. `path` is present for a file inside a folder; `name` plus `"manifest": true` addresses a folder's manifest. The stream ends with `{"end": true}`. A transport sizes its batches; the reference transport sends up to 64 MiB or 1,000 files per call.
+
+**Offsets.** A record's `offset` may be at most the bytes already held for its file. Bytes before the held count are skipped and the rest are appended, so resending a chunk already held changes nothing. An offset past the held count leaves a gap: `put` refuses it with exit `5` and prints the held counts, so the transport realigns in one call. A record may not write past the size the message declared. A stream that ends inside a record keeps what arrived and exits `3`.
+
+| Exit | Meaning | Transport action |
+| :--- | :--- | :--- |
+| `0` | Done | Go on; stdout is the JSON above |
+| `1` | Refused: the message fails `receive`'s checks, a name breaks the rules, a file is not declared, a write runs past its declared size, a link sits in staging, or the id was opened with other bytes | **Do not retry.** `drop`, then archive `undeliverable` with the reason |
+| `2` | Bad arguments, including an id that is not 1–128 letters, digits, `.`, `_` or `-` | **Do not retry** |
+| `3` | Temporary I/O failure, or a stream that ended early | **Retry** |
+| `4` | The message exceeds this node's per-message limits | **Do not retry.** Archive `undeliverable`; the reason names the limit |
+| `5` | `put` offset past the bytes held (stdout holds the held counts); or `put` or `have` before an `open` | **Realign** from the held counts, or `open` first |
+| `7` | Staging is full (this sender's cap or the node's total) | **Retry later**, when other carries finish or stale staging ages out |
+
+**No links in staging.** Only `stage` creates entries under `state/staging/`, which a-mail creates `0700`, so a link there means another local process put it there. Before writing, `stage` checks every path component below the staging root and refuses a link with exit `1`. On macOS and Linux it creates files with `O_CREAT | O_EXCL | O_NOFOLLOW` and appends with `O_NOFOLLOW`. Windows has no `O_NOFOLLOW`: there `stage` refuses any component with `FILE_ATTRIBUTE_REPARSE_POINT` (symlinks and junctions), creates files in exclusive mode, and checks that the resolved path lies under the staging root.
+
+### Receiving
+
+`receive` takes no extra flag. For a message that declares attachments it needs an `open` for that id with the same message digest, and then:
+
+1. Each file must be present, of the declared size and digest. A folder's manifest must match its digest, and every file it lists must match its line.
+2. Everything moves to `~/.a-mail/attachments/<id>/<name>`. Staging and the attachments folder are both under `~/.a-mail/`, so each move is a rename on one filesystem.
+3. Each `path` is rewritten to the received copy, and the sender's path is kept as `origin_path`. The message is filed, and the staging and its reservation are released.
+
+A crash between the move and the filing leaves `attachments/<id>/` complete and the message unfiled; the transport's retry finds the files in place, checks them again and files the message. A delivery of a message already on the bus drops its staging. Received files have mode `0600` and no execute bit, so running one is always a separate step.
+
+Local delivery moves nothing: the recipient reads the sender's path, and the declared sizes and digests tell it whether a file changed after it was sent.
+
+### Limits
+
+Each node bounds what it accepts, in `config.json`:
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `attachments.max_bytes` | 1 GiB | Total size of one message's attachments |
+| `attachments.max_files` | 10,000 | Files in one message, counting each manifest line |
+| `attachments.staging_max_bytes_per_node` | 4 GiB | Staging reserved for messages from one sending node at once |
+| `attachments.staging_max_bytes` | 16 GiB | Staging reserved on this node in all |
+| `attachments.staging_hours` | 24 | Staging for a message that never arrived is removed after this long (`amail cleanup`) |
+
+`send` checks the sending node's per-message limits. `stage open` checks the receiving node's: a message over a per-message limit is refused with exit `4`, and one that would pass a staging cap waits with exit `7`. The caps count what `open` reserved, not what has arrived, so a peer cannot hold more than its cap by opening many messages. A transport may impose lower limits of its own.
 
 ## Gateway negotiation: the transport lease
 
@@ -188,10 +284,12 @@ The keys a transport and its owner set. `amail config get <key> --json` prints `
 | :--- | :--- | :--- |
 | `amail node set <node>` | the owner, or a transport that names machines (once) | This machine's name in addresses. `any` is refused: in a spender it means every node |
 | `transport.order` | the owner | JSON array of transport names, highest first (`'["izakaya", "ssh"]'`) |
+| `attachments.*` | the owner | The [attachment limits](#limits) this node accepts |
+| `attachments.allow_names` | the owner | JSON array of file names `send` attaches despite the secret-name check (`docs/CLI.md`) |
 | `transport.ticket_lookup` | the owner, rarely | JSON argument array; overrides the holder's lookup. Without it, the fresh holder's `--lookup` is used, and a lapsed holder's never is |
 | `--lease`, `--lookup`, `--ttl` | the transport, per call | As above; a transport writes no config to negotiate |
 
-A transport gates on `amail --version` (`amail X.Y.Z`): the lease, `--lease`, ticket lookups and `ssh:` origins need 0.9.0 or later.
+A transport gates on `amail --version` (`amail X.Y.Z`): the lease, `--lease`, ticket lookups and `ssh:` origins need 0.9.0 or later; `stage` and attachments need 0.16.0 or later.
 
 ## Remaining Planned Work
 

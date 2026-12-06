@@ -423,4 +423,4 @@ Archive the message as completed without executing tasks or sending a reply:
 | `references/subagents.md` | Any `invoke` or `send --invoke` run |
 | `references/relays.md` | Carrying a relay (Workflow 2, step 0) or `/a-mail setup` (Workflow 5) |
 | `references/configure.md` | `/a-mail config` (Workflow 4) |
-| `references/cli.md` | A command or flag the workflows do not show |
+| `references/cli.md` | A command or flag the workflows do not show, or sending or reading attachments (`--attach`) |

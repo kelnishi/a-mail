@@ -147,6 +147,100 @@ class TestSshTransport(unittest.TestCase):
                                  env=dict(self.env, AMAIL_HOME=str(self.box), SSH_ORIGINAL_COMMAND="deliver"))
         self.assertEqual(refused.returncode, 1)
 
+    def test_attachments_are_carried_in_batches_before_the_message(self) -> None:
+        src = Path(self._tmp.name) / "src"
+        (src / "many").mkdir(parents=True)
+        for i in range(1001):  # more than one batch's 1,000 files
+            (src / "many" / f"f{i:04d}.txt").write_bytes(f"{i}\n".encode())
+        big = os.urandom(200_000)
+        (src / "big.bin").write_bytes(big)
+        sent = json.loads(self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--subject", "Files", "--body", "b",
+                                     "--attach", str(src / "big.bin"), "--attach", str(src / "many"), "--json").stdout)
+        counts = json.loads(self.transport(self.mac, "forward").stdout)
+        self.assertEqual(counts, {"forwarded": 1, "undeliverable": 0, "waiting": 0})
+        final = self.box / "attachments" / sent["id"]
+        self.assertEqual((final / "big.bin").read_bytes(), big)
+        self.assertEqual(len(list((final / "many").iterdir())), 1001)
+        read = json.loads(self.amail(self.box, "read", sent["id"], "--json").stdout)
+        self.assertEqual(read["frontmatter"]["attachments"][0]["origin_path"], str(src / "big.bin"))
+        self.assertEqual(read["via"], "ssh:mac")
+        # The carry held the lease with a TTL of at least 300 s, renewed on its timer.
+        status = json.loads(self.amail(self.mac, "transport", "status", "--json").stdout)
+        self.assertGreaterEqual(status["holder"]["ttl"], 300)
+        self.assertEqual(list((self.box / "state" / "staging").rglob("open.json")), [])
+
+    def test_a_file_changed_after_send_is_not_carried(self) -> None:
+        src = Path(self._tmp.name) / "c.txt"
+        src.write_bytes(b"before\n")
+        sent = json.loads(self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--subject", "C", "--body", "b",
+                                     "--attach", str(src), "--json").stdout)
+        src.write_bytes(b"after!\n")
+        counts = json.loads(self.transport(self.mac, "forward").stdout)
+        self.assertEqual(counts["undeliverable"], 1)
+        archived = json.loads(self.amail(self.mac, "read", sent["id"], "--json").stdout)
+        self.assertIn("changed since it was sent", archived["frontmatter"]["undeliverable_reason"])
+        self.assertEqual(list((self.box / "state" / "staging").rglob("open.json")), [])
+        self.assertEqual(json.loads(self.amail(self.box, "list", "claude", "--json").stdout), [])
+
+    def test_a_ticket_spend_with_attachments_needs_accept_attachments_through_a_lookup(self) -> None:
+        src = Path(self._tmp.name) / "patch.diff"
+        src.write_bytes(b"diff\n")
+        self.amail(self.mac, "transport", "take", "--name", "ssh", "--lookup",
+                   json.dumps([sys.executable, str(TRANSPORT), "tickets"]))
+        plain = json.loads(self.amail(self.box, "expect", "--for", "claude/a-mail@mac", "--words", "apply it",
+                                      "--tickets", "1", "--expires", "1h", "--json").stdout)
+        found = json.loads(self.amail(self.mac, "expect", "--list", "--node", "box", "--json").stdout)
+        self.assertEqual([r["accepts_attachments"] for r in found["endorsements"]], [False])
+        spent = json.loads(self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--ticket", plain["id"],
+                                      "--subject", "Apply", "--body", "b", "--attach", str(src), "--json").stdout)
+        self.transport(self.mac, "forward")
+        hit = json.loads(self.amail(self.box, "claim", plain["id"], "--timeout", "1", "--json", expect=5).stdout)
+        held = {h["id"]: h["reason"] for h in hit["held"]}
+        self.assertIn("--accept-attachments", held[spent["id"]])
+
+        accepting = json.loads(self.amail(self.box, "expect", "--for", "claude/a-mail@mac", "--words", "apply it",
+                                          "--tickets", "1", "--expires", "1h", "--accept-attachments", "--json").stdout)
+        found = json.loads(self.amail(self.mac, "expect", "--list", "--node", "box", "--json").stdout)
+        self.assertEqual({r["id"]: r["accepts_attachments"] for r in found["endorsements"]}[accepting["id"]], True)
+        again = json.loads(self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--ticket", accepting["id"],
+                                      "--subject", "Apply", "--body", "b", "--attach", str(src), "--json").stdout)
+        self.transport(self.mac, "forward")
+        hit = json.loads(self.amail(self.box, "claim", accepting["id"], "--json").stdout)
+        self.assertEqual(hit["message"]["frontmatter"]["id"], again["id"])
+
+    def test_stage_verbs_and_the_progress_clock(self) -> None:
+        env = dict(self.env, AMAIL_HOME=str(self.box), SSH_ORIGINAL_COMMAND="stage-have ../etc")
+        bad = subprocess.run([sys.executable, str(TRANSPORT), "serve", "--peer", "mac"], capture_output=True,
+                             text=True, env=env, check=False)
+        self.assertEqual(bad.returncode, 2)
+        env["SSH_ORIGINAL_COMMAND"] = "stage-have amail_20261206_000000_00000000"
+        none = subprocess.run([sys.executable, str(TRANSPORT), "serve", "--peer", "mac"], capture_output=True,
+                              text=True, env=env, check=False)
+        self.assertEqual(none.returncode, 5)  # no open yet
+
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("amail_ssh_transport", str(TRANSPORT))
+        spec = importlib.util.spec_from_loader("amail_ssh_transport", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        old = os.environ.get("AMAIL_HOME")
+        os.environ["AMAIL_HOME"] = str(self.mac)
+        try:
+            t0 = 1_000_000.0
+            self.assertFalse(mod.stalled("m1", 100, now=t0))
+            self.assertFalse(mod.stalled("m1", 100, now=t0 + 3000))
+            self.assertFalse(mod.stalled("m1", 200, now=t0 + 3500))  # progress restarts the clock
+            self.assertFalse(mod.stalled("m1", None, now=t0 + 3500 + 3599))  # unreachable: no progress
+            self.assertTrue(mod.stalled("m1", 200, now=t0 + 3500 + 3601))
+            mod.forget_progress("m1")
+            self.assertFalse(mod.stalled("m1", 0, now=t0 + 10_000))
+        finally:
+            if old is None:
+                os.environ.pop("AMAIL_HOME", None)
+            else:
+                os.environ["AMAIL_HOME"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

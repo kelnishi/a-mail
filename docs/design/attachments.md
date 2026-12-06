@@ -1,6 +1,6 @@
 # Design note: attachments between nodes
 
-**Status:** accepted design; nothing here is built. It answers issue #67, the review on it, and the transport review on PR #69.
+**Status:** accepted design, built in 0.16.0 except §10 (relays): relay `post` refuses mail that declares attachments until §10 is built. It answers issue #67, the review on it, and the transport review on PR #69. [`docs/RECEIVE-CONTRACT.md`](../RECEIVE-CONTRACT.md) is the reference for transports.
 
 On one machine a message names a file by its path, and the reader opens it. Addressed to another node, the same path names nothing there, so an agent that hands work across machines has to move the files some other way and then say where they went. A transport already carries the message. It can carry the files the message names, if a-mail says which files those are, checks them on arrival, and puts them where the reader will look.
 
@@ -35,9 +35,10 @@ attachments:
     files: 42
     bytes: 5242880
     sha256: 9ab0…              # digest of the manifest's exact bytes
+    manifest_bytes: 3412       # size of the manifest
 ```
 
-- **Folders.** `send` walks the folder without following links and records a manifest: one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. It skips `.git/`: a repository's history and its `config`, which can hold credentials, are not the work being handed over. The manifest is written as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder.
+- **Folders.** `send` walks the folder without following links and records a manifest: one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. It skips `.git/`: a repository's history and its `config`, which can hold credentials, are not the work being handed over. The manifest is written as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder. Its size is recorded as `manifest_bytes`, so a receiver can reserve staging for it and refuse a put past it before the manifest arrives.
 - **Links.** A link given to `--attach` and a link inside a folder are both refused. Following them would send whatever they point at, which the sender may never have looked at.
 - **The message limit** stays 64 KiB and covers the frontmatter only. Attachment size is bounded separately (see [Limits](#7-limits)).
 - **Local delivery** moves nothing. The recipient reads the sender's path. The frontmatter carries sizes and digests, so a reader can tell whether a file changed after it was sent.
@@ -89,7 +90,7 @@ Every subcommand takes `--id <message id> --via <label> --expected-from-node <no
 | `open` | The message file, byte for byte what `receive` will get | Checks it as `receive` would (sender node, recipient, this node, frontmatter, names, limits) without filing it. Records its digest and declared attachments, and reserves their total against the [staging caps](#7-limits). Repeating it with the same bytes changes nothing; different bytes under the same id are refused |
 | `have` | — | Prints `{"id", "complete", "files": [{"name", "path", "bytes", "held"}]}` for every declared file, manifests included |
 | `put` | A stream of records | Writes each record's bytes. Prints `have`'s answer for the files it touched |
-| `drop` | — | Removes the message's staging and releases its reservation. Succeeds when there is nothing to drop |
+| `drop` | — | Removes the message's staging and releases its reservation. Succeeds with `dropped: false` when there is nothing to drop, including a message never opened, so a carry that gives up at any point can drop safely |
 
 **The `put` stream** is a sequence of records. Each record is one JSON header line, `{"name", "path", "offset", "bytes"}`, at most 4 KiB, followed by exactly `bytes` raw bytes. `path` is present for a file inside a folder; `name` is the attachment, or `name` plus `"manifest": true` for a folder's manifest. The stream ends with `{"end": true}`. A transport sizes its batches; the reference transport sends up to 64 MiB or 1,000 files per call.
 
@@ -104,7 +105,7 @@ Every subcommand takes `--id <message id> --via <label> --expected-from-node <no
 | `2` | Bad arguments | **Do not retry** |
 | `3` | Temporary I/O failure | **Retry** |
 | `4` | The message exceeds this node's per-message limits | **Do not retry.** Archive `undeliverable`; the reason names the limit |
-| `5` | `put` offset past the bytes held; or `put`, `have` or `drop` before an `open` | **Realign** from the held counts on stdout, or `open` first |
+| `5` | `put` offset past the bytes held; or `put` or `have` before an `open` | **Realign** from the held counts on stdout, or `open` first |
 | `7` | Staging is full (this sender's cap or the node's total) | **Retry later**, when other carries finish or stale staging ages out |
 
 **No links in staging.** Only `stage` creates entries under `state/staging/`, which a-mail creates `0700`. Before writing, `stage` checks every path component below the staging root and refuses a link with exit `1`, since a link there means another local process put it there.
@@ -183,7 +184,7 @@ It validates the id with the same rule as `receive`, and passes everything else 
 
 ## 10. Relays
 
-A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, such as a Gmail attachment, each at most 64 KiB. Relay mail is external, so it keeps that cap. It adopts the [name rules](#names) and the [secret names](#secret-names), and the frontmatter gains `bytes` and `sha256`, so relay attachments and node attachments are one field with one set of rules.
+A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, such as a Gmail attachment, each at most 64 KiB. Relay mail is external, so it keeps that cap. It adopts the [name rules](#names) and the [secret names](#secret-names), and the frontmatter gains `bytes` and `sha256`, so relay attachments and node attachments are one field with one set of rules. Until then `post` refuses mail that declares attachments, with the reason, so the sender learns at once that the route cannot carry its files.
 
 ## Out of scope
 

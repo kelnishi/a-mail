@@ -12,11 +12,17 @@ this script as a forced command that names the peer:
     command="<python> <path>/amail-ssh-transport serve --peer mac",restrict ssh-ed25519 AAAA... mac
 
 so a sender can deliver only as the node its key is pinned to, and can ask for nothing but a
-delivery or a ticket lookup.
+delivery, the staging of a message's attachments, or a ticket lookup.
+
+A message with attachments is carried before it is delivered: `stage-open` hands the receiver the
+message, which checks it before accepting a byte; `stage-put` streams the files in batches into the
+receiver's staging; `deliver` files the message last. A thread renews the lease while a carry runs,
+and a carry that makes no progress for an hour is given up.
 
 Commands:
     forward [--watch] [--interval S] [--ttl S]   take the lease and drain the outbox to the peers
-    serve --peer <node>                          the forced command on the receiving machine
+    serve --peer <node>                          the forced command on the receiving machine:
+                                                 deliver, stage-open|have|put|drop <id>, tickets
     tickets <node> --for <address>               the ticket lookup command (transport.ticket_lookup)
 """
 
@@ -24,11 +30,13 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,9 +45,22 @@ NAME = "ssh"
 NODE_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,62}[a-z0-9])?$")
 ADDRESS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})?$")
 ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}$")
-LOOKUP_FIELDS = ("id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code", "covers_untagged")
+LOOKUP_FIELDS = (
+    "id", "minter", "words", "standing", "tickets_left", "expires_at", "requires_spend_code", "covers_untagged",
+    "accepts_attachments",
+)
 GIVE_UP_AFTER_S = 3600
 MAX_MESSAGE_BYTES = 64 * 1024
+# The id rule `amail stage` applies: it names folders on the receiving node.
+MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+STAGE_VERBS = {"stage-open": "open", "stage-have": "have", "stage-put": "put", "stage-drop": "drop"}
+BATCH_BYTES = 64 * 1024 * 1024
+BATCH_FILES = 1000
+# One chunk on a slow link can outlast the lease's 90-second default, so a carry holds it longer.
+CARRY_MIN_TTL = 300
+CARRY_PUT_TIMEOUT_S = 3600
+CARRY_ROUNDS = 64
+CHUNK_BYTES = 1024 * 1024
 
 
 class Refused(Exception):
@@ -137,7 +158,263 @@ def archive(msg_id: str, token: str, status: str, reason: Optional[str] = None) 
     return True
 
 
-def drain(settings: Dict[str, Any], token: str) -> Dict[str, Any]:
+class LeaseKeeper:
+    """Renews the lease on a timer while a carry runs, whatever the carry is doing: one chunk on a
+    slow link can take longer than the lease. Sets lost when another transport took it."""
+
+    def __init__(self, ttl: int) -> None:
+        self.ttl = max(ttl, CARRY_MIN_TTL)
+        self.every = max(5, self.ttl // 3)
+        self.lost = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _renew(self) -> None:
+        try:
+            held, _ = take_lease(self.ttl)
+        except (Refused, ValueError):
+            return  # a failed renewal is retried on the timer; the lease's TTL covers the gap
+        if held is None:
+            self.lost = True
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.every):
+            self._renew()
+            if self.lost:
+                return
+
+    def __enter__(self) -> "LeaseKeeper":
+        self._renew()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
+def ssh_stream(settings: Dict[str, Any], node: str, remote: List[str], write: Any,
+               timeout: float) -> Tuple[int, bytes, str]:
+    """Run one SSH call whose stdin `write(stream)` fills, reading stdout and stderr on threads so
+    neither pipe can fill while the stream is written. Returns (exit code, stdout, stderr)."""
+    dest = settings["peers"][node]
+    proc = subprocess.Popen([*settings["ssh_command"], dest, *remote], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out: Dict[str, bytes] = {}
+
+    def read(name: str, pipe: Any) -> None:
+        out[name] = pipe.read()
+
+    readers = [
+        threading.Thread(target=read, args=("stdout", proc.stdout), daemon=True),
+        threading.Thread(target=read, args=("stderr", proc.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        write(proc.stdin)
+    except (BrokenPipeError, OSError):
+        pass  # the receiver stopped reading; its exit code says why
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return 3, b"", f"the peer did not answer within {timeout:g} s"
+    for reader in readers:
+        reader.join(timeout=10)
+    return code, out.get("stdout", b""), out.get("stderr", b"").decode(errors="replace").strip()
+
+
+def _file_digest(path: Path) -> Tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+    return size, digest.hexdigest()
+
+
+def _local_sources(row: Dict[str, Any]) -> Dict[Tuple[str, Optional[str], bool], Tuple[Path, Optional[str]]]:
+    """(name, path, manifest) -> (local file, digest the message declares) for every file the message
+    carries. A folder's files and digests come from its manifest, which send wrote beside the message."""
+    sources: Dict[Tuple[str, Optional[str], bool], Tuple[Path, Optional[str]]] = {}
+    for att in row.get("attachments") or []:
+        name = str(att.get("name"))
+        if att.get("kind") != "dir":
+            sources[(name, None, False)] = (Path(str(att.get("path"))), att.get("sha256"))
+            continue
+        manifest = Path(str(att.get("manifest_path")))
+        sources[(name, None, True)] = (manifest, att.get("sha256"))
+        try:
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                sources[(name, str(entry["path"]), False)] = (Path(str(att.get("path"))) / entry["path"], entry["sha256"])
+            except (ValueError, KeyError, TypeError):
+                continue
+    return sources
+
+
+def _held_total(answer: Dict[str, Any]) -> int:
+    return sum(int(f.get("held") or 0) for f in answer.get("files") or [])
+
+
+def _call(settings: Dict[str, Any], node: str, remote: List[str], stdin: Optional[bytes]) -> Tuple[int, bytes, str]:
+    try:
+        out = run_ssh(settings, node, remote, stdin, timeout=60)
+    except subprocess.TimeoutExpired:
+        return 3, b"", "the peer did not answer within 60 s"
+    return out.returncode, out.stdout or b"", (out.stderr or b"").decode(errors="replace").strip()
+
+
+def carry(settings: Dict[str, Any], node: str, row: Dict[str, Any], data: bytes,
+          keeper: LeaseKeeper) -> Tuple[str, Optional[str], Optional[int]]:
+    """Carry one message's attachments, then deliver it (docs/RECEIVE-CONTRACT.md, "Carrying").
+    Returns (forwarded | undeliverable | waiting | lost, reason, bytes the peer holds)."""
+    msg_id = str(row["id"])
+    code, out, why = _call(settings, node, ["stage-open", msg_id], data)
+    if code in (1, 2, 4):
+        return "undeliverable", why or f"{node} refused it (exit {code})", None
+    if code != 0:
+        return "waiting", why or f"stage-open exited {code}", None
+    answer = json.loads(out or b"{}")
+    sources = _local_sources(row)
+    for _ in range(CARRY_ROUNDS):
+        if keeper.lost:
+            return "lost", None, None
+        held = None if answer.get("duplicate") else _held_total(answer)
+        missing = [f for f in answer.get("files") or [] if int(f["held"]) < int(f["bytes"])]
+        if answer.get("duplicate") or not missing:
+            code, out, why = _call(settings, node, ["deliver"], data)
+            if code == 0:
+                return "forwarded", None, held
+            if code in (1, 2, 4, 6):
+                return "undeliverable", why or f"{node} refused it (exit {code})", held
+            if code != 5:
+                return "waiting", why or f"exit {code}", held
+            # 5: something is missing after all; ask what is held and carry it.
+            code, out, why = _call(settings, node, ["stage-have", msg_id], None)
+            if code != 0:
+                return "waiting", why or f"stage-have exited {code}", held
+            answer = json.loads(out or b"{}")
+            continue
+        # A batch: up to BATCH_BYTES or BATCH_FILES, each file from the held offset. A file the batch
+        # completes is hashed from its first byte beforehand, so a file changed since send is caught.
+        batch: List[Tuple[Dict[str, Any], Path, int]] = []
+        room = BATCH_BYTES
+        for f in missing:
+            if len(batch) >= BATCH_FILES or room <= 0:
+                break
+            key = (f["name"], f.get("path"), bool(f.get("manifest")))
+            if key not in sources:
+                run_ssh(settings, node, ["stage-drop", msg_id], None, timeout=60)
+                return "undeliverable", f"{node} asked for {f['name']}/{f.get('path')}, which this message does not hold", held
+            path, declared = sources[key]
+            label = f["name"] + (f"/{f['path']}" if f.get("path") else "") + (" (manifest)" if f.get("manifest") else "")
+            length = min(int(f["bytes"]) - int(f["held"]), room)
+            if int(f["held"]) + length == int(f["bytes"]):
+                try:
+                    if os.path.islink(path):
+                        raise OSError("it is a link now")
+                    size, digest = _file_digest(path)
+                except OSError:
+                    size, digest = -1, ""
+                if size != int(f["bytes"]) or digest != declared:
+                    run_ssh(settings, node, ["stage-drop", msg_id], None, timeout=60)
+                    return "undeliverable", f"{label} changed since it was sent, so the carry stopped", held
+            batch.append((f, path, length))
+            room -= length
+
+        def write(stream: Any) -> None:
+            for f, path, length in batch:
+                header: Dict[str, Any] = {"name": f["name"], "offset": int(f["held"]), "bytes": length}
+                if f.get("path"):
+                    header["path"] = f["path"]
+                if f.get("manifest"):
+                    header["manifest"] = True
+                stream.write(json.dumps(header).encode("utf-8") + b"\n")
+                with open(path, "rb") as fh:
+                    fh.seek(int(f["held"]))
+                    left = length
+                    while left > 0:
+                        chunk = fh.read(min(left, CHUNK_BYTES))
+                        if not chunk:
+                            return  # shorter than declared: the stream ends early, and stage keeps what came
+                        stream.write(chunk)
+                        left -= len(chunk)
+            stream.write(b'{"end": true}\n')
+
+        code, out, why = ssh_stream(settings, node, ["stage-put", msg_id], write, timeout=CARRY_PUT_TIMEOUT_S)
+        if code in (1, 2, 4):
+            run_ssh(settings, node, ["stage-drop", msg_id], None, timeout=60)
+            return "undeliverable", why or f"{node} refused a file (exit {code})", held
+        if code not in (0, 5):
+            return "waiting", why or f"stage-put exited {code}", held
+        if code == 5 and out.strip():
+            answer = json.loads(out)  # the held counts to realign from
+            continue
+        # 0 prints only the files it touched, so ask for the whole message.
+        code, out, why = _call(settings, node, ["stage-have", msg_id], None)
+        if code != 0:
+            return "waiting", why or f"stage-have exited {code}", held
+        answer = json.loads(out or b"{}")
+    return "waiting", "the carry did not finish in this run", _held_total(answer)
+
+
+def _progress_path() -> Path:
+    return amail_home() / "transports" / "ssh-carry.json"
+
+
+def _load_progress() -> Dict[str, Any]:
+    try:
+        table = json.loads(_progress_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return table if isinstance(table, dict) else {}
+
+
+def _save_progress(table: Dict[str, Any]) -> None:
+    path = _progress_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(table), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def stalled(msg_id: str, held: Optional[int], now: Optional[float] = None) -> bool:
+    """The progress clock: True once a carry has gone an hour with no more bytes held on the peer;
+    an unreachable peer counts as no progress. Time since the message was written is the wrong clock
+    for a large carry that keeps moving."""
+    table = _load_progress()
+    now = time.time() if now is None else now
+    entry = table.get(msg_id) if isinstance(table.get(msg_id), dict) else None
+    if entry is None or (held is not None and held > int(entry.get("held") or 0)):
+        table[msg_id] = {"held": held or 0, "since": now}
+        _save_progress(table)
+        return False
+    return now - float(entry.get("since") or now) > GIVE_UP_AFTER_S
+
+
+def forget_progress(msg_id: str) -> None:
+    table = _load_progress()
+    if table.pop(msg_id, None) is not None:
+        _save_progress(table)
+
+
+def drain(settings: Dict[str, Any], token: str, ttl: int = 90) -> Dict[str, Any]:
     """Send each outbox message once. Returns counts, and lost=True when the lease went elsewhere."""
     counts = {"forwarded": 0, "undeliverable": 0, "waiting": 0, "lost": False}
     out = amail("list", "--state", "outbox", "--lease", token, "--json")
@@ -159,20 +436,33 @@ def drain(settings: Dict[str, Any], token: str) -> Dict[str, Any]:
             counts["undeliverable"] += 1
             continue
         data = Path(path).read_bytes()
-        try:
-            sent = run_ssh(settings, node, ["deliver"], data, timeout=60)
-            code, why = sent.returncode, (sent.stderr or b"").decode(errors="replace").strip()
-        except subprocess.TimeoutExpired:
-            code, why = 3, "the peer did not answer within 60 s"
-        if code == 0:
-            status, reason = "forwarded", None
-        elif code in (1, 2, 4):
-            status, reason = "undeliverable", why or f"{node} refused it (exit {code})"
-        elif _age_s(str(row.get("created_at") or "")) > GIVE_UP_AFTER_S:
-            status, reason = "undeliverable", f"{node} could not be reached for an hour: {why or f'exit {code}'}"
+        if row.get("attachments"):
+            with LeaseKeeper(ttl) as keeper:
+                status, reason, held = carry(settings, node, row, data, keeper)
+            if status == "lost" or keeper.lost:
+                counts["lost"] = True
+                return counts
+            if status == "waiting":
+                if not stalled(msg_id, held):
+                    counts["waiting"] += 1
+                    continue
+                status, reason = "undeliverable", f"the carry to {node} made no progress for an hour: {reason}"
+            forget_progress(msg_id)
         else:
-            counts["waiting"] += 1
-            continue
+            try:
+                sent = run_ssh(settings, node, ["deliver"], data, timeout=60)
+                code, why = sent.returncode, (sent.stderr or b"").decode(errors="replace").strip()
+            except subprocess.TimeoutExpired:
+                code, why = 3, "the peer did not answer within 60 s"
+            if code == 0:
+                status, reason = "forwarded", None
+            elif code in (1, 2, 4):
+                status, reason = "undeliverable", why or f"{node} refused it (exit {code})"
+            elif _age_s(str(row.get("created_at") or "")) > GIVE_UP_AFTER_S:
+                status, reason = "undeliverable", f"{node} could not be reached for an hour: {why or f'exit {code}'}"
+            else:
+                counts["waiting"] += 1
+                continue
         if not archive(msg_id, token, status, reason):
             counts["lost"] = True
             return counts
@@ -196,7 +486,7 @@ def cmd_forward(args: argparse.Namespace) -> int:
                 print(f"amail-ssh: yielded; {holder.get('name')} holds the lease until {holder.get('expires_at')}.")
                 return 0
         if token is not None:
-            counts = drain(settings, token)
+            counts = drain(settings, token, args.ttl)
             if counts.pop("lost"):
                 token = None
                 if not args.watch:
@@ -227,6 +517,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
         sys.stdout.buffer.write(out.stdout)
         sys.stderr.buffer.write(out.stderr)
         return out.returncode
+    if len(words) == 2 and words[0] in STAGE_VERBS:
+        msg_id = words[1]
+        if not MESSAGE_ID_RE.match(msg_id) or msg_id.endswith("."):
+            print("amail-ssh: refused: a message id is 1-128 letters, digits, '.', '_' or '-'", file=sys.stderr)
+            return 2
+        sub = STAGE_VERBS[words[0]]
+        # stdin passes straight through: a put stream can be far larger than memory should hold.
+        out = subprocess.run(
+            [*amail_argv(), "stage", sub, "--id", msg_id, "--via", f"ssh:{peer}", "--expected-from-node", peer],
+            stdin=sys.stdin.buffer if sub in ("open", "put") else subprocess.DEVNULL,
+            capture_output=True, env=dict(os.environ, PYTHONUTF8="1"), check=False,
+        )
+        sys.stdout.buffer.write(out.stdout)
+        sys.stderr.buffer.write(out.stderr)
+        return out.returncode
     if len(words) == 3 and words[:2] == ["tickets", "--for"]:
         address = words[2].lower()
         if not ADDRESS_RE.match(address):
@@ -242,7 +547,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             answer["reason"] = f"{answer['node']} lists no ticket for {address}@{peer}"
         print(json.dumps(answer))
         return 0
-    print("amail-ssh: refused: this key may only deliver mail or ask for tickets", file=sys.stderr)
+    print("amail-ssh: refused: this key may only deliver mail, stage its attachments or ask for tickets", file=sys.stderr)
     return 2
 
 
