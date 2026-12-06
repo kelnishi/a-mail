@@ -55,7 +55,7 @@ def main() -> None:
     if package_dir == checkout / "pkg" / "amail" or not (package_dir / "cli.py").is_file():
         fail(f"imported amail from the checkout ({package_dir}), not from an installed package")
 
-    for rel in ["amail_mcp.py", "amail_journal.py", "amail_report.py", "amail_json_cfg.py", "amail-notify.sh"] + shipped_tree(checkout):
+    for rel in ["amail_mcp.py", "amail_journal.py", "amail_report.py", "amail_monitor.py", "amail_json_cfg.py", "amail-notify.sh"] + shipped_tree(checkout):
         if not (package_dir / rel).is_file():
             fail(f"the package has no {rel}")
     if cli.ASSET_ROOT != package_dir:
