@@ -2,6 +2,21 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.14.2] - 2026-12-06
+
+### Fixed
+
+- In a read-only subagent, `amail_wait` (and `amail wait`) leaves the awaited reply in the inbox, and `amail_check` revokes no endorsements an ended session left behind. Both changed the bus there before.
+- `amail_post` failures start with `rejected:`, `too_large:` or `retry:`, as `relays/gmail/CARRIER.md` documents, without the server's `amail error: ` prefix. A post with no `via` is `rejected:`.
+- Tool annotations: `amail_wait` and `amail_pending` are not read-only (`readOnlyHint: false`); wait archives the reply it waited for, and either can return a dead run's message to the inbox.
+- Tool descriptions match what the handlers do: `amail_check` revokes endorsements an ended session left behind; `amail_reply` sends, then archives, and says what to do when the archive step fails; `amail_tickets` says `to` defaults to the minter; `amail_endorse` documents `extend`, `revoke_all` with `minter`, and `mint_pin` and `for` on extend and list; a `request_id` does not deduplicate a send that spends a ticket.
+- `amail_reply` declares the `reply_to`, `thread_id` and `thread_name` arguments it reads. `amail_send` ignores `standalone`, which its schema never declared; `any_ui` is the MCP argument.
+
+### Changed
+
+- `bin/amail_mcp.py` gives each MCP tool a handler function of the same name, listed in `TOOL_HANDLERS`, in place of one dispatch function. `tests/test_mcp.py` fails when a tool lacks a handler or a handler reads an argument its schema does not declare.
+- README and the package's PyPI links point to `docs/PRIVACY.md`.
+
 ## [0.14.1] - 2026-12-06
 
 ### Added

@@ -1228,7 +1228,10 @@ sys.exit(1)
 
         bad = self.rpc("tools/call", {"name": "amail_post", "arguments": dict(args, params={"subject": "codex Hi", "message_id": "m-2"})})
         self.assertTrue(bad["result"].get("isError"))
-        self.assertIn("rejected:", bad["result"]["content"][0]["text"])
+        # Carriers read the code at the start of the text (relays/gmail/CARRIER.md).
+        self.assertTrue(bad["result"]["content"][0]["text"].startswith("rejected: "), bad)
+        no_via = self.rpc("tools/call", {"name": "amail_post", "arguments": {"body": body}})
+        self.assertTrue(no_via["result"]["content"][0]["text"].startswith("rejected: "), no_via)
 
     def test_mcp_server_info_reports_the_amail_version(self) -> None:
         info = self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})[
@@ -1248,7 +1251,9 @@ sys.exit(1)
             for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
                 self.assertIsInstance(tool["annotations"].get(hint), bool, f"{tool['name']} {hint}")
         by_name = {tool["name"]: tool for tool in listed}
-        self.assertTrue(by_name["amail_wait"]["annotations"]["readOnlyHint"])
+        # wait archives the reply it was waiting for; pending can return a dead run's message to the inbox.
+        self.assertFalse(by_name["amail_wait"]["annotations"]["readOnlyHint"])
+        self.assertFalse(by_name["amail_pending"]["annotations"]["readOnlyHint"])
         self.assertTrue(by_name["amail_invoke"]["annotations"]["destructiveHint"])
         self.assertEqual(by_name["amail_wait"]["inputSchema"]["properties"]["timeout_ms"]["maximum"], 45000)
 
@@ -1263,6 +1268,72 @@ sys.exit(1)
         self.assertIn("next", timed_out)
         too_long = self.rpc("tools/call", {"name": "amail_wait", "arguments": {"target": sent["id"], "timeout_ms": -1}})
         self.assertTrue(too_long["result"].get("isError"))
+
+    def test_each_tool_has_a_handler_that_reads_only_declared_arguments(self) -> None:
+        """Each tool's handler is the module function of its name, and reads only what its schema declares."""
+        import ast
+
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        try:
+            import amail_mcp
+        finally:
+            sys.path.pop(0)
+        defined = {tool["name"]: tool for tool in amail_mcp.TOOL_DEFINITIONS}
+        self.assertEqual(set(amail_mcp.TOOL_HANDLERS), set(defined))
+        for name, handler in amail_mcp.TOOL_HANDLERS.items():
+            self.assertEqual(handler.__name__, name)
+        tree = ast.parse((REPO_ROOT / "bin" / "amail_mcp.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            if not (isinstance(node, ast.FunctionDef) and node.name in defined):
+                continue
+            read = set()
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "arguments"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                ):
+                    read.add(sub.args[0].value)
+                if (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id == "arguments"
+                    and isinstance(sub.slice, ast.Constant)
+                ):
+                    read.add(sub.slice.value)
+            # 'cwd' is read once for every tool, before dispatch.
+            declared = set(defined[node.name]["inputSchema"].get("properties", {})) | {"cwd"}
+            self.assertEqual(read - declared, set(), node.name)
+
+    def test_read_only_subagent_wait_leaves_the_reply_in_the_inbox(self) -> None:
+        asked = self.call_tool(
+            "amail_send",
+            {"from": "cli.codex/ro", "to": "claude/ro", "subject": "Question", "body": "Q?", "rsvp": "yes"},
+        )
+        self.call_tool("amail_reply", {"target": asked["id"], "from": "cli.claude/ro", "body": "A."})
+        env = dict(self.env, AMAIL_READ_ONLY="1")
+        done = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            input=json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "amail_wait", "arguments": {"target": asked["id"], "agent": "cli.codex/ro", "timeout_ms": 2000}}}
+            ) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
+        result = json.loads(done.stdout.splitlines()[0])["result"]
+        self.assertFalse(result.get("isError"), result)
+        hit = json.loads(result["content"][0]["text"])
+        self.assertEqual(hit["event"], "replied")
+        self.assertFalse(hit["reply"].get("archived"), hit)
+        self.assertTrue(str(hit["reply"]["state"]).startswith("inbox"), hit)
 
     def test_read_only_subagent_session_refuses_bus_changes(self) -> None:
         # Parity with the CLI: an `amail mcp` started inside a read-only subagent serves reads only.

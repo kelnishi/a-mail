@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.14.1"
+VERSION = "0.14.2"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -7622,7 +7622,9 @@ def endorsement_check_core(home: Path, caller: str, read_only: bool = False) -> 
     'holding' lists the open endorsements this session minted.
 
     read_only reads the table without its lock and revokes nothing, for a check that cannot write
-    to the bus; what an ended session left behind waits for a check that can."""
+    to the bus or runs in a read-only subagent; what an ended session left behind waits for a check
+    that can."""
+    read_only = read_only or _read_only_session()
     cfg = load_config(home)
     brand = session_brand()
     now_ts = time.time()
@@ -8370,8 +8372,9 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
     When the waiter sent the request with rsvp 'yes' and the reply is addressed to it, the reply
     is archived (status completed) and its body added to the event, so the session reports it to
     the owner instead of leaving it unread in the inbox. A reply that itself asks for an answer
-    (rsvp 'yes') stays in the inbox for Workflow 2. Anything else leaves the event unchanged."""
-    if hit.get("event") != "replied" or not waiter:
+    (rsvp 'yes') stays in the inbox for Workflow 2. Anything else leaves the event unchanged, and so
+    does a read-only subagent: the reply stays in the inbox for the session that started it."""
+    if hit.get("event") != "replied" or not waiter or _read_only_session():
         return hit
     reply = hit.get("reply") or {}
     if not str(reply.get("state") or "").startswith("inbox") or reply.get("rsvp") == "yes":

@@ -31,6 +31,7 @@ classifiers = [
 Homepage = "https://github.com/kelnishi/a-mail"
 Changelog = "https://github.com/kelnishi/a-mail/blob/main/CHANGELOG.md"
 Issues = "https://github.com/kelnishi/a-mail/issues"
+"Privacy Policy" = "https://github.com/kelnishi/a-mail/blob/main/docs/PRIVACY.md"
 
 [project.scripts]
 amail = "amail.cli:main"
