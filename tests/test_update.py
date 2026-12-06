@@ -42,6 +42,37 @@ def make_repo(path: Path, version: str = "0.13.0") -> Path:
     return path
 
 
+class AtomicWriteTests(unittest.TestCase):
+    """Windows refuses os.replace onto a file another process has open; atomic writes retry."""
+
+    def _write_with_replace_failing(self, failures: int, retry: bool) -> Path:
+        real_replace = amail.os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):  # type: ignore[no-untyped-def]
+            calls["n"] += 1
+            if calls["n"] <= failures:
+                raise PermissionError(13, "The process cannot access the file")
+            return real_replace(src, dst)
+
+        tmp = Path(tempfile.mkdtemp())
+        target = tmp / "job.json"
+        with mock.patch.object(amail, "_REPLACE_RETRY_ON_PERMISSION", retry), mock.patch.object(
+            amail, "_REPLACE_RETRY_SECONDS", (0, 0, 0)
+        ), mock.patch.object(amail.os, "replace", flaky):
+            amail.atomic_write_text(target, "done\n")
+        return target
+
+    def test_a_replace_refused_while_a_reader_holds_the_file_is_retried(self) -> None:
+        target = self._write_with_replace_failing(failures=2, retry=True)
+        self.assertEqual(target.read_bytes(), b"done\n")
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["job.json"])
+
+    def test_without_the_windows_retry_a_refusal_is_raised(self) -> None:
+        with self.assertRaises(PermissionError):
+            self._write_with_replace_failing(failures=1, retry=False)
+
+
 class VersionTests(unittest.TestCase):
     def test_versions_compare_as_numbers(self) -> None:
         v = amail.version_tuple
@@ -311,14 +342,17 @@ class CheckoutEndToEndTests(unittest.TestCase):
             root = Path(tmp).resolve()
             origin, checkout, user_home = root / "origin", root / "checkout", root / "home"
             user_home.mkdir()
-            subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(REPO_ROOT), str(origin)], check=True)
+            # core.autocrlf=false in both clones: a machine whose global autocrlf is true would
+            # otherwise see the bytes written below as changes, and update refuses a dirty checkout.
+            nocrlf = ["--config", "core.autocrlf=false"]
+            subprocess.run(["git", "clone", "-q", "--no-hardlinks", *nocrlf, str(REPO_ROOT), str(origin)], check=True)
             # The working tree may hold uncommitted edits; the origin gets this tree as one commit on main.
             subprocess.run(["git", "-C", str(origin), "checkout", "-q", "-B", "main"], check=True)
             for rel in ("bin/amail", "bin/amail_json_cfg.py", "bin/amail_mcp.py", "tests/test_update.py"):
                 (origin / rel).write_bytes((REPO_ROOT / rel).read_bytes())
             ident = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
             git(origin, *ident, "commit", "-qam", "tree under test", "--allow-empty")
-            subprocess.run(["git", "clone", "-q", "-b", "main", str(origin), str(checkout)], check=True)
+            subprocess.run(["git", "clone", "-q", "-b", "main", *nocrlf, str(origin), str(checkout)], check=True)
 
             env = dict(amail.os.environ, HOME=str(user_home), USERPROFILE=str(user_home), PYTHONUTF8="1")
             env.pop("AMAIL_HOME", None)

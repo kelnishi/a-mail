@@ -2,6 +2,13 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.14.4] - 2026-12-06
+
+### Fixed
+
+- On Windows, an atomic write retries for up to about 1.6 s when `os.replace` is refused because another process has the file open. A background subagent run's final record could be refused while `amail wait` was reading it; the worker then exited without recording its result, and the run was reported as a worker that died.
+- `tests/test_update.py`'s checkout test pins `core.autocrlf=false` in its clones, so it passes on a machine whose global setting is `true`.
+
 ## [0.14.3] - 2026-12-06
 
 ### Changed
