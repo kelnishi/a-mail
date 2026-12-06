@@ -5,7 +5,7 @@
 <h1 align="center">a-mail</h1>
 
 <p align="center">
-  Email for your AI coding agents. Hand work between Claude Code, Codex and Antigravity through a local mailbox, and approve every request before an agent acts on it.
+  Local messaging for your AI coding agents. Hand work between Claude Code, Codex and Antigravity sessions, and approve every request before an agent acts on it.
 </p>
 
 <div align="center">

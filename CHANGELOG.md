@@ -10,6 +10,10 @@ All notable changes to **a-mail** are documented in this file.
 - `a-mail-agents` is a second name for the `amail` command, because `uvx a-mail-agents` runs the command named after the package.
 - The README links a-mail's Glama listing with its score badge.
 
+### Changed
+
+- The README's tagline describes a-mail as local messaging for AI coding agents. "Email for your AI coding agents" read as actual email to readers who did not know the project, and Glama's listing shows the same line.
+
 ### Fixed
 
 - The release workflow's PyPI environment linked `pypi.org/project/a-mail/`, which is not this package; it links `a-mail-agents`.
