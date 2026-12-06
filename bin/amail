@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.15.0"
+VERSION = "0.15.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -1522,8 +1522,11 @@ def journal_event(
         return None
 
 
-def journal_endorsement_event(home: Path, event: str, view: Dict[str, Any], actor: Optional[str], **extra: Any) -> None:
-    """An endorsement event: its terms, never a spend code or a mint PIN."""
+def journal_endorsement_event(
+    home: Path, event: str, view: Dict[str, Any], actor: Optional[str], **extra: Any
+) -> Optional[Dict[str, Any]]:
+    """An endorsement event: its terms, never a spend code or a mint PIN. Returns the record, as
+    journal_event does."""
     fields = {
         "endorsement": view.get("id"),
         "minter": view.get("minter"),
@@ -1537,7 +1540,7 @@ def journal_endorsement_event(home: Path, event: str, view: Dict[str, Any], acto
         "requires_spend_code": view.get("requires_spend_code"),
     }
     fields.update(extra)
-    journal_event(home, event, actor=actor, extra=fields)
+    return journal_event(home, event, actor=actor, extra=fields)
 
 
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
@@ -6182,6 +6185,778 @@ def cmd_journal(args: argparse.Namespace) -> int:
         if result["failed"]:
             print(f"Not recorded ({len(result['failed'])}): {', '.join(result['failed'])}; see {journal_errors_path(home)}")
     return 0 if not result["failed"] else 3
+
+
+# --- amail cleanup (docs/CLEANUP.md) ------------------------------------------------------------
+#
+# The journal keeps every message and event for good; the bus's folders and state/ only need what
+# running sessions still use. Cleanup previews by default, journals each change before it makes
+# it (a change whose record cannot be written is not made), and never touches the journal.
+
+CLEANUP_CATEGORIES = ("archive", "inbox", "state", "endorsements", "logs")
+CLEANUP_ENDORSEMENT_DAYS = 30
+CLEANUP_LOG_MAX_KB = 1024
+CLEANUP_INBOX_STATUS = "rejected"
+# An origin is written before its message (deliver_inbound), and a worker log can be opened before
+# its job record is read back, so a young orphan may still be in flight.
+CLEANUP_ORPHAN_GRACE_SECONDS = 3600
+ARCHIVE_MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+_INVOCATION_DONE = ("succeeded", "failed", "stopped")
+_ENDORSEMENT_ENDED = ("revoked", "expired", "spent")
+# Events that never concern one message: a gap on one of them cannot hide a message's history.
+_JOURNAL_NON_MESSAGE_EVENTS = (
+    "endorsement_minted", "endorsement_extended", "endorsement_revoked", "endorsement_pruned",
+    "state_pruned", "log_trimmed",
+)
+_CLEANUP_TITLES = {
+    "archive": ("Old archive months", "to delete", "deleted", "--prune-archive-before YYYY-MM"),
+    "inbox": ("Stale inbox mail", "to archive", "archived", "--archive-inbox-older-than DAYS"),
+    "state": ("Orphaned state", "to remove", "removed", "on unless --no-state"),
+    "endorsements": ("Ended endorsements", "to remove", "removed", "on unless --no-endorsements"),
+    "logs": ("Logs", "to trim", "trimmed", "on unless --no-logs"),
+}
+
+
+def _cleanup_target(home: Path, jdir: Path, path: Path) -> Path:
+    """The resolved path cleanup may change: refused when it is a link, outside the bus home, or in
+    the journal."""
+    if path.is_symlink():
+        raise AmailError(f"Refusing to change {path}: it is a symbolic link.")
+
+    def norm(p: Path) -> Path:
+        # Windows can resolve to an extended-length \\?\C:\... form; compare without it.
+        raw = str(p.resolve())
+        if raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return Path(os.path.normcase(raw))
+
+    target = norm(path)
+    if norm(home) not in target.parents:
+        raise AmailError(f"Refusing to change {path}: it is outside the bus home {home}.")
+    journal = norm(jdir)
+    if target == journal or journal in target.parents:
+        raise AmailError(f"Refusing to change {path}: it is in the journal.")
+    return path.resolve()
+
+
+def _cleanup_unlink(home: Path, jdir: Path, path: Path) -> Optional[str]:
+    """Delete one file cleanup planned; the error when it cannot (Windows refuses a file another
+    process holds open), None otherwise."""
+    try:
+        _cleanup_target(home, jdir, path).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return f"{path} could not be deleted ({exc})"
+    return None
+
+
+def _cleanup_scan(home: Path) -> List[Dict[str, Any]]:
+    """Every message file on the bus, read once: its folder, path, id, headers and text (None when
+    the file cannot be read as a message)."""
+    found: List[Dict[str, Any]] = []
+    for label, path in iter_state_files(home, state="all"):
+        meta: Optional[Dict[str, Any]] = None
+        text: Optional[str] = None
+        try:
+            text = path.read_text(encoding="utf-8")
+            meta, _ = parse_message_text(text)
+        except (OSError, UnicodeDecodeError, ValueError, AmailError):
+            meta = None
+        found.append({
+            "label": label, "path": path, "meta": meta, "text": text,
+            "id": str((meta or {}).get("id") or path.stem),
+        })
+    return found
+
+
+def _cleanup_jobs(home: Path) -> Dict[str, Dict[str, Any]]:
+    """Subagent job records by message id ({} for one that cannot be read)."""
+    jobs: Dict[str, Dict[str, Any]] = {}
+    jobs_dir = home / "state" / "invocations"
+    if jobs_dir.is_dir():
+        for path in sorted(jobs_dir.glob("*.json")):
+            jobs[path.stem] = _load_invocation_job(home, path.stem) or {}
+    return jobs
+
+
+def _cleanup_category(selected: bool) -> Dict[str, Any]:
+    return {"selected": selected, "items": [], "kept": []}
+
+
+def _cleanup_age_days(seconds: float) -> int:
+    return max(0, int(seconds // 86400))
+
+
+def _file_age(path: Path, now_ts: float) -> float:
+    try:
+        return now_ts - path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _cleanup_journal(home: Path, cfg: Dict[str, Any], enabled: bool, event: str, **fields: Any) -> bool:
+    """Append cleanup's record of a change before the change. False when the journal is on and the
+    record could not be written: the change is then not made."""
+    rec = journal_event(home, event, cfg=cfg, **fields)
+    return rec is not None or not enabled
+
+
+def _plan_archive_months(
+    home: Path, enabled: bool, jdir: Path, scan: List[Dict[str, Any]], before: Optional[str]
+) -> Dict[str, Any]:
+    """archive/<YYYY-MM>/ folders before `before`, each kept unless the journal is on and intact and
+    holds a record of every message in it, and no logged gap could be one of them."""
+    cat = _cleanup_category(bool(before))
+    root = home / "archive"
+    if not before or not root.is_dir():
+        return cat
+    months = sorted(
+        p for p in root.iterdir()
+        if p.is_dir() and not p.is_symlink() and ARCHIVE_MONTH_RE.match(p.name) and p.name < before
+    )
+    if not months:
+        return cat
+    blocker: Optional[str] = None
+    journaled: set = set()
+    gap_ids: set = set()
+    if not enabled:
+        blocker = "the journal is off (journal.enabled is false), so it holds no copy of these messages"
+    else:
+        report = journal_verify_core(home)
+        if report["exit_code"] == JOURNAL_VERIFY_BROKEN:
+            err = report.get("first_error") or {}
+            blocker = (
+                f"`amail journal verify` finds the chain broken at seq {err.get('seq')} ({err.get('problem')}); "
+                "nothing is deleted while the journal cannot be trusted"
+            )
+        journaled = {str(r.get("message_id")) for r in _journal_module().iter_records(jdir) if r.get("message_id")}
+        unnamed = 0
+        for gap in report.get("gap_entries") or []:
+            if gap.get("message_id"):
+                gap_ids.add(str(gap["message_id"]))
+            elif str(gap.get("event") or "") not in _JOURNAL_NON_MESSAGE_EVENTS:
+                unnamed += 1
+        if unnamed and not blocker:
+            blocker = (
+                f"{unnamed} logged journal gap(s) name no message, so any archived message could be the one "
+                "missing (`amail journal verify` lists them)"
+            )
+    for month in months:
+        label = f"archive/{month.name}"
+        files = [m for m in scan if m["label"] == label]
+        row: Dict[str, Any] = {
+            "kind": "archive_month",
+            "month": month.name,
+            "path": str(month),
+            "messages": len(files),
+            "files": [str(m["path"]) for m in files],
+        }
+        unreadable = [m["path"].name for m in files if m["meta"] is None]
+        missing = [m["id"] for m in files if m["meta"] is not None and m["id"] not in journaled]
+        gapped = [m["id"] for m in files if m["id"] in gap_ids]
+        reasons: List[str] = []
+        if blocker:
+            reasons.append(blocker)
+        if unreadable:
+            row["unreadable"] = unreadable
+            reasons.append(f"{len(unreadable)} file(s) cannot be read as messages: {', '.join(unreadable)}")
+        if missing and enabled:
+            row["missing"] = missing
+            reasons.append(
+                f"the journal has no record of {len(missing)} message(s): {', '.join(missing)}; "
+                "`amail journal import` records them"
+            )
+        if gapped:
+            row["gapped"] = gapped
+            reasons.append(f"logged journal gaps name {len(gapped)} of its message(s): {', '.join(gapped)}")
+        if reasons:
+            row["reason"] = "; ".join(reasons)
+            cat["kept"].append(row)
+        else:
+            row["reason"] = f"the journal holds all {len(files)} message(s)"
+            cat["items"].append(row)
+    return cat
+
+
+def _plan_stale_inbox(
+    scan: List[Dict[str, Any]], jobs: Dict[str, Dict[str, Any]], days: Optional[int], now_ts: float
+) -> Dict[str, Any]:
+    cat = _cleanup_category(days is not None)
+    if days is None:
+        return cat
+    cutoff = now_ts - days * 86400
+    for m in scan:
+        if not m["label"].startswith("inbox/"):
+            continue
+        path: Path = m["path"]
+        if m["meta"] is None:
+            if _file_age(path, now_ts) > days * 86400:
+                cat["kept"].append({
+                    "kind": "inbox_message", "id": m["id"], "path": str(path),
+                    "reason": "it cannot be read as a message, so it cannot be archived",
+                })
+            continue
+        try:
+            created = parse_created_at(m["meta"], path).timestamp()
+        except OSError:
+            continue
+        if created >= cutoff:
+            continue
+        row = {
+            "kind": "inbox_message",
+            "id": m["id"],
+            "path": str(path),
+            "from": m["meta"].get("from"),
+            "subject": m["meta"].get("subject"),
+            "created_at": m["meta"].get("created_at"),
+            "age_days": _cleanup_age_days(now_ts - created),
+        }
+        status = jobs.get(m["id"], {}).get("status") if m["id"] in jobs else None
+        if m["id"] in jobs and status not in _INVOCATION_DONE:
+            row["reason"] = f"a subagent run on it is {status or 'unreadable'}"
+            cat["kept"].append(row)
+        else:
+            row["reason"] = f"unread for {row['age_days']} days"
+            cat["items"].append(row)
+    return cat
+
+
+def _plan_orphaned_state(
+    home: Path,
+    scan: List[Dict[str, Any]],
+    jobs: Dict[str, Dict[str, Any]],
+    pruned_files: set,
+    now_ts: float,
+) -> Dict[str, Any]:
+    """state/ records for messages the bus no longer holds (counting archive files this run deletes)."""
+    cat = _cleanup_category(True)
+    items, kept = cat["items"], cat["kept"]
+    on_bus = {m["id"] for m in scan if str(m["path"]) not in pruned_files}
+    gone = "its message is no longer on the bus"
+
+    origins_path = home / "state" / "origins.json"
+    for mid, entry in sorted(load_origins(home).items()):
+        if mid in on_bus:
+            continue
+        row = {"kind": "origin", "id": mid, "path": str(origins_path)}
+        try:
+            received = float(entry.get("received_ts") or 0) if isinstance(entry, dict) else 0.0
+        except (TypeError, ValueError):
+            received = 0.0
+        if now_ts - received < CLEANUP_ORPHAN_GRACE_SECONDS:
+            kept.append({**row, "reason": "recorded within the hour; its delivery may still be writing the message"})
+        else:
+            items.append({**row, "reason": gone})
+
+    undeliverable_path = home / "state" / "undeliverable.json"
+    for mid, entry in sorted(load_undeliverable(home).items()):
+        if mid in on_bus:
+            continue
+        row = {"kind": "undeliverable", "id": mid, "path": str(undeliverable_path)}
+        if not (isinstance(entry, dict) and entry.get("acknowledged")):
+            kept.append({**row, "reason": "its sender has not seen the undeliverable notice yet"})
+        else:
+            items.append({**row, "reason": gone})
+
+    jobs_dir = home / "state" / "invocations"
+    for mid, job in jobs.items():
+        if mid in on_bus:
+            continue
+        job_path = jobs_dir / f"{mid}.json"
+        row = {"kind": "invocation", "id": mid, "path": str(job_path)}
+        status = job.get("status")
+        if status in _INVOCATION_DONE:
+            paths = [str(job_path)]
+            if job_path.with_suffix(".log").is_file():
+                paths.append(str(job_path.with_suffix(".log")))
+            items.append({**row, "paths": paths, "reason": f"a {status} run; {gone}"})
+        else:
+            kept.append({**row, "reason": f"the run is {status or 'unreadable'}"})
+    if jobs_dir.is_dir():
+        for log in sorted(jobs_dir.glob("*.log")):
+            if log.stem in jobs or log.stem in on_bus:
+                continue
+            if _file_age(log, now_ts) > CLEANUP_ORPHAN_GRACE_SECONDS:
+                items.append({
+                    "kind": "invocation_log", "id": log.stem, "path": str(log),
+                    "reason": f"a worker log with no job record; {gone}",
+                })
+
+    req_dir = home / "state" / "requests"
+    if req_dir.is_dir():
+        for marker in sorted(req_dir.glob("*.json")):
+            age = _file_age(marker, now_ts)
+            data = _load_state_json(marker)
+            mid = str(data.get("message_id") or "") or None
+            row = {"kind": "request", "id": mid, "path": str(marker)}
+            if age > REQUEST_ID_TTL_SECONDS:
+                items.append({**row, "reason": f"older than the {REQUEST_ID_TTL_SECONDS // 86400}-day request_id window"})
+            elif mid and mid not in on_bus and age > REQUEST_ID_STALE_SECONDS:
+                items.append({**row, "reason": gone})
+
+    posting_dir = home / "state" / "posting"
+    if posting_dir.is_dir():
+        for marker in sorted(posting_dir.iterdir()):
+            if marker.is_file() and _file_age(marker, now_ts) > RELAY_CLAIM_STALE_SECONDS:
+                items.append({
+                    "kind": "posting", "id": marker.name, "path": str(marker),
+                    "reason": "left by a relay post that did not finish",
+                })
+    return cat
+
+
+def _endorsement_ended_ts(rec: Dict[str, Any], status: str) -> float:
+    if status == "revoked":
+        dt = parse_iso_or_none(rec.get("revoked_at"))
+        return dt.timestamp() if dt else 0.0
+    if status == "expired":
+        return float(rec.get("expires_ts") or 0)
+    claimed = [float(c.get("claimed_ts") or 0) for c in rec.get("claims") or [] if isinstance(c, dict)]
+    return max(claimed) if claimed else float(rec.get("heartbeat_ts") or 0)
+
+
+def _endorsement_live_refs(eid: str, rec: Dict[str, Any], scan: List[Dict[str, Any]]) -> List[str]:
+    """Messages outside the archive that still depend on the endorsement: a claim to release or
+    recover, a declined request claim must not take again, a request naming its ticket."""
+    covered = {
+        str(c.get("message_id"))
+        for key in ("claims", "declined")
+        for c in rec.get(key) or []
+        if isinstance(c, dict) and c.get("message_id")
+    }
+    refs: List[str] = []
+    for m in scan:
+        if m["label"].startswith("archive"):
+            continue
+        ticket = str((m["meta"] or {}).get("ticket") or "").strip()
+        if m["id"] in covered or ticket == eid:
+            refs.append(f"{m['id']} ({m['label']})")
+    return refs
+
+
+def _plan_ended_endorsements(
+    home: Path, enabled: bool, scan: List[Dict[str, Any]], days: int, now_ts: float
+) -> Dict[str, Any]:
+    cat = _cleanup_category(True)
+    path = _endorsements_path(home)
+    for eid, rec in sorted(load_endorsements(home).items()):
+        status = endorsement_status(rec, now_ts)
+        if status not in _ENDORSEMENT_ENDED:
+            continue
+        ended_ts = _endorsement_ended_ts(rec, status)
+        age = _cleanup_age_days(now_ts - ended_ts)
+        row = {
+            "kind": "endorsement", "id": eid, "path": str(path), "status": status,
+            "ended_at": _ts_iso(ended_ts) if ended_ts else None, "minter": rec.get("minter"),
+        }
+        refs = _endorsement_live_refs(eid, rec, scan)
+        if now_ts - ended_ts < days * 86400:
+            cat["kept"].append({**row, "reason": f"{status} {age} day(s) ago; ended endorsements stay {days} days"})
+        elif refs:
+            cat["kept"].append({**row, "reason": f"messages outside the archive still depend on it: {', '.join(refs)}"})
+        elif not enabled:
+            cat["kept"].append({**row, "reason": "the journal is off, so nothing would record its end"})
+        else:
+            cat["items"].append({**row, "reason": f"{status} {age} days ago"})
+    return cat
+
+
+def _plan_logs(
+    home: Path, jobs: Dict[str, Dict[str, Any]], dropped: set, max_kb: int
+) -> Dict[str, Any]:
+    cat = _cleanup_category(True)
+    limit = max_kb * 1024
+    keep = limit // 4
+    state_dir = home / "state"
+    errors_log = journal_errors_path(home)
+    gaps = _journal_module().read_gaps(errors_log)
+    if gaps:
+        cat["kept"].append({
+            "kind": "log", "path": str(errors_log),
+            "reason": f"it lists {len(gaps)} journal gap(s) that `amail journal status` reports; cleanup never trims it",
+        })
+    logs = sorted(state_dir.glob("*.log")) if state_dir.is_dir() else []
+    jobs_dir = state_dir / "invocations"
+    logs += sorted(jobs_dir.glob("*.log")) if jobs_dir.is_dir() else []
+    for log in logs:
+        if log.name == errors_log.name and log.parent == errors_log.parent:
+            continue
+        if str(log) in dropped or not log.is_file():
+            continue
+        try:
+            size = log.stat().st_size
+        except OSError:
+            continue
+        if size <= limit:
+            continue
+        row = {"kind": "log", "path": str(log), "bytes": size, "keep_bytes": keep}
+        if log.parent == jobs_dir and log.stem in jobs and jobs[log.stem].get("status") not in _INVOCATION_DONE:
+            cat["kept"].append({**row, "reason": f"its run is {jobs[log.stem].get('status') or 'unreadable'}"})
+            continue
+        row["reason"] = f"{size} bytes, over the {max_kb} KB limit; its last {keep} bytes stay"
+        cat["items"].append(row)
+    return cat
+
+
+def _apply_archive_months(home: Path, cfg: Dict[str, Any], enabled: bool, jdir: Path, cat: Dict[str, Any]) -> None:
+    for item in cat["items"]:
+        month_dir = Path(item["path"])
+        deleted = 0
+        for raw in item["files"]:
+            path = Path(raw)
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+                meta, _ = parse_message_text(text)
+            except (OSError, UnicodeDecodeError, ValueError, AmailError) as exc:
+                item["error"] = f"{path.name} could not be read ({exc}); the rest of the month stays"
+                break
+            msg_id = str(meta.get("id") or path.stem)
+            # The record carries the file's final text, so the journal holds what is deleted.
+            if not _cleanup_journal(
+                home, cfg, enabled, "pruned", meta=meta, text=text, message_id=msg_id,
+                state_from="archive", status=meta.get("status"), extra={"month": month_dir.name},
+            ):
+                item["error"] = f"the journal did not record the deletion of {msg_id}; the rest of the month stays"
+                break
+            failure = _cleanup_unlink(home, jdir, path)
+            if failure:
+                item["error"] = f"{failure}; its journal record says it was pruned, and the rest of the month stays"
+                break
+            deleted += 1
+        item["deleted"] = deleted
+        try:
+            left = sorted(p.name for p in month_dir.iterdir())
+        except OSError:
+            left = []
+        if left:
+            item["left"] = left
+        elif month_dir.is_dir():
+            try:
+                _cleanup_target(home, jdir, month_dir).rmdir()
+            except OSError as exc:
+                item["left"] = [f"(the empty folder could not be removed: {exc})"]
+        item["done"] = "error" not in item
+
+
+def _apply_stale_inbox(home: Path, days: int, cat: Dict[str, Any]) -> None:
+    for item in cat["items"]:
+        path = Path(item["path"])
+        if not path.is_file():
+            item["skipped"] = "it left the inbox since the preview"
+            continue
+        job = _load_invocation_job(home, item["id"]) if SUBAGENT_JOB_ID_RE.match(item["id"]) else None
+        if job and job.get("status") not in _INVOCATION_DONE:
+            item["skipped"] = f"a subagent run on it is {job.get('status')}"
+            continue
+        try:
+            moved = _move_core(
+                home, path.name, "archive", status=CLEANUP_INBOX_STATUS,
+                reason=f"Unread for more than {days} days; archived by amail cleanup.",
+                journal_extra={"cleanup": True},
+            )
+        except AmailError as exc:
+            item["error"] = str(exc)
+            continue
+        item["archived_to"] = moved["path"]
+        item["done"] = True
+
+
+def _apply_orphaned_state(
+    home: Path, cfg: Dict[str, Any], enabled: bool, jdir: Path, cat: Dict[str, Any], scan: List[Dict[str, Any]]
+) -> None:
+    """Remove each planned record still orphaned now, one journal record per kind before the change."""
+    on_bus = {m["id"] for m in scan}
+    now_ts = time.time()
+    by_kind: Dict[str, List[Dict[str, Any]]] = {}
+    for item in cat["items"]:
+        by_kind.setdefault(item["kind"], []).append(item)
+
+    def journal_kind(kind: str, table: str, rows: List[Dict[str, Any]]) -> bool:
+        if not rows:
+            return False
+        ok = _cleanup_journal(
+            home, cfg, enabled, "state_pruned",
+            extra={"table": table, "count": len(rows), "ids": [r.get("id") for r in rows]},
+        )
+        if not ok:
+            for row in rows:
+                row["error"] = "the journal did not record this removal, so the record stays"
+        return ok
+
+    for kind, table_path, loader in (
+        ("origin", home / "state" / "origins.json", load_origins),
+        ("undeliverable", home / "state" / "undeliverable.json", load_undeliverable),
+    ):
+        rows = by_kind.get(kind) or []
+        if not rows:
+            continue
+        with _StateTableLock(table_path):
+            table = loader(home)
+            ready: List[Dict[str, Any]] = []
+            for row in rows:
+                entry = table.get(row["id"])
+                if entry is None:
+                    row["skipped"] = "already gone"
+                elif row["id"] in on_bus:
+                    row["skipped"] = "its message is on the bus again"
+                elif kind == "undeliverable" and not (isinstance(entry, dict) and entry.get("acknowledged")):
+                    row["skipped"] = "its notice is unseen"
+                else:
+                    ready.append(row)
+            if journal_kind(kind, table_path.name, ready):
+                for row in ready:
+                    table.pop(row["id"], None)
+                    row["done"] = True
+                _cleanup_target(home, jdir, table_path)
+                atomic_write_text(table_path, json.dumps(table, indent=2) + "\n")
+
+    rows = by_kind.get("invocation") or []
+    ready = []
+    for row in rows:
+        job = _load_invocation_job(home, row["id"]) or {}
+        if row["id"] in on_bus:
+            row["skipped"] = "its message is on the bus again"
+        elif job.get("status") not in _INVOCATION_DONE and Path(row["path"]).exists():
+            row["skipped"] = f"the run is {job.get('status') or 'unreadable'}"
+        else:
+            ready.append(row)
+    if journal_kind("invocation", "invocations", ready):
+        for row in ready:
+            failures = [f for f in (_cleanup_unlink(home, jdir, Path(raw)) for raw in row.get("paths") or [row["path"]]) if f]
+            if failures:
+                row["error"] = "; ".join(failures)
+            else:
+                row["done"] = True
+
+    for kind, table, still_due in (
+        ("invocation_log", "invocations", lambda r: r["id"] not in on_bus and not (Path(r["path"]).with_suffix(".json")).exists()),
+        (
+            "request", "requests",
+            lambda r: _file_age(Path(r["path"]), now_ts) > REQUEST_ID_TTL_SECONDS
+            or (bool(r.get("id")) and r["id"] not in on_bus and _file_age(Path(r["path"]), now_ts) > REQUEST_ID_STALE_SECONDS),
+        ),
+        ("posting", "posting", lambda r: _file_age(Path(r["path"]), now_ts) > RELAY_CLAIM_STALE_SECONDS),
+    ):
+        ready = []
+        for row in by_kind.get(kind) or []:
+            if not Path(row["path"]).exists():
+                row["skipped"] = "already gone"
+            elif not still_due(row):
+                row["skipped"] = "it is in use again"
+            else:
+                ready.append(row)
+        if journal_kind(kind, table, ready):
+            for row in ready:
+                failure = _cleanup_unlink(home, jdir, Path(row["path"]))
+                if failure:
+                    row["error"] = failure
+                else:
+                    row["done"] = True
+
+
+def _apply_ended_endorsements(
+    home: Path, enabled: bool, jdir: Path, days: int, cat: Dict[str, Any], scan: List[Dict[str, Any]]
+) -> None:
+    if not cat["items"]:
+        return
+    path = _endorsements_path(home)
+    with _StateTableLock(path):
+        table = load_endorsements(home)
+        now_ts = time.time()
+        removed = False
+        for item in cat["items"]:
+            rec = table.get(item["id"])
+            status = endorsement_status(rec, now_ts) if rec else None
+            if rec is None:
+                item["skipped"] = "already gone"
+                continue
+            if status not in _ENDORSEMENT_ENDED or now_ts - _endorsement_ended_ts(rec, status) < days * 86400:
+                item["skipped"] = f"it is {status} now"
+                continue
+            if _endorsement_live_refs(item["id"], rec, scan):
+                item["skipped"] = "a message outside the archive depends on it again"
+                continue
+            # The journal records its terms and how it ended before the table forgets it.
+            record = journal_endorsement_event(
+                home, "endorsement_pruned", endorsement_view(rec, now_ts), None,
+                ended=status, ended_at=item.get("ended_at"),
+            )
+            if record is None and enabled:
+                item["error"] = "the journal did not record its end, so it stays"
+                continue
+            del table[item["id"]]
+            removed = True
+            item["done"] = True
+        if removed:
+            _cleanup_target(home, jdir, path)
+            _save_endorsements(home, table)
+
+
+def _apply_logs(home: Path, cfg: Dict[str, Any], enabled: bool, jdir: Path, cat: Dict[str, Any]) -> None:
+    for item in cat["items"]:
+        path = Path(item["path"])
+        try:
+            target = _cleanup_target(home, jdir, path)
+            size = target.stat().st_size
+        except FileNotFoundError:
+            item["skipped"] = "already gone"
+            continue
+        keep = int(item["keep_bytes"])
+        if size <= keep:
+            item["skipped"] = "it is small enough now"
+            continue
+        # Trimmed in place, not replaced, so a process holding the log open keeps writing to it.
+        try:
+            fh = open(target, "r+b")
+        except OSError as exc:
+            item["error"] = f"{path} could not be opened ({exc})"
+            continue
+        with fh:
+            fh.seek(size - keep)
+            tail = fh.read()
+            cut = tail.find(b"\n")
+            if 0 <= cut < len(tail) - 1:
+                tail = tail[cut + 1 :]
+            if not _cleanup_journal(
+                home, cfg, enabled, "log_trimmed",
+                extra={"file": path.relative_to(home).as_posix(), "bytes_before": size, "bytes_after": len(tail)},
+            ):
+                item["error"] = "the journal did not record the trim, so the log stays whole"
+                continue
+            fh.seek(0)
+            fh.write(tail)
+            fh.truncate(len(tail))
+        item["bytes_after"] = len(tail)
+        item["done"] = True
+
+
+def cleanup_core(
+    home: Path,
+    *,
+    apply: bool = False,
+    state: bool = True,
+    endorsements: bool = True,
+    logs: bool = True,
+    endorsement_days: int = CLEANUP_ENDORSEMENT_DAYS,
+    log_max_kb: int = CLEANUP_LOG_MAX_KB,
+    inbox_days: Optional[int] = None,
+    archive_before: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Plan what cleanup removes, and with apply, do it. The plan is made once, before any change, so
+    --yes never does more than the preview shows; each change re-checks its item first."""
+    if archive_before is not None and not ARCHIVE_MONTH_RE.match(str(archive_before)):
+        raise AmailError(f"--prune-archive-before takes a month as YYYY-MM, not {archive_before!r}.")
+    if inbox_days is not None and inbox_days < 1:
+        raise AmailError("--archive-inbox-older-than takes a whole number of days, 1 or more.")
+    if endorsement_days < 0:
+        raise AmailError("--endorsement-days takes a whole number of days, 0 or more.")
+    if log_max_kb < 1:
+        raise AmailError("--log-max-kb takes a whole number of kilobytes, 1 or more.")
+    cfg = load_config(home)
+    enabled, jdir = journal_settings(home, cfg)
+    now_ts = time.time()
+    scan = _cleanup_scan(home)
+    jobs = _cleanup_jobs(home)
+    plan: Dict[str, Dict[str, Any]] = {}
+    plan["archive"] = _plan_archive_months(home, enabled, jdir, scan, archive_before)
+    pruned_files = {f for item in plan["archive"]["items"] for f in item["files"]}
+    plan["inbox"] = _plan_stale_inbox(scan, jobs, inbox_days, now_ts)
+    plan["state"] = (
+        _plan_orphaned_state(home, scan, jobs, pruned_files, now_ts) if state else _cleanup_category(False)
+    )
+    dropped = {p for item in plan["state"]["items"] for p in (item.get("paths") or [item["path"]])}
+    plan["endorsements"] = (
+        _plan_ended_endorsements(home, enabled, scan, endorsement_days, now_ts) if endorsements else _cleanup_category(False)
+    )
+    plan["logs"] = _plan_logs(home, jobs, dropped, log_max_kb) if logs else _cleanup_category(False)
+    out: Dict[str, Any] = {
+        "home": str(home),
+        "applied": apply,
+        "journal": {"enabled": enabled, "path": str(jdir)},
+        "options": {
+            "state": state, "endorsements": endorsements, "logs": logs, "endorsement_days": endorsement_days,
+            "log_max_kb": log_max_kb, "archive_inbox_older_than": inbox_days, "prune_archive_before": archive_before,
+        },
+        "categories": plan,
+    }
+    if not apply:
+        return out
+    _apply_archive_months(home, cfg, enabled, jdir, plan["archive"])
+    if inbox_days is not None:
+        _apply_stale_inbox(home, inbox_days, plan["inbox"])
+    after = _cleanup_scan(home)
+    _apply_orphaned_state(home, cfg, enabled, jdir, plan["state"], after)
+    _apply_ended_endorsements(home, enabled, jdir, endorsement_days, plan["endorsements"], after)
+    _apply_logs(home, cfg, enabled, jdir, plan["logs"])
+    out["errors"] = sum(1 for cat in plan.values() for item in cat["items"] if item.get("error"))
+    return out
+
+
+def _cleanup_item_line(item: Dict[str, Any]) -> str:
+    if item["kind"] == "archive_month":
+        return f"{item['path']} ({item['messages']} message(s))"
+    label = f" [{item['id']}]" if item.get("id") and item["kind"] in ("origin", "undeliverable", "endorsement") else ""
+    paths = item.get("paths") or [item["path"]]
+    return " and ".join(paths) + label
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    result = cleanup_core(
+        home,
+        apply=bool(args.yes),
+        state=not args.no_state,
+        endorsements=not args.no_endorsements,
+        logs=not args.no_logs,
+        endorsement_days=args.endorsement_days,
+        log_max_kb=args.log_max_kb,
+        inbox_days=args.archive_inbox_older_than,
+        archive_before=args.prune_archive_before,
+    )
+    failed = int(result.get("errors") or 0)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 3 if failed else 0
+    applied = result["applied"]
+    if applied:
+        print(f"amail cleanup: done in {home}.")
+    else:
+        print(f"amail cleanup: preview of {home}; nothing changed. Run it again with --yes to do this.")
+    for name in CLEANUP_CATEGORIES:
+        cat = result["categories"][name]
+        title, todo, done, hint = _CLEANUP_TITLES[name]
+        if not cat["selected"]:
+            print(f"{title}: not selected ({hint})")
+            continue
+        items, kept = cat["items"], cat["kept"]
+        if applied:
+            count = sum(1 for i in items if i.get("done"))
+            print(f"{title}: {count} {done}, {len(kept)} kept")
+        else:
+            print(f"{title}: {len(items)} {todo}, {len(kept)} kept")
+        for item in items:
+            mark = "will"
+            note = item["reason"]
+            if applied:
+                if item.get("error"):
+                    mark, note = "FAILED", item["error"]
+                elif item.get("skipped"):
+                    mark, note = "skipped", item["skipped"]
+                else:
+                    mark = done
+                    if item.get("left"):
+                        note += f"; the folder stays, holding {', '.join(item['left'])}"
+            else:
+                mark = todo.replace("to ", "")
+            print(f"  {mark} {_cleanup_item_line(item)}: {note}")
+        for row in kept:
+            print(f"  keep {_cleanup_item_line(row)}: {row['reason']}")
+    if failed:
+        print(f"{failed} change(s) failed; see {journal_errors_path(home)} for journal write failures.")
+    return 3 if failed else 0
 
 
 def cmd_node(args: argparse.Namespace) -> int:
@@ -12197,6 +12972,34 @@ def build_parser() -> argparse.ArgumentParser:
     for p_j in (p_jstatus, p_jverify, p_jlist, p_jexport, p_jimport):
         p_j.set_defaults(func=cmd_journal)
 
+    p_cleanup = subparsers.add_parser(
+        "cleanup",
+        help="Preview what the bus no longer needs (orphaned state, ended endorsements, oversized logs; "
+        "optionally stale inbox mail and archive months the journal holds); --yes removes it.",
+    )
+    p_cleanup.add_argument("--yes", action="store_true", help="Make the changes the preview lists. Without it nothing changes.")
+    p_cleanup.add_argument("--json", action="store_true", help="Output JSON.")
+    p_cleanup.add_argument("--no-state", action="store_true", help="Skip orphaned state records.")
+    p_cleanup.add_argument("--no-endorsements", action="store_true", help="Skip ended endorsements.")
+    p_cleanup.add_argument("--no-logs", action="store_true", help="Skip log trimming.")
+    p_cleanup.add_argument(
+        "--endorsement-days", type=int, default=CLEANUP_ENDORSEMENT_DAYS, metavar="DAYS",
+        help=f"Days an ended endorsement stays before cleanup removes it (default {CLEANUP_ENDORSEMENT_DAYS}).",
+    )
+    p_cleanup.add_argument(
+        "--log-max-kb", type=int, default=CLEANUP_LOG_MAX_KB, metavar="KB",
+        help=f"Trim a log larger than this to its last quarter (default {CLEANUP_LOG_MAX_KB}).",
+    )
+    p_cleanup.add_argument(
+        "--archive-inbox-older-than", type=int, metavar="DAYS",
+        help=f"Archive unread inbox mail older than DAYS as {CLEANUP_INBOX_STATUS}, with a reason the sender sees.",
+    )
+    p_cleanup.add_argument(
+        "--prune-archive-before", metavar="YYYY-MM",
+        help="Delete archive month folders before this month, each only when the journal holds every message in it.",
+    )
+    p_cleanup.set_defaults(func=cmd_cleanup)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -12356,6 +13159,8 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         return "change aliases"
     if func is cmd_node and getattr(args, "node_cmd", None) == "set":
         return "change the node name"
+    if func is cmd_cleanup and getattr(args, "yes", False):
+        return "clean up the bus"
     if func is cmd_journal and getattr(args, "journal_cmd", None) in ("import", "export"):
         return f"{args.journal_cmd} the journal"
     return None

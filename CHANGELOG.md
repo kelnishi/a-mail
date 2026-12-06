@@ -2,6 +2,13 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.15.1] - 2026-12-06
+
+### Added
+
+- `amail cleanup` ([docs/CLEANUP.md](docs/CLEANUP.md)) removes what the bus does not need: `state/` records for messages that have left the bus, endorsements ended more than 30 days ago (`--endorsement-days`), and the part of a log over 1 MB (`--log-max-kb`). Two categories are opt-in: `--archive-inbox-older-than DAYS` archives unread inbox mail as `rejected` with a reason its sender sees, and `--prune-archive-before YYYY-MM` deletes archive months, each only when the journal is intact and holds every message in it. Without `--yes` it lists what it would do and changes nothing. It is CLI only, and a read-only subagent cannot run it with `--yes`.
+- Journal events `pruned` (an archived message deleted, with its final text), `state_pruned`, `endorsement_pruned` and `log_trimmed`, each written before the change it records; a change whose record cannot be written is not made. An inbox message cleanup archives is an `archived` event with `cleanup: true`.
+
 ## [0.15.0] - 2026-12-06
 
 ### Added

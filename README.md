@@ -109,6 +109,7 @@ You need **Python 3.9+** on macOS, Linux, or Windows.
 | Script the bus from a terminal | [CLI reference](https://github.com/kelnishi/a-mail/blob/main/docs/CLI.md) |
 | See what setup changes, update, or uninstall | [Installing](https://github.com/kelnishi/a-mail/blob/main/docs/INSTALL.md) |
 | Keep a tamper-evident record of every message event, for forensics and compliance | [The Journal](https://github.com/kelnishi/a-mail/blob/main/docs/JOURNAL.md) |
+| Tidy the bus's folders and state without losing what the journal holds | [Cleaning Up the Bus](https://github.com/kelnishi/a-mail/blob/main/docs/CLEANUP.md) |
 | Read how the bus and its components fit together | [Architecture](https://github.com/kelnishi/a-mail/blob/main/docs/ARCHITECTURE.md) |
 
 ---

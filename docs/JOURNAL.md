@@ -23,8 +23,14 @@ A bus operation appends one record per event it causes: a claim appends `picked_
 | `invoke_started` | `invoke`, `send --invoke` | — | `invocation`, `harness`, `runner`, `mode`, `model`, `read_only`, `no_reply` |
 | `invoke_finished` | the end of a subagent run | `processing → inbox` when the message went back | `result` (`succeeded`, `failed`, `stopped`), `error`, `reply_id`, `post_error`, `returned_to_inbox` |
 | `imported` | `journal import` | `→` the folder the message was found in | `folder`, `created_at`, `archived_at` |
+| `pruned` | `cleanup --prune-archive-before` | `archive →` | `month` |
+| `state_pruned` | `cleanup` | — | `table` (`origins.json`, `undeliverable.json`, `invocations`, `requests`, `posting`), `count`, `ids` |
+| `endorsement_pruned` | `cleanup` | — | the endorsement's terms, `ended` (`revoked`, `expired`, `spent`), `ended_at` |
+| `log_trimmed` | `cleanup` | — | `file`, `bytes_before`, `bytes_after` |
 
-`archived` carries the archive `status` as the bus writes it: `completed` (a reply or a close), `rejected`, `forwarded`, `undeliverable`. A reply's archive is `completed` with the reply's id in `reply_id`. A plain `move … archive` has no status. A retraction is recorded once, as `retracted` with status `retracted`.
+`archived` carries the archive `status` as the bus writes it: `completed` (a reply or a close), `rejected`, `forwarded`, `undeliverable`. A reply's archive is `completed` with the reply's id in `reply_id`. A plain `move … archive` has no status. A retraction is recorded once, as `retracted` with status `retracted`. Unread mail that `cleanup --archive-inbox-older-than` archives is `rejected`, with `cleanup: true` in `extra`.
+
+Cleanup ([CLEANUP.md](CLEANUP.md)) writes each record before the change it describes and makes no change whose record fails. A `pruned` record carries the deleted file's final text as its `object` and its archive status.
 
 ## Record format
 
@@ -39,7 +45,7 @@ Each month has one file, `YYYY-MM.jsonl`, with one record per line. Every record
 | `via` | Where the message came from, for mail a transport or relay delivered (`ssh:laptop`, a relay's label) |
 | `state_from`, `state_to` | `inbox`, `processing`, `archive` or `outbox` |
 | `status` | The archive status, when there is one |
-| `object` | SHA-256 of the message file's text at this event, when the event carries one (`sent`, `delivered`, `archived`, `retracted`, `imported`) |
+| `object` | SHA-256 of the message file's text at this event, when the event carries one (`sent`, `delivered`, `archived`, `retracted`, `imported`, `pruned`) |
 | `actor` | The address that acted, when a-mail knows it: the sender, the minter, the replying session, `transport:<name>` for a lease-holding transport |
 | `node` | This machine's node name |
 | `witnessed` | `true` for a live event, `false` for an `imported` one |
