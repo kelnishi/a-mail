@@ -51,14 +51,18 @@ def amail_home() -> Path:
 
 
 def amail_argv() -> List[str]:
-    """How to start amail: AMAIL_BIN, else the checkout this script sits in, else the install."""
+    """How to start amail: AMAIL_BIN, else the checkout or installed package this script sits in,
+    else the install's launcher."""
     explicit = os.environ.get("AMAIL_BIN")
     if explicit:
         return [sys.executable, explicit]
-    beside = Path(__file__).resolve().parents[2] / "bin" / "amail"
-    if beside.is_file():
-        return [sys.executable, str(beside)]
-    return [sys.executable, str(amail_home() / "bin" / "amail")]
+    root = Path(__file__).resolve().parents[2]
+    for beside in (root / "bin" / "amail", root / "cli.py"):  # a checkout; the Python package
+        if beside.is_file():
+            return [sys.executable, str(beside)]
+    # The launcher is a shell script (amail.cmd on Windows), so it runs as a program, not under Python.
+    launcher = amail_home() / "bin" / ("amail.cmd" if os.name == "nt" else "amail")
+    return [str(launcher)]
 
 
 def amail(*args: str, stdin: Optional[bytes] = None) -> subprocess.CompletedProcess:

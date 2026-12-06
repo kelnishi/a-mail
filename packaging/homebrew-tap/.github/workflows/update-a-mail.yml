@@ -1,0 +1,45 @@
+name: Update a-mail
+
+# a-mail publishes to PyPI; this tap follows it. Once a day, or when run by hand, the formula is
+# pointed at the newest sdist, installed, tested and audited, and committed only if all three pass.
+# It writes to this repository with its own GITHUB_TOKEN, so no credential is stored anywhere.
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-a-mail
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Point the formula at the newest sdist
+        id: formula
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb
+
+      - name: Install, test and audit it
+        if: steps.formula.outputs.changed == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "a-mail ${{ steps.formula.outputs.version }}"
+          brew tap kelnishi/tap "$GITHUB_WORKSPACE"
+          brew install --build-from-source kelnishi/tap/a-mail
+          brew test kelnishi/tap/a-mail
+          brew audit --strict --online kelnishi/tap/a-mail
+
+      - name: Push
+        if: steps.formula.outputs.changed == 'true'
+        run: git push origin HEAD:main

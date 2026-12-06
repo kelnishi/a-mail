@@ -36,3 +36,14 @@ Run both test suites before committing or opening a PR:
 python3 -m unittest discover -s tests -v
 bash tests/test_notify.sh
 ```
+
+A change to `pyproject.toml`, `pkg/`, or to how the CLI finds its own files also needs the package check, which builds the wheel and runs it outside the checkout (CI's `package` job does the same):
+
+```bash
+pkg="$(mktemp -d)"   # a fresh folder, so an older wheel can't match the glob
+uv build --out-dir "$pkg/dist"
+uv venv "$pkg/venv" && uv pip install -p "$pkg/venv/bin/python" "$pkg"/dist/*.whl
+(cd "$pkg" && PATH="$pkg/venv/bin:$PATH" "$pkg/venv/bin/python" "$OLDPWD/tests/check_package.py")
+```
+
+An editable install (`pip install -e .`, `uv sync`) installs copies of the files, so it runs the code as it was at install time; run `bin/amail` from the checkout to try edits.

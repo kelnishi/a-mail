@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Safe, permission-preserving config merger for a-mail install/uninstall: JSON files, and
-the a-mail block in Codex's TOML config.
+"""Safe, permission-preserving config merger for `amail setup` and `amail uninstall`: JSON
+files, and the a-mail block in Codex's TOML config. `bin/amail` imports the functions below;
+the command line (`amail_json_cfg.py <action> ...`) runs the same functions.
 
 Guarantees:
 - Preserves existing file permissions (e.g. 0600 on ~/.claude.json); newly
@@ -277,6 +278,176 @@ def update_codex_config(path: Path, make_block: Callable[[Dict[str, Any]], tuple
     return True, skipped
 
 
+# --- The edits `amail setup` and `amail uninstall` make. Each returns True when it wrote the file.
+
+
+def set_agy_hook(path: Path, amail_cmd: str) -> bool:
+    """Antigravity's SessionStart hook, under the `a-mail-inbox` key of hooks.json."""
+    desired = {
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": _format_hook_cmd(amail_cmd, "hook-check", "antigravity", "--format", "antigravity"),
+                "timeout": 5,
+            }
+        ]
+    }
+
+    def mutate(data: Dict[str, Any]) -> bool:
+        if data.get("a-mail-inbox") == desired:
+            return False
+        data["a-mail-inbox"] = desired
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=True)
+
+
+def unset_agy_hook(path: Path) -> bool:
+    def mutate(data: Dict[str, Any]) -> bool:
+        if "a-mail-inbox" not in data:
+            return False
+        del data["a-mail-inbox"]
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=False)
+
+
+def set_claude_hook(path: Path, amail_cmd: str) -> bool:
+    """Claude Code's SessionStart hook in settings.json, beside the user's own hooks."""
+    target_cmd = _format_hook_cmd(amail_cmd, "hook-check", "claude", "--format", "claude")
+
+    def mutate(data: Dict[str, Any]) -> bool:
+        hooks = data.setdefault("hooks", {})
+        session_start = hooks.setdefault("SessionStart", [])
+        for entry in session_start:
+            for h in entry.get("hooks", []):
+                cmd = str(h.get("command", ""))
+                if _CLAUDE_HOOK_RE.search(cmd):
+                    if cmd == target_cmd:
+                        return False
+                    h["command"] = target_cmd
+                    return True
+        session_start.append({"hooks": [{"type": "command", "command": target_cmd}]})
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=True)
+
+
+def unset_claude_hook(path: Path) -> bool:
+    def mutate(data: Dict[str, Any]) -> bool:
+        hooks = data.get("hooks")
+        if not isinstance(hooks, dict) or not isinstance(hooks.get("SessionStart"), list):
+            return False
+        new_list = []
+        removed = False
+        for entry in hooks["SessionStart"]:
+            sub_hooks = [h for h in entry.get("hooks", []) if not _CLAUDE_HOOK_RE.search(str(h.get("command", "")))]
+            if len(sub_hooks) != len(entry.get("hooks", [])):
+                removed = True
+            if sub_hooks:
+                entry["hooks"] = sub_hooks
+                new_list.append(entry)
+        if not removed:
+            return False
+        if new_list:
+            hooks["SessionStart"] = new_list
+        else:
+            del hooks["SessionStart"]
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=False)
+
+
+def mcp_entry(
+    amail_cmd: str,
+    agent: Optional[str],
+    stdio_type: bool = False,
+    ui: Optional[str] = None,
+    script: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The `a-mail` entry under mcpServers. `agent` is the soft default harness, or None/'-'."""
+    env: Dict[str, str] = {}
+    if agent and agent != "-":
+        env["AMAIL_DEFAULT_AGENT"] = agent
+    if ui:
+        env["AMAIL_UI"] = ui
+    entry: Dict[str, Any] = {"command": amail_cmd, "args": [script, "mcp"] if script else ["mcp"], "env": env}
+    if stdio_type:
+        entry = {"type": "stdio", **entry}
+    return entry
+
+
+def set_mcp(
+    path: Path,
+    amail_cmd: str,
+    agent: Optional[str],
+    stdio_type: bool = False,
+    ui: Optional[str] = None,
+    script: Optional[str] = None,
+) -> bool:
+    entry = mcp_entry(amail_cmd, agent, stdio_type=stdio_type, ui=ui, script=script)
+
+    def mutate(data: Dict[str, Any]) -> bool:
+        servers = data.setdefault("mcpServers", {})
+        if servers.get("a-mail") == entry:
+            return False
+        servers["a-mail"] = entry
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=True)
+
+
+def unset_mcp(path: Path) -> bool:
+    def mutate(data: Dict[str, Any]) -> bool:
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict) or "a-mail" not in servers:
+            return False
+        del servers["a-mail"]
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=False)
+
+
+def set_claude_sandbox_write(path: Path, directory: str) -> bool:
+    def mutate(data: Dict[str, Any]) -> bool:
+        fs = data.setdefault("sandbox", {}).setdefault("filesystem", {})
+        allow = fs.setdefault("allowWrite", [])
+        if not isinstance(allow, list):
+            raise SystemExit(f"sandbox.filesystem.allowWrite in {path} is not a list; left unchanged")
+        if directory in allow:
+            return False
+        allow.append(directory)
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=True)
+
+
+def unset_claude_sandbox_write(path: Path, directory: str) -> bool:
+    def mutate(data: Dict[str, Any]) -> bool:
+        allow = ((data.get("sandbox") or {}).get("filesystem") or {}).get("allowWrite")
+        if not isinstance(allow, list) or directory not in allow:
+            return False
+        allow.remove(directory)
+        return True
+
+    return update_json_file(path, mutate, create_if_missing=False)
+
+
+def set_codex(
+    path: Path,
+    mcp_cmd: Optional[str] = None,
+    script: Optional[str] = None,
+    hook_cmd: Optional[str] = None,
+    sandbox_write: Optional[str] = None,
+) -> tuple[bool, List[str]]:
+    """a-mail's block in Codex's config.toml. Returns (written, what was skipped)."""
+    return update_codex_config(path, lambda outside: codex_block(outside, mcp_cmd, script, hook_cmd, sandbox_write))
+
+
+def unset_codex(path: Path) -> bool:
+    return path.exists() and update_codex_config(path, lambda outside: ("", []))[0]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="amail_json_cfg.py")
     sub = parser.add_subparsers(dest="action", required=True)
@@ -335,173 +506,35 @@ def main(argv: list[str] | None = None) -> int:
     target = Path(args.path).expanduser()
 
     if args.action == "set-agy-hook":
-        target_cmd = _format_hook_cmd(args.amail_cmd, "hook-check", "antigravity", "--format", "antigravity")
-
-        def mutate(data: Dict[str, Any]) -> bool:
-            desired = {
-                "SessionStart": [
-                    {
-                        "type": "command",
-                        "command": target_cmd,
-                        "timeout": 5,
-                    }
-                ]
-            }
-            if data.get("a-mail-inbox") == desired:
-                return False
-            data["a-mail-inbox"] = desired
-            return True
-
-        update_json_file(target, mutate, create_if_missing=True)
-        return 0
-
-    if args.action == "unset-agy-hook":
-        def mutate(data: Dict[str, Any]) -> bool:
-            if "a-mail-inbox" not in data:
-                return False
-            del data["a-mail-inbox"]
-            return True
-
-        if update_json_file(target, mutate, create_if_missing=False):
+        set_agy_hook(target, args.amail_cmd)
+    elif args.action == "unset-agy-hook":
+        if unset_agy_hook(target):
             print(f"[removed] a-mail-inbox hook from {target}")
-        return 0
-
-    if args.action == "set-claude-hook":
-        target_cmd = _format_hook_cmd(args.amail_cmd, "hook-check", "claude", "--format", "claude")
-
-        def mutate(data: Dict[str, Any]) -> bool:
-            hooks = data.setdefault("hooks", {})
-            session_start = hooks.setdefault("SessionStart", [])
-            for entry in session_start:
-                for h in entry.get("hooks", []):
-                    cmd = str(h.get("command", ""))
-                    if _CLAUDE_HOOK_RE.search(cmd):
-                        if cmd == target_cmd:
-                            return False
-                        h["command"] = target_cmd
-                        return True
-            session_start.append(
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": target_cmd,
-                        }
-                    ]
-                }
-            )
-            return True
-
-        update_json_file(target, mutate, create_if_missing=True)
-        return 0
-
-    if args.action == "unset-claude-hook":
-        def mutate(data: Dict[str, Any]) -> bool:
-            hooks = data.get("hooks")
-            if not isinstance(hooks, dict) or not isinstance(hooks.get("SessionStart"), list):
-                return False
-            new_list = []
-            removed = False
-            for entry in hooks["SessionStart"]:
-                sub_hooks = [
-                    h
-                    for h in entry.get("hooks", [])
-                    if not _CLAUDE_HOOK_RE.search(str(h.get("command", "")))
-                ]
-                if len(sub_hooks) != len(entry.get("hooks", [])):
-                    removed = True
-                if sub_hooks:
-                    entry["hooks"] = sub_hooks
-                    new_list.append(entry)
-            if not removed:
-                return False
-            if new_list:
-                hooks["SessionStart"] = new_list
-            else:
-                del hooks["SessionStart"]
-            return True
-
-        if update_json_file(target, mutate, create_if_missing=False):
+    elif args.action == "set-claude-hook":
+        set_claude_hook(target, args.amail_cmd)
+    elif args.action == "unset-claude-hook":
+        if unset_claude_hook(target):
             print(f"[removed] a-mail SessionStart hook from {target}")
-        return 0
-
-    if args.action == "set-mcp":
-        env: Dict[str, str] = {}
-        if args.agent and args.agent != "-":
-            env["AMAIL_DEFAULT_AGENT"] = args.agent
-        if args.ui:
-            env["AMAIL_UI"] = args.ui
-        entry: Dict[str, Any] = {
-            "command": args.amail_cmd,
-            "args": [args.script, "mcp"] if args.script else ["mcp"],
-            "env": env,
-        }
-        if args.stdio_type:
-            entry = {"type": "stdio", **entry}
-
-        def mutate(data: Dict[str, Any]) -> bool:
-            servers = data.setdefault("mcpServers", {})
-            if servers.get("a-mail") == entry:
-                return False
-            servers["a-mail"] = entry
-            return True
-
-        update_json_file(target, mutate, create_if_missing=True)
-        return 0
-
-    if args.action == "set-claude-sandbox-write":
-        def mutate(data: Dict[str, Any]) -> bool:
-            fs = data.setdefault("sandbox", {}).setdefault("filesystem", {})
-            allow = fs.setdefault("allowWrite", [])
-            if not isinstance(allow, list):
-                raise SystemExit(f"sandbox.filesystem.allowWrite in {target} is not a list; left unchanged")
-            if args.dir in allow:
-                return False
-            allow.append(args.dir)
-            return True
-
-        update_json_file(target, mutate, create_if_missing=True)
-        return 0
-
-    if args.action == "unset-claude-sandbox-write":
-        def mutate(data: Dict[str, Any]) -> bool:
-            allow = ((data.get("sandbox") or {}).get("filesystem") or {}).get("allowWrite")
-            if not isinstance(allow, list) or args.dir not in allow:
-                return False
-            allow.remove(args.dir)
-            return True
-
-        if update_json_file(target, mutate, create_if_missing=False):
+    elif args.action == "set-mcp":
+        set_mcp(target, args.amail_cmd, args.agent, stdio_type=args.stdio_type, ui=args.ui, script=args.script)
+    elif args.action == "unset-mcp":
+        if unset_mcp(target):
+            print(f"[removed] a-mail MCP server from {target}")
+    elif args.action == "set-claude-sandbox-write":
+        set_claude_sandbox_write(target, args.dir)
+    elif args.action == "unset-claude-sandbox-write":
+        if unset_claude_sandbox_write(target, args.dir):
             print(f"[removed] {args.dir} from sandbox.filesystem.allowWrite in {target}")
-        return 0
-
-    if args.action == "set-codex":
-        written, skipped = update_codex_config(
-            target,
-            lambda outside: codex_block(outside, args.mcp_cmd, args.script, args.hook_cmd, args.sandbox_write),
-        )
+    elif args.action == "set-codex":
+        _, skipped = set_codex(target, args.mcp_cmd, args.script, args.hook_cmd, args.sandbox_write)
         for note in skipped:
             print(f"[skipped] {note}")
-        return 0
-
-    if args.action == "unset-codex":
-        if target.exists() and update_codex_config(target, lambda outside: ("", []))[0]:
+    elif args.action == "unset-codex":
+        if unset_codex(target):
             print(f"[removed] a-mail block from {target}")
-        return 0
-
-    if args.action == "unset-mcp":
-        def mutate(data: Dict[str, Any]) -> bool:
-            servers = data.get("mcpServers")
-            if not isinstance(servers, dict) or "a-mail" not in servers:
-                return False
-            del servers["a-mail"]
-            return True
-
-        if update_json_file(target, mutate, create_if_missing=False):
-            print(f"[removed] a-mail MCP server from {target}")
-        return 0
-
-    return 2
+    else:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

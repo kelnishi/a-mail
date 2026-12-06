@@ -20,13 +20,15 @@ Please keep these invariants in mind when proposing changes:
 
 | Path | Purpose |
 | :--- | :--- |
-| `bin/amail` | Deterministic Python 3.9+ CLI helper (`check`, `reply`, `reject`, `send`, `list`, `read`, `move`, `receive`, `node`, `agents`, `count`, `hook-check`, `mcp`) |
+| `bin/amail` | Deterministic Python 3.9+ CLI helper (`check`, `reply`, `reject`, `send`, `list`, `read`, `move`, `receive`, `node`, `agents`, `count`, `hook-check`, `mcp`, `setup`, `uninstall`) |
 | `bin/amail_mcp.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server with session self-identification |
 | `bin/amail-notify.sh` | Passive macOS frontmatter-parsing notifier (`launchd` `WatchPaths` / `fswatch`) |
 | `SKILL.md` | Canonical universal skill symlinked into AI coding harnesses |
-| `install.sh` / `uninstall.sh` | Idempotent setup and cleanup scripts |
+| `install.sh` / `uninstall.sh` | Development install from a checkout: each finds Python 3.9+ and runs `amail setup` / `amail uninstall` from `bin/amail` |
 | `templates/` | Default `config.json` and `launchd` `.plist` templates |
-| `tests/` | Unit and integration test suites (`test_amail.py`, `test_mcp.py`, `test_notify.sh`) |
+| `pyproject.toml`, `pkg/amail/` | The `a-mail-agents` Python package (command `amail`). A wheel maps `bin/amail` to `amail/cli.py` and puts `SKILL.md`, `relays/`, `templates/` and `transports/` beside it, so the repository keeps one layout for checkouts and packages |
+| `packaging/homebrew-tap/` | The Homebrew tap's formula, its daily update workflow and the script it runs; the source of `kelnishi/homebrew-tap` |
+| `tests/` | Unit and integration test suites (`test_amail.py`, `test_mcp.py`, `test_notify.sh`), and `check_package.py`, which checks an installed wheel |
 
 ---
 
@@ -51,7 +53,7 @@ To test your changes against your local installation, run:
 ./install.sh
 ```
 
-`install.sh` is idempotent and preserves existing `~/.a-mail/config.json`, hooks, and MCP server entries.
+`install.sh` runs `amail setup` from your checkout. It is idempotent and preserves existing `~/.a-mail/config.json`, hooks, and MCP server entries. `tests/test_setup.py` covers setup and uninstall; `tests/test_notify.sh` runs `install.sh` and `uninstall.sh` end to end.
 
 ---
 
@@ -62,6 +64,25 @@ To test your changes against your local installation, run:
 - Update `SKILL.md` and `README.md` if you add or change CLI flags, MCP tools, or address formats.
 - Verify no personal paths, tokens, or `.env` values appear in your diff.
 - Ensure all test suites pass cleanly before opening a PR.
+
+---
+
+## Releasing
+
+A version tag on a commit in `main` publishes that version through `.github/workflows/release.yml`. The first release needs three things set up once:
+
+- **PyPI:** a pending trusted publisher for the project `a-mail-agents`: owner `kelnishi`, repository `a-mail`, workflow `release.yml`, environment `pypi`. The `pypi` environment exists in this repository's settings.
+- **The tap:** `kelnishi/homebrew-tap`, holding the files in `packaging/homebrew-tap/`.
+- **The tap's first run:** after the first release reaches PyPI, run the tap's **Update a-mail** workflow by hand; until then its formula names a placeholder and `brew install` fails.
+
+Each release:
+
+1. Merge the release's PR with `VERSION` in `bin/amail` and a `## [x.y.z]` section in `CHANGELOG.md`.
+2. Tag the merge commit and push the tag: `git tag vX.Y.Z <sha>` then `git push origin vX.Y.Z`.
+3. The workflow checks that the tag matches `VERSION`, is on `main` and has a CHANGELOG section, builds and checks the package, publishes it to PyPI through trusted publishing, and creates the GitHub Release.
+4. Run the tap's **Update a-mail** workflow by hand to pick the release up at once. Its daily schedule does the same, but GitHub turns a schedule off after 60 days without activity in the repository, so a release after a quiet stretch needs the manual run.
+
+The tap's files live in `packaging/homebrew-tap/`; copy a change there into the tap repository. `tests/test_release.py` covers the formula updater and the release-notes extraction.
 
 ---
 

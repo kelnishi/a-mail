@@ -2,6 +2,52 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.2] - 2026-12-05
+
+### Added
+
+- A `v*` tag on `main` publishes the release: `.github/workflows/release.yml` checks that the tag matches `VERSION` and has a CHANGELOG section, builds and checks the package, publishes it to PyPI through trusted publishing (no stored token), and creates a GitHub Release with the CHANGELOG section as notes.
+- `packaging/homebrew-tap/` holds the Homebrew tap's formula and its update workflow, which points the formula at the newest PyPI sdist once a day (or when run by hand), installs, tests and audits it, and commits with the tap's own token.
+- CONTRIBUTING describes the release steps and the one-time PyPI and tap setup.
+
+## [0.13.1] - 2026-12-05
+
+### Added
+
+- `amail update` upgrades a-mail through the source `amail setup` recorded: `brew upgrade a-mail`, `pipx upgrade a-mail-agents`, `uv tool upgrade a-mail-agents`, pip in a virtual environment, or `git pull --ff-only origin main` for a checkout on a clean `main`. It then runs the new version's `amail setup --from-record` (through the package's own `amail` command, or the launcher for a checkout), reports the old and new versions, and on macOS and Linux lists a-mail MCP servers that started before the upgrade, including when new code keeps the same version. It refuses a checkout on another branch or with uncommitted changes, an unpacked release, pip outside a virtual environment, and a source whose tool isn't on `PATH`. A read-only subagent can't run it.
+- `amail update --check` reports the installed code's version and the latest one (PyPI, or `origin/main` for a checkout), and whether an update would be refused, without changing anything; `--json` for scripts. `--dry-run` prints the upgrade and setup commands.
+
+## [0.13.0] - 2026-12-05
+
+### Added
+
+- `amail setup` does what `install.sh` did, with the same options, prompts and output, so an installed package can wire a-mail into the harnesses itself. `install.sh` finds Python 3.9 or newer and runs `amail setup` from the checkout; a checkout is the development install.
+- `amail setup --from-record` repeats the options of the last setup without asking. Setup records them, with the version and where a-mail was installed from (`git`, `pip`, `pipx`, `uv`, `brew`, or `archive` for an unpacked release), in `~/.a-mail/state/install.json`.
+- `amail uninstall` does the work of `uninstall.sh`, which runs it, and also removes the skill copy, the setup record, the launcher and notifier copy in `~/.a-mail/bin/`, and every custom `--harness-dir` link any setup made. `--purge` refuses a folder without an `inbox/` beside `config.json` or `state/`, removes only the link when the home is a symlink, and succeeds when the home is already gone.
+
+### Changed
+
+- Harnesses reach a-mail only through `~/.a-mail/` (except a checkout's MCP entries on Windows), so a package upgrade leaves every harness working. Each harness's skill links to `~/.a-mail/share/SKILL.md` instead of the checkout's file. For a package, the `~/.a-mail/bin/amail` launcher runs the package's own `amail` command (a Homebrew path through its `opt` link), which survives a move to a newer Python, and the skill and notifier in the home are copies. For a checkout, the launcher runs `bin/amail` with the Python that ran setup, and the skill and notifier in the home link into the checkout (copies on Windows); moving the checkout needs `./install.sh` again. On Windows, a package's MCP entries run its `amail.exe`; a checkout's run `python <checkout>/bin/amail` as before.
+- A second setup reports each step it left alone as `[ok]` (hooks, MCP entries, the Codex block, relay flags, the LaunchAgent plist and the chat skill included), and leaves those files untouched. A loaded LaunchAgent is reloaded only when its plist or the notifier script changed.
+- `bin/amail_json_cfg.py` exposes each edit as a function that `amail setup` and `amail uninstall` import; its command line is unchanged.
+
+### Fixed
+
+- The SSH transport's last fallback ran the `~/.a-mail/bin/amail` launcher under Python, and the launcher is a shell script; it runs it as a program (`amail.cmd` on Windows). The fallback applies when the transport sits outside a checkout or a package.
+
+An existing checkout install moves onto `~/.a-mail/share/SKILL.md` when `./install.sh` runs once more.
+
+## [0.12.3] - 2026-12-05
+
+### Added
+
+- a-mail builds as a Python package, `a-mail-agents` (PyPI refuses `a-mail` as too close to the existing `AMail`), whose `amail` command runs without a checkout. `pyproject.toml` maps the repository's files into one `amail` package: `bin/amail` becomes `amail/cli.py`, and the skill, relays, templates and transports sit beside it. A checkout keeps its layout and runs unchanged. The package isn't published yet.
+- CI's `package` job builds the sdist and the wheel, installs the wheel into a fresh environment on Linux, macOS and Windows (Python 3.14; 3.9 on macOS and Windows), and runs `tests/check_package.py` against it outside the checkout.
+
+### Fixed
+
+- The SSH transport found `amail` only in a checkout (`bin/amail` two folders up) or through the install's launcher; inside the package it uses the package's `cli.py`.
+
 ## [0.12.2] - 2026-12-05
 
 ### Fixed
