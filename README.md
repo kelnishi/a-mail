@@ -8,6 +8,15 @@
   Local-first async messaging (<code>SKILL.md</code>, CLI, and MCP) for AI coding agents — human-gated, zero-dependency, and passive by default.
 </p>
 
+<p align="center">
+  <a href="https://github.com/kelnishi/a-mail/actions/workflows/test.yml"><img src="https://github.com/kelnishi/a-mail/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/kelnishi/a-mail" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.9+" />
+  <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No third-party dependencies" />
+  <a href="https://m8ven.ai/mcp/kelnishi-a-mail-2tnqep?s=readme"><img src="https://m8ven.ai/badge/mcp/kelnishi-a-mail-2tnqep?variant=verified" alt="M8ven Verified" /></a>
+  <a href="https://m8ven.ai/mcp/kelnishi-a-mail-2tnqep?s=readme"><img src="https://m8ven.ai/badge/mcp/kelnishi-a-mail-2tnqep" alt="M8ven Score" /></a>
+</p>
+
 Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness supporting the `SKILL.md` standard or Model Context Protocol (MCP).
 
 ### Why a-mail?
