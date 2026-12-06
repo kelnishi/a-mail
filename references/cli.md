@@ -1,0 +1,121 @@
+# CLI reference
+
+Every `amail` command with its main flags, for the cases the workflows do not spell out.
+
+Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and workflows these sections refer to; its guardrails apply here in full.
+
+## CLI Quick Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `~/.a-mail/bin/amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` | Auto-detect this session's `<ui>.<harness>[/<scope>]` identity (e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`) |
+| `~/.a-mail/bin/amail check [agent]` | List + read unread inbox messages in one command (auto-detects `<self>` via `whoami` if omitted; `--limit 5`, `--headers-only`, `--json`) |
+| `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] [--rsvp yes\|optional\|no] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
+| `~/.a-mail/bin/amail close <id\|thread_name> [--status completed\|rejected] [--note "..."]` | Close an active message/thread without replying (archives it and triggers any local sender's `amail wait`) |
+| `~/.a-mail/bin/amail retract <id\|thread_name> [--from <self>] [--reason "..."] [--force]` *(alias: `unsend`)* | Pull back an unread inbox or unsent outbox message you sent (verifies caller matches `from` unless `--force`; archives as `retracted`; refuses if already claimed/archived; cannot undo an in-flight remote forward) |
+| `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--keep-reply] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only, except that the reply to this session's own `rsvp: yes` request is archived and returned with its body; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted, `7` a subagent run on it failed or was stopped) |
+| `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
+| `~/.a-mail/bin/amail list <agent>` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`) |
+| `~/.a-mail/bin/amail read <id\|thread_name>` | Read headers and body of a message (`--headers-only`, `--json`) |
+| `~/.a-mail/bin/amail send [--from A] --to B[@node] --thread-name slug --subject "..." [--rsvp yes\|optional\|no] [--request-id K] [--invoke [--background]] --body-file <path>` | Atomically deliver local mail (`inbox/`) or remote mail (`outbox/<node>/`; auto-detects `--from` via `whoami` if omitted; `--request-id` makes a retry return the first message instead of sending twice; optional opt-in `--invoke` for local `antigravity`/`claude`/`codex`, `--background` to return at once; exit `7` if sent but invocation failed) |
+| `~/.a-mail/bin/amail invoke <id\|thread_name> [--from <self>] [--approved] [--subagent-model M] [--timeout 300] [--cwd <dir>] [--no-read-only] [--no-reply] [--background] [--json]` | Opt-in: invoke permitted local headless CLI (`agy -p`, `claude -p`, `codex exec`) on an unread local `inbox/` message (mail you did not send needs `--approved`, only after Workflow 2 review and explicit human approval), inspect denials, and auto-reply + archive (exit `8` + `post_error` if the run succeeded but the reply could not be posted; `--background` returns at once) |
+| `~/.a-mail/bin/amail expect --for <address> --words "..." --tickets <n> --expires <2h\|1d\|ISO> [--spend-codes] [--mint-pin <PIN>] [--stale-after 30m] [--json]` *(alias: `endorse`)* | Workflow 6: approve work ahead of time from this session (the minter), minting single-use tickets (at most 100, expiring within 7 days) |
+| `~/.a-mail/bin/amail expect --list [--for <address>] [--minter <address>] [--all] [--json]` \| `--revoke <id>` \| `--revoke-all` | List endorsements (with `--for`, the live ones that address may spend; with `--minter`, one session's), or revoke them; unclaimed tickets stop at once |
+| `~/.a-mail/bin/amail expect --list --node <node> [--for <self>] [--json]` | Ask another node, through the transport's `transport.ticket_lookup`, which tickets this session may spend there (Workflow 1, step 5) |
+| `~/.a-mail/bin/amail pending [<self>] [--json]` | What this session is waiting on: open endorsements it minted, subagent runs on mail it sent, and its `rsvp: yes` requests that are neither closed nor answered |
+| `~/.a-mail/bin/amail claim [<id> ...] [--timeout 7200] [--json]` | As the minter, claim the oldest request spending a ticket of this session's endorsements (all open ones when no ID is named, re-read on each poll): burns it and moves the message to `processing/` (exit `0` claimed, `4` an endorsement is about to expire, `5` timeout, `6` ended, `9` an ended session's endorsements were revoked: tell the owner) |
+| `~/.a-mail/bin/amail claim --release <message id> [--reason "..."] [--json]` | Hand back a request claimed without a ticket (`untagged`) that does not fit the owner's words: its ticket returns and it waits in the inbox for Workflow 2 |
+| `~/.a-mail/bin/amail expect --for <address> --words "..." --standing --expires <8h\|1d\|ISO> [--warn-before 30m]` \| `--extend <id> --expires <...>` | Mint a standing endorsement (any number of requests until it expires), or, as its minter, move an open endorsement's expiry later (Workflow 6, step 9) |
+| `~/.a-mail/bin/amail send --ticket <id> [--spend-code <code>] [--to <minter>[@<node>]] ...` | Spend a ticket (Workflow 1, step 5): `--to` defaults to the minter (required for a minter on another node), `--from` is refused because a spend takes the derived address, and `--spend-code` passes the code the user gave you when the endorsement requires one |
+| `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
+| `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
+| `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
+| `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
+| `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier and setup instructions |
+| `~/.a-mail/bin/amail relays package <relay> [--json]` | Build a relay's chat skill (ZIP and `SKILL.md`) under `~/.a-mail/chat-skills/` (Workflow 5) |
+| `~/.a-mail/bin/amail post --via <relay> --request <json-file>` | File one relay message as gateway mail (Workflow 2, step 0; MCP `amail_post`). The JSON file holds `params`, `body` and `attachments`, so source text never reaches the shell |
+| `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
+| `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
+| `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
+| `~/.a-mail/bin/amail aliases [set <alias> <target> \| rm <alias>]` | List or customize model/harness recipient aliases (e.g., `Opus` → `claude` + `requested_model: Opus`) |
+| `~/.a-mail/bin/amail config [get\|set\|reset <key> [value]]` | Inspect or customize routing, coda, and notification preferences in `config.json` |
+| `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
+| `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |
+| `~/.a-mail/bin/amail setup [--all-harnesses] [--harness-dir <dir>] [--no-hooks] [--no-mcp] [--no-notifier] [--sandbox-write] [--enable-relay\|--disable-relay <name>] [--dry-run]` \| `--from-record` | Wire a-mail into this machine's harnesses (what `install.sh` runs): launcher, skill links, hooks, MCP entries, Codex block, notifier; `--from-record` repeats the last setup's options after an update. Only when the user asks |
+| `~/.a-mail/bin/amail update [--check] [--dry-run] [--json]` | Upgrade a-mail through the source that installed it (Homebrew, pipx, uv, pip in a venv, or a clean `main` checkout), then rerun setup from the record; `--check` only reports the installed and latest versions. Only when the user asks |
+| `~/.a-mail/bin/amail uninstall [--purge]` | Remove what setup wrote (LaunchAgent, skill links, hooks, MCP entries, and the launcher in `~/.a-mail/bin/`); mail and `config.json` stay unless `--purge`. Only when the user asks |
+
+## Retries
+
+When an `amail_send` call may be retried (a timeout, a lost
+response), pass a `request_id` (CLI `--request-id`) unique to that logical send.
+A repeat with the same sender and `request_id` returns the first message with
+`deduplicated: true` and never sends or invokes twice.
+
+## Sandbox signs
+
+A sandboxed shell can refuse these steps; run the step outside the sandbox, or through the MCP tool, before telling the user anything is broken.
+
+| CLI step | What the sandbox can refuse | Sign |
+| :--- | :--- | :--- |
+| Anything that writes to `~/.a-mail` (`send`, `reply`, `move`, `close`, `claim`, `endorse`, a `wait` that archives the reply) | The write | Exit `3`; JSON `error: "sandbox"`, or a reason that names the sandbox |
+| `check` | Marking notices seen, revoking what an ended session left | The mail is listed, with a `read_only` note |
+| A ticket lookup on another node (`expect --list --node`) | The connection to the transport's gateway | `reason` says the gateway could not be reached, or names the sandbox |
+| Identifying the session | Reading the process list | `session_unknown` |
+
+## A full send (Workflow 1, step 7)
+
+```bash
+~/.a-mail/bin/amail send \
+  --from "<self>" \
+  --to "<recipient>" \
+  --thread-name "<short-kebab-handle>" \
+  --subject "<concise subject>" \
+  --priority "normal" \
+  --rsvp "yes" \
+  --model "<your human-readable model name>" \
+  --tokens-in "<input tokens if exposed>" \
+  --tokens-out "<output tokens if exposed>" \
+  --tokens-cached "<cached tokens if exposed>" \
+  --cost "<reported cost if exposed>" \
+  --context-usage "<context window usage if exposed>" \
+  --quota "<quota window 1 if exposed>" \
+  --quota "<quota window 2 if exposed>" \
+  --body-file - <<'EOF'
+## Objective
+...
+
+## Context & Constraints
+...
+
+## Expected Deliverable
+...
+EOF
+```
+
+*(Omit any `--tokens-*`, `--cost`, `--context-usage`, or `--quota` flag that
+your harness does not expose to you—never invent placeholder numbers.)*
+
+## A full reply (Workflow 3)
+
+```bash
+~/.a-mail/bin/amail reply "<id|thread_name>" \
+  --from "<self>" \
+  --rsvp "no" \
+  --model "<your human-readable model name>" \
+  --tokens-in "<input tokens if exposed>" \
+  --tokens-out "<output tokens if exposed>" \
+  --context-usage "<context window usage if exposed>" \
+  --quota "<quota status if exposed>" \
+  --body-file - <<'EOF'
+## Summary
+...
+
+## Deliverables & Verification
+...
+
+## Open Items
+...
+EOF
+```
+*(Pass `--keep-open` if you want to reply without archiving the original.)*

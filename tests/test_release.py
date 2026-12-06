@@ -110,7 +110,7 @@ class ReleaseNotesTests(unittest.TestCase):
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         versions = re.findall(r"^## \[([^\]]+)\]", changelog, re.M)
         notes = subprocess.run(["awk", "-v", f"head=## [{versions[1]}]", program, str(REPO_ROOT / "CHANGELOG.md")],
-                               capture_output=True, text=True, check=True).stdout
+                               capture_output=True, text=True, encoding="utf-8", check=True).stdout
         body = changelog.split(f"## [{versions[1]}]", 1)[1].split("\n", 1)[1].split(f"## [{versions[2]}]", 1)[0]
         self.assertEqual(notes.strip(), body.strip())
         self.assertNotIn("## [", notes)

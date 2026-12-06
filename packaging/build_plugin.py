@@ -2,7 +2,7 @@
 """Refresh plugin/ from the repository's own files, or check that it matches them.
 
 Every plugin directory reads one folder of the repository and runs only files inside it, so plugin/
-holds copies of the CLI, the MCP server, the relays, the templates and the skill. The manifests,
+holds copies of the CLI, the MCP server, the relays, the templates and the skill with its references. The manifests,
 MCP entries and hook files in plugin/ are written by hand; this script copies the rest and writes
 VERSION from bin/amail into each manifest.
 
@@ -32,6 +32,7 @@ COPIES: List[Tuple[str, str]] = [
     ("relays", "relays"),
     ("templates", "templates"),
     ("SKILL.md", "skills/a-mail/SKILL.md"),
+    ("references", "skills/a-mail/references"),
     ("LICENSE", "LICENSE"),
 ]
 MANIFESTS = [".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json", ".codex-plugin/plugin.json"]

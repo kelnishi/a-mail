@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -206,6 +207,7 @@ class SetupRunTests(unittest.TestCase):
         out = self.setup("--sandbox-write").stdout
         for link in self.skill_links():
             self.assertFalse(link.exists() or link.is_symlink(), link)
+            self.assertFalse((link.parent / "references").exists(), link)
         self.assertNotIn("hook-check", claude_settings.read_text(encoding="utf-8"))
         self.assertIn("echo existing", claude_settings.read_text(encoding="utf-8"))
         self.assertNotIn("a-mail", json.loads((self.user_home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"])
@@ -226,6 +228,28 @@ class SetupRunTests(unittest.TestCase):
         codex_toml.write_text(codex_toml.read_text(encoding="utf-8").replace("enabled = true\n", "enabled = false\n"), encoding="utf-8")
         self.setup("--sandbox-write")
         self.assertIn("mcp_servers.a-mail", codex_toml.read_text(encoding="utf-8"))
+
+    def test_setup_places_the_reference_files_beside_each_skill(self) -> None:
+        names = sorted(p.name for p in (REPO_ROOT / "references").glob("*.md"))
+        self.assertTrue(names)
+        shared = self.home / "share" / "references"
+        stale = shared / "retired.md"
+        shared.mkdir(parents=True)
+        stale.write_text("a reference a-mail no longer ships", encoding="utf-8")
+        self.setup()
+        self.assertEqual(sorted(p.name for p in shared.glob("*.md")), names)
+        for link in self.skill_links():
+            for name in names:
+                ref = link.parent / "references" / name
+                self.assertEqual(ref.read_bytes(), (REPO_ROOT / "references" / name).read_bytes(), ref)
+                if ref.is_symlink():
+                    self.assertEqual(Path(amail.link_target(ref)), shared / name)
+        # SKILL.md names each file it points to, and each one ships.
+        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for name in names:
+            self.assertIn(f"references/{name}", skill)
+        for cited in re.findall(r"references/([a-z-]+\.md)", skill):
+            self.assertIn(cited, names)
 
     def test_setup_writes_stable_paths_and_records_the_install(self) -> None:
         self.setup()
@@ -331,7 +355,9 @@ class SetupRunTests(unittest.TestCase):
 
         for link in self.skill_links() + [custom / "SKILL.md"]:
             self.assertFalse(link.exists() or link.is_symlink(), link)
+            self.assertFalse((link.parent / "references").exists(), link)
         self.assertFalse((self.home / "share" / "SKILL.md").exists())
+        self.assertFalse((self.home / "share" / "references").exists())
         self.assertFalse((self.home / "state" / "install.json").exists())
         for name in ("amail", "amail.cmd", "amail-notify.sh"):
             self.assertFalse((self.home / "bin" / name).exists(), name)

@@ -2,6 +2,13 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.5] - 2026-12-05
+
+### Changed
+
+- `SKILL.md` keeps the routing table, the guardrails and Workflows 1–3, and its body is 23.7 KB, under the 24,000 bytes Antigravity loads (`agy plugin validate --strict` failed on the 60 KB file). Addressing, endorsements and Workflow 6, subagent runs, relays and Workflow 5, preferences and Workflow 4, and the CLI reference are in `references/*.md`, each read when a step points to it. `tests/test_plugin.py` fails if the body grows past the limit.
+- `amail setup` places `references/` in `~/.a-mail/share/` and links each file beside every harness's `SKILL.md` (a copy where Windows refuses a link); `amail uninstall` and a harness with the a-mail plugin remove them. The wheel and `plugin/skills/a-mail/` ship the folder.
+
 ## [0.13.4] - 2026-12-05
 
 ### Added

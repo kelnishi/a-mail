@@ -41,6 +41,13 @@ class PluginBundleTests(unittest.TestCase):
         logo = json.loads((PLUGIN / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))["logo"]
         self.assertTrue((PLUGIN / logo).is_file(), logo)
 
+    def test_the_skill_body_fits_antigravitys_limit(self) -> None:
+        # Antigravity loads only the first 24,000 bytes of a skill's body (after the frontmatter), and
+        # `agy plugin validate --strict` fails past it. Detail belongs in references/.
+        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        body = text.split("\n---\n", 1)[1]
+        self.assertLessEqual(len(body.encode("utf-8")), 24000)
+
     def test_every_command_runs_a_file_inside_the_plugin(self) -> None:
         for name, root_var in MCP_FILES.items():
             server = json.loads((PLUGIN / name).read_text(encoding="utf-8"))["mcpServers"]["a-mail"]

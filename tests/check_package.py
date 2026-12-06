@@ -33,9 +33,9 @@ def run(cmd: list, env: dict, stdin: str = "") -> subprocess.CompletedProcess:
 
 
 def shipped_tree(checkout: Path) -> list:
-    """Every file under relays/, templates/ and transports/ that the wheel maps into the package:
+    """Every file under references/, relays/, templates/ and transports/ that the wheel maps into the package:
     the tracked ones when git can list them, else every file but bytecode."""
-    dirs = ["relays", "templates", "transports"]
+    dirs = ["references", "relays", "templates", "transports"]
     listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z", *dirs], capture_output=True, text=True)
     if listed.returncode == 0 and listed.stdout:
         return sorted(p for p in listed.stdout.split("\0") if p)

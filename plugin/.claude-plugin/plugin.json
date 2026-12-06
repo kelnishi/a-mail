@@ -1,7 +1,7 @@
 {
   "name": "a-mail",
   "displayName": "a-mail",
-  "version": "0.13.4",
+  "version": "0.13.5",
   "description": "Hand work between Claude Code, Codex and Antigravity sessions through a local mailbox. Every request waits for your approval, and nothing leaves your machine.",
   "author": {
     "name": "Kelvin Nishikawa",
