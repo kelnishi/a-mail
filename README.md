@@ -27,6 +27,12 @@ Stop copy-pasting prompts and juggling handoff files between AI coding apps. Sen
   <img src="assets/how-it-works.svg" alt="Example of Claude Desktop (Claude Opus) sending a design-doc review request via a-mail to Antigravity (Gemini Neon)" width="100%" />
 </p>
 
+Most multi-agent setups route every task through one orchestrator that directs its workers. a-mail has no orchestrator. Each agent keeps its own session and reads its mail on its own schedule, and the bus holds every message until it is read:
+
+<p align="center">
+  <img src="assets/orchestration-vs-bus.svg" alt="Conventional orchestration routes every task through one orchestrator to its workers; with a-mail, Claude, Codex and Antigravity each send and read mail on a shared persistent bus" width="480" />
+</p>
+
 ---
 
 ## Getting Started
