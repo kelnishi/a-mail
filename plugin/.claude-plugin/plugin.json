@@ -1,7 +1,7 @@
 {
   "name": "a-mail",
   "displayName": "a-mail",
-  "version": "0.15.3",
+  "version": "0.15.4",
   "description": "Hand work between Claude Code, Codex and Antigravity sessions through a local mailbox. Every request waits for your approval, and nothing leaves your machine.",
   "author": {
     "name": "Kelvin Nishikawa",
@@ -21,8 +21,5 @@
     "multi-agent"
   ],
   "mcpServers": "./claude-mcp.json",
-  "hooks": "./hooks/claude.json",
-  "network": {
-    "hosts": []
-  }
+  "hooks": "./hooks/claude.json"
 }
