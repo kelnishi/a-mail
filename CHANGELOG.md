@@ -9,6 +9,7 @@ All notable changes to **a-mail** are documented in this file.
 - The skill moved from the repository root to `skills/a-mail/`: `SKILL.md` to `skills/a-mail/SKILL.md`, and `references/` to `skills/a-mail/references/`. `npx skills add kelnishi/a-mail` installs only that folder. With `SKILL.md` at the root, the skills CLI took the root as the skill and copied the whole repository, about 3 MB of CLI, tests and docs, into each app's skills folder.
 - The wheel ships the skill as `amail/skills/a-mail/`, the same path as in a checkout and in the plugin. The skill's text and what `amail setup` places in `~/.a-mail/share/` are unchanged.
 - A checkout install links `~/.a-mail/share/SKILL.md` and its references into the checkout, so after pulling this version run `./install.sh` once more to point them at `skills/a-mail/`.
+- A package install upgraded with `uv tool upgrade` or `pipx upgrade` directly, rather than `amail update`, keeps links to the old `amail/SKILL.md`; run `amail setup` once. `amail update` reruns setup itself.
 
 ## [0.14.2] - 2026-12-06
 
