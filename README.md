@@ -207,11 +207,12 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 
 ### Installation Details
 
-`amail setup` does the installing; `./install.sh` finds Python 3.9 or newer and runs it from the checkout with the same options. Apart from the MCP entries on Windows ([below](#installing-on-windows)), nothing setup writes outside the a-mail home points into the checkout or the installed package, so moving the checkout or upgrading a-mail leaves every harness working:
+`amail setup` does the installing; `./install.sh` finds Python 3.9 or newer and runs it from the checkout with the same options. Harnesses reach a-mail only through `~/.a-mail/` (apart from the MCP entries on Windows, [below](#installing-on-windows)), so an upgrade leaves every harness working:
 
-- `~/.a-mail/bin/amail` is a launcher that runs the CLI with the Python that ran setup. A Homebrew path is written as its `opt` link, which survives upgrades.
+- `~/.a-mail/bin/amail` is a launcher. For a package it runs the package's own `amail` command (a Homebrew path through its `opt` link), which keeps working when the package's environment moves to a newer Python; for a checkout it runs `bin/amail` with the Python that ran setup.
 - Hooks and MCP entries run that launcher.
-- `SKILL.md` is copied to `~/.a-mail/share/SKILL.md`, and each harness's skill links to the copy. The notifier is copied to `~/.a-mail/bin/amail-notify.sh`.
+- Each harness's skill links to `~/.a-mail/share/SKILL.md`, and the notifier runs from `~/.a-mail/bin/amail-notify.sh`. For a package both are copies, which setup refreshes. For a checkout both are links into it (copies on Windows), so `git pull` updates the skill and notifier with the CLI.
+- A checkout install runs from the checkout: after moving or deleting it, run `./install.sh` from its new place (or install a package).
 - `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv` or `brew`) and the options given. `amail setup --from-record` repeats those options without asking, which is how to refresh the launcher and the skill copy after updating a-mail.
 
 A second run of `amail setup` changes nothing and reports each step as `[ok]`.
@@ -270,7 +271,7 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 amail uninstall         # the same, from the CLI
 ```
 
-Uninstalling unloads and removes the macOS LaunchAgent, removes the harness skill links (and the custom `--harness-dir` links the setup record names), and strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, `~/.claude.json`, Codex's `config.toml` and T3 Code's `settings.json`, preserving file permissions. It removes `~/.a-mail/share/SKILL.md` and the setup record, and keeps your `~/.a-mail/` mail and `config.json`. Pass `--purge` to also delete `~/.a-mail/`.
+Uninstalling unloads and removes the macOS LaunchAgent, removes the harness skill links (and the custom `--harness-dir` links the setup record names), and strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, `~/.claude.json`, Codex's `config.toml` and T3 Code's `settings.json`, preserving file permissions. In `~/.a-mail/` it removes the launcher (`bin/amail`, and `bin/amail.cmd` on Windows), the notifier, `share/SKILL.md` and the setup record, after which `~/.a-mail/bin/amail` is gone; your mail and `config.json` stay. Pass `--purge` to also delete `~/.a-mail/`; it refuses a folder without an `inbox/` beside `config.json` or `state/`, and when `~/.a-mail` is a link it removes only the link.
 
 ### Addressing & Routing
 

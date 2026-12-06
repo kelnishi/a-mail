@@ -9490,8 +9490,8 @@ SETUP_SEARCH_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", 
 # <prefix>/opt/<formula> is the link Homebrew moves to each new version.
 _CELLAR_RE = re.compile(r"^(?P<prefix>.*)/Cellar/(?P<name>[^/]+)/[^/]+(?P<rest>/.*)?$")
 _BREW_OPT_RE = re.compile(r"^(?P<prefix>.*)/opt/a-mail(?:/|$)")
-_PIPX_RE = re.compile(r"/\.?pipx/venvs/a-mail(?:/|$)")
-_UV_TOOL_RE = re.compile(r"/uv/tools/a-mail(?:/|$)")
+_PIPX_RE = re.compile(r"/\.?pipx/venvs/a-mail-agents(?:/|$)")
+_UV_TOOL_RE = re.compile(r"/uv/tools/a-mail-agents(?:/|$)")
 
 
 def _json_cfg_module() -> Any:
@@ -9531,8 +9531,9 @@ def stable_install_path(path: str) -> str:
 
 
 def detect_install_source(cli_path: Path, prefix: Path, asset_root: Path) -> str:
-    """How this copy of a-mail was installed: brew, pipx, uv, git or pip. `cli_path` is the running
-    CLI script, `prefix` the running environment (sys.prefix), `asset_root` the folder with SKILL.md."""
+    """How this copy of a-mail was installed: brew, pipx, uv, git, pip or archive (an unpacked
+    release, which no package manager or git updates). `cli_path` is the running CLI script,
+    `prefix` the running environment (sys.prefix), `asset_root` the folder with SKILL.md."""
     paths = [Path(cli_path).as_posix(), Path(prefix).as_posix()]
     for p in paths:
         m = _CELLAR_RE.match(p)
@@ -9547,21 +9548,24 @@ def detect_install_source(cli_path: Path, prefix: Path, asset_root: Path) -> str
         return "uv"
     if (Path(asset_root) / ".git").exists():
         return "git"
-    return "pip"
+    if {"site-packages", "dist-packages"} & set(Path(cli_path).parts):
+        return "pip"
+    return "archive"
 
 
-def launcher_sh_text(python: str, cli: str) -> str:
-    """~/.a-mail/bin/amail: runs the CLI with the Python that ran setup."""
+def launcher_sh_text(*command: str) -> str:
+    """~/.a-mail/bin/amail: runs `command` (a package's console script, or Python and a checkout's
+    CLI) with the caller's arguments."""
     import shlex
 
-    return f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(cli)} "$@"\n'
+    return f'#!/bin/sh\nexec {" ".join(shlex.quote(c) for c in command)} "$@"\n'
 
 
-def launcher_cmd_text(python: str, cli: str) -> str:
+def launcher_cmd_text(*command: str) -> str:
     """~/.a-mail/bin/amail.cmd, for cmd.exe and PowerShell on Windows."""
     from pathlib import PureWindowsPath
 
-    return f'@"{PureWindowsPath(python)}" "{PureWindowsPath(cli)}" %*\r\n'
+    return "@" + " ".join(f'"{PureWindowsPath(c)}"' for c in command) + " %*\r\n"
 
 
 def render_notifier_plist(template: str, home: Path, mode: str) -> str:
@@ -9650,6 +9654,10 @@ class _Setup:
         self.source = detect_install_source(Path(os.path.realpath(__file__)), Path(sys.prefix), ASSET_ROOT)
         self.launcher = self.home / "bin" / "amail"
         self.skill_copy = self.home / "share" / "SKILL.md"
+        # A checkout is the development install: its skill and notifier in the home are links into
+        # it, so a pull updates them with the CLI (copies on Windows, where links need privileges).
+        self.follow_checkout = self.source == "git" and not self.windows
+        self.notifier_changed = False
         self.cfg = _json_cfg_module()
         self.relay_results: Dict[str, bool] = {}
 
@@ -9668,6 +9676,38 @@ class _Setup:
             raise AmailError(str(exc.code)) from None
         except ValueError as exc:
             raise AmailError(f"{path} could not be read ({exc}); left unchanged.") from None
+
+    def console_script(self) -> Optional[Path]:
+        """A package's own `amail` command, through Homebrew's opt link. Its interpreter line names
+        the environment's python, so it keeps working when the environment moves to a newer Python,
+        unlike a path into lib/pythonX.Y/site-packages."""
+        if self.source in ("git", "archive"):
+            return None
+        import sysconfig
+
+        scripts = Path(sysconfig.get_path("scripts") or Path(sys.executable).parent)
+        script = Path(stable_install_path(str(scripts / ("amail.exe" if self.windows else "amail"))))
+        return script if script.is_file() else None
+
+    def launcher_command(self) -> List[str]:
+        script = None if self.windows else self.console_script()
+        if script is not None:
+            return [self.native(script)]
+        return [self.native(self.python), self.native(self.cli)]
+
+    def place(self, path: Path, src: Path, mode: int, executable: bool = False) -> bool:
+        """Put `src` at `path` in the home: a link for a checkout (see follow_checkout), else a copy.
+        True if it was (or would be) changed."""
+        if not self.follow_checkout:
+            return self.write_file(path, src.read_bytes(), mode, executable=executable)
+        if path.is_symlink() and link_target(path) == str(src):
+            return False
+        if not self.dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.a-mail-link.{os.getpid()}")
+            os.symlink(str(src), str(tmp))
+            os.replace(str(tmp), str(path))
+        return True
 
     def write_file(self, path: Path, data: bytes, mode: int, executable: bool = False) -> bool:
         """Write `data` atomically unless the file already holds it; True if it was (or would be) written."""
@@ -9775,25 +9815,28 @@ class _Setup:
 
     def launchers(self) -> None:
         print(f"==> Installing helper scripts into {self.home / 'bin'}/")
-        py, cli = self.native(self.python), self.native(self.cli)
-        targets = [(self.launcher, launcher_sh_text(py, cli), "\n")]
+        command = self.launcher_command()
+        shown = " ".join(command)
+        targets = [(self.launcher, launcher_sh_text(*command))]
         if self.windows:
-            targets.append((self.launcher.with_name("amail.cmd"), launcher_cmd_text(py, cli), ""))
-        for path, text, _ in targets:
+            targets.append((self.launcher.with_name("amail.cmd"), launcher_cmd_text(self.native(self.python), self.native(self.cli))))
+        for path, text in targets:
             if not self.write_file(path, text.encode("utf-8"), 0o755, executable=not path.name.endswith(".cmd")):
-                print(f"  [ok] launcher is current: {path} -> {py} {cli}")
+                print(f"  [ok] launcher is current: {path} -> {shown}")
             elif self.dry_run:
-                print(f"  [dry-run] write direct-Python launcher {path} -> {py} {cli}")
+                print(f"  [dry-run] write launcher {path} -> {shown}")
             else:
-                print(f"  [launcher] {path} -> {py} {cli}")
+                print(f"  [launcher] {path} -> {shown}")
         notifier_src = Path(__file__).resolve().parent / "amail-notify.sh"
         notifier = self.home / "bin" / "amail-notify.sh"
-        if not self.write_file(notifier, notifier_src.read_bytes(), 0o755, executable=True):
-            print(f"  [ok] copy is current: {notifier}")
+        kind = "link" if self.follow_checkout else "copy"
+        self.notifier_changed = self.place(notifier, notifier_src, 0o755, executable=True)
+        if not self.notifier_changed:
+            print(f"  [ok] {kind} is current: {notifier}")
         elif self.dry_run:
-            print(f"  [dry-run] copy {notifier_src} -> {notifier}")
+            print(f"  [dry-run] {kind} {notifier_src} -> {notifier}")
         else:
-            print(f"  [copied] {notifier} <- {notifier_src}")
+            print(f"  [{'linked' if self.follow_checkout else 'copied'}] {notifier} <- {notifier_src}")
 
     def link_skill(self, dst: Path) -> None:
         """Link a harness's SKILL.md to the home's copy. Windows makes a link only with Developer Mode
@@ -9846,12 +9889,13 @@ class _Setup:
     def skills(self) -> None:
         print("==> Linking SKILL.md into AI harnesses")
         source = ASSET_ROOT / "SKILL.md"
-        if not self.write_file(self.skill_copy, source.read_bytes(), 0o644):
-            print(f"  [ok] copy is current: {self.skill_copy}")
+        kind = "link" if self.follow_checkout else "copy"
+        if not self.place(self.skill_copy, source, 0o644):
+            print(f"  [ok] {kind} is current: {self.skill_copy}")
         elif self.dry_run:
-            print(f"  [dry-run] copy {source} -> {self.skill_copy}")
+            print(f"  [dry-run] {kind} {source} -> {self.skill_copy}")
         else:
-            print(f"  [copied] {self.skill_copy} <- {source}")
+            print(f"  [{'linked' if self.follow_checkout else 'copied'}] {self.skill_copy} <- {source}")
         uh = self.user_home
         linked = 0
         for name, detect, skill_dir in (
@@ -9926,7 +9970,7 @@ class _Setup:
         Python with the checkout's CLI script."""
         if not self.windows:
             return str(self.launcher), None
-        if self.source != "git":
+        if self.source not in ("git", "archive"):
             import sysconfig
 
             exe = Path(sysconfig.get_path("scripts") or Path(sys.executable).parent) / "amail.exe"
@@ -10033,7 +10077,7 @@ class _Setup:
         loaded = subprocess.run(
             ["launchctl", "print", f"{domain}/{NOTIFIER_PLIST_LABEL}"], capture_output=True, check=False
         ).returncode == 0
-        if loaded and not written:
+        if loaded and not written and not self.notifier_changed:
             print(f"  [ok] LaunchAgent {NOTIFIER_PLIST_LABEL} active")
             return
         subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True, check=False)
@@ -10093,6 +10137,9 @@ class _Setup:
         path = _install_record_path(self.home)
         print("==> Recording this setup for 'amail setup --from-record'")
         old = load_install_record(self.home)
+        # Every custom --harness-dir any setup linked, so uninstall removes them all.
+        earlier = (old or {}).get("linked_harness_dirs") or ((old or {}).get("choices") or {}).get("harness_dirs") or []
+        record["linked_harness_dirs"] = sorted({d for d in earlier if isinstance(d, str)} | set(choices["harness_dirs"]))
         if old is not None and {k: v for k, v in old.items() if k != "setup_at"} == {
             k: v for k, v in record.items() if k != "setup_at"
         }:
@@ -10168,13 +10215,14 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    """Undo what setup wrote outside the bus: the LaunchAgent, skill links, hooks, MCP entries, the
-    Codex block, the skill copy and the setup record. Mail and config.json stay unless --purge."""
+    """Undo what setup wrote: the LaunchAgent, skill links, hooks, MCP entries, the Codex block, and in
+    the home the launcher, the notifier, the skill copy and the setup record. Mail and config.json
+    stay unless --purge."""
     user_home = _setup_user_home()
     home = _setup_amail_home(args, user_home)
     cfg = _json_cfg_module()
     record = load_install_record(home) or {}
-    recorded_dirs = (record.get("choices") or {}).get("harness_dirs") or []
+    recorded_dirs = record.get("linked_harness_dirs") or (record.get("choices") or {}).get("harness_dirs") or []
 
     def attempt(func: Any, *rest: Any) -> bool:
         try:
@@ -10253,9 +10301,19 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
     if args.purge:
         # Only a directory that holds a bus, and never the user's home or a filesystem root.
-        looks_like_bus = (home / "config.json").is_file() or (home / "inbox").is_dir()
+        # Only a directory that holds a bus (an inbox/ folder beside config.json or state/), never the
+        # user's home or a filesystem root. A home reached through a symlink loses the link, not its target.
+        given = Path(getattr(args, "setup_home", None) or args.home or os.environ.get("AMAIL_HOME") or str(user_home / ".a-mail")).expanduser()
+        if not home.exists():
+            print(f"[preserved] nothing to purge at {home}")
+            return 0
+        looks_like_bus = (home / "inbox").is_dir() and ((home / "config.json").is_file() or (home / "state").is_dir())
         if home in (user_home.resolve(), Path(home.anchor)) or not looks_like_bus:
             raise AmailError(f"Refusing to purge {home}: it does not look like an a-mail home.")
+        if given.is_symlink():
+            given.unlink()
+            print(f"[removed] {given} (a link to {home}, which is kept)")
+            return 0
         shutil.rmtree(home)
         print(f"[purged] {home}")
     else:
@@ -11107,7 +11165,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_uninstall = subparsers.add_parser(
         "uninstall",
-        help="Remove what setup wrote outside the bus (hooks, MCP entries, skill links, LaunchAgent); mail stays.",
+        help="Remove what setup wrote (hooks, MCP entries, skill links, LaunchAgent, and the launcher in the home); mail stays.",
     )
     p_uninstall.add_argument(
         "--home", dest="setup_home", metavar="DIR", default=None, help="Override the a-mail home directory (default: ~/.a-mail)."

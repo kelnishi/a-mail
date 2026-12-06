@@ -5,6 +5,7 @@ HOME and a-mail home; none touches the real ones."""
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -55,7 +56,7 @@ class InstallSourceTests(unittest.TestCase):
         )
 
     def test_brew_opt_path_needs_a_cellar_beside_it(self) -> None:
-        cli = self.root / "opt" / "a-mail" / "libexec" / "amail" / "cli.py"
+        cli = self.root / "opt" / "a-mail" / "libexec" / "lib" / "python3.12" / "site-packages" / "amail" / "cli.py"
         self.assertEqual(self.detect(cli, self.root / "venv"), "pip")
         (self.root / "Cellar").mkdir()
         self.assertEqual(self.detect(cli, self.root / "venv"), "brew")
@@ -65,26 +66,28 @@ class InstallSourceTests(unittest.TestCase):
             self.assertEqual(amail.stable_install_path(path), path)
 
     def test_pipx(self) -> None:
-        prefix = self.root / "venvs" / "a-mail"
+        prefix = self.root / "venvs" / "a-mail-agents"
         prefix.mkdir(parents=True)
-        cli = prefix / "lib" / "amail" / "cli.py"
+        cli = prefix / "lib" / "python3.12" / "site-packages" / "amail" / "cli.py"
         self.assertEqual(self.detect(cli, prefix), "pip")
         (prefix / "pipx_metadata.json").write_text("{}", encoding="utf-8")
         self.assertEqual(self.detect(cli, prefix), "pipx")
-        default = Path("/home/u/.local/share/pipx/venvs/a-mail")
+        default = Path("/home/u/.local/share/pipx/venvs/a-mail-agents")
         self.assertEqual(self.detect(default / "lib" / "amail" / "cli.py", default), "pipx")
 
     def test_uv_tool(self) -> None:
-        prefix = self.root / "tools" / "a-mail"
+        prefix = self.root / "tools" / "a-mail-agents"
         prefix.mkdir(parents=True)
         (prefix / "uv-receipt.toml").write_text("", encoding="utf-8")
         self.assertEqual(self.detect(prefix / "lib" / "amail" / "cli.py", prefix), "uv")
-        default = Path("/home/u/.local/share/uv/tools/a-mail")
+        default = Path("/home/u/.local/share/uv/tools/a-mail-agents")
         self.assertEqual(self.detect(default / "lib" / "amail" / "cli.py", default), "uv")
 
-    def test_git_checkout_and_plain_pip(self) -> None:
+    def test_git_checkout_archive_and_plain_pip(self) -> None:
         cli = self.assets / "bin" / "amail"
-        self.assertEqual(self.detect(cli, self.root / "python"), "pip")
+        self.assertEqual(self.detect(cli, self.root / "python"), "archive")  # an unpacked release
+        site = self.root / "python" / "lib" / "python3.12" / "site-packages" / "amail" / "cli.py"
+        self.assertEqual(self.detect(site, self.root / "python"), "pip")
         (self.assets / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")  # a worktree's .git is a file
         self.assertEqual(self.detect(cli, self.root / "python"), "git")
 
@@ -193,8 +196,12 @@ class SetupRunTests(unittest.TestCase):
         for link in self.skill_links():
             self.assert_links_to_copy(link)
         notifier = self.home / "bin" / "amail-notify.sh"
-        self.assertFalse(notifier.is_symlink())
         self.assertEqual(notifier.read_bytes(), (REPO_ROOT / "bin" / "amail-notify.sh").read_bytes())
+        # This run is from a checkout: outside Windows, the home's skill and notifier are links into
+        # it, so a pull updates them with the CLI.
+        if os.name != "nt":
+            self.assertEqual(Path(os.readlink(copy)), REPO_ROOT / "SKILL.md")
+            self.assertEqual(Path(os.readlink(notifier)), (REPO_ROOT / "bin" / "amail-notify.sh").resolve())
 
         cli = os.path.realpath(AMAIL_BIN)
         python = amail.stable_install_path(sys.executable)
@@ -221,7 +228,7 @@ class SetupRunTests(unittest.TestCase):
             for path, entry in self.snapshot().items():
                 if entry[0] == "file" and not path.startswith(str(self.home)):
                     self.assertNotIn(str(REPO_ROOT).encode(), entry[1], f"{path} names the checkout")
-                if entry[0] == "link":
+                if entry[0] == "link" and not path.startswith(str(self.home)):
                     self.assertNotIn(str(REPO_ROOT), entry[1], f"{path} links into the checkout")
 
     def test_second_run_reports_ok_and_changes_nothing(self) -> None:
@@ -311,6 +318,43 @@ class SetupRunTests(unittest.TestCase):
         proc = self.amail("uninstall", "--home", str(stranger), "--purge", ok=False)
         self.assertEqual(proc.returncode, 1)
         self.assertTrue((stranger / "keep").is_dir())
+
+    def test_purge_refuses_a_project_that_only_has_a_config_json(self) -> None:
+        project = self.root / "proj"
+        (project / "src").mkdir(parents=True)
+        (project / "config.json").write_text("{}", encoding="utf-8")
+        proc = self.amail("uninstall", "--home", str(project), "--purge", ok=False)
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue((project / "src").is_dir())
+
+    def test_purge_of_a_missing_home_succeeds(self) -> None:
+        proc = self.amail("uninstall", "--home", str(self.root / "gone"), "--purge")
+        self.assertIn("nothing to purge", proc.stdout)
+
+    def test_uninstall_removes_every_custom_harness_dir_ever_linked(self) -> None:
+        first, second = self.root / "first", self.root / "second"
+        self.setup("--harness-dir", str(first))
+        self.setup("--harness-dir", str(second))
+        self.assertTrue((first / "SKILL.md").is_symlink() or (first / "SKILL.md").is_file())
+        self.amail("uninstall", "--home", str(self.home))
+        self.assertFalse((first / "SKILL.md").exists() or (first / "SKILL.md").is_symlink())
+        self.assertFalse((second / "SKILL.md").exists() or (second / "SKILL.md").is_symlink())
+
+    @unittest.skipIf(os.name == "nt", "the console-script launcher is for POSIX shells")
+    def test_a_package_launcher_runs_the_console_script(self) -> None:
+        # A path into lib/pythonX.Y/site-packages breaks when the environment moves to a newer Python;
+        # the console script's interpreter line follows the environment.
+        scripts = self.root / "venv" / "bin"
+        scripts.mkdir(parents=True)
+        (scripts / "amail").write_text("#!/bin/sh\n", encoding="utf-8")
+        args = argparse.Namespace(dry_run=True, home=str(self.home), setup_home=None)
+        with mock.patch.dict(os.environ, {"HOME": str(self.user_home)}):
+            run = amail._Setup(args, dict(amail.SETUP_CHOICE_DEFAULTS), False)
+        run.source = "pipx"
+        with mock.patch("sysconfig.get_path", return_value=str(scripts)):
+            self.assertEqual(run.launcher_command(), [str(scripts / "amail")])
+        run.source = "git"
+        self.assertEqual(run.launcher_command(), [run.native(run.python), run.native(run.cli)])
 
 
 if __name__ == "__main__":
