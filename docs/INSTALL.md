@@ -18,7 +18,7 @@ What `amail setup` changes on your machine, and how to update or remove a-mail. 
 - Hooks and MCP entries run that launcher.
 - Each harness's skill links to `~/.a-mail/share/SKILL.md`, and the notifier runs from `~/.a-mail/bin/amail-notify.sh`. For a package both are copies, which setup refreshes. For a checkout both are links into it (copies on Windows), so `git pull` updates the skill and notifier with the CLI.
 - A checkout install runs from the checkout: after moving or deleting it, run `./install.sh` from its new place (or install a package).
-- `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv`, `brew`, or `archive` for an unpacked release) and the options given. `amail setup --from-record` repeats those options without asking; `amail update` runs it after each upgrade.
+- `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv`, `brew`, `archive` for an unpacked release, or `plugin` for a coding app's plugin, whose copy writes the record itself since no setup runs) and the options given. `amail setup --from-record` repeats those options without asking; `amail update` runs it after each upgrade.
 
 A second run of `amail setup` changes nothing and reports each step as `[ok]`.
 

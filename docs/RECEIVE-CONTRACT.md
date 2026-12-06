@@ -70,12 +70,24 @@ Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models trav
 
 Before writing, `receive` searches the bus (`inbox/`, `outbox/`, `processing/`, `archive/`) by **exact frontmatter `id` only** (never matching `thread_name` or filename). If one or more copies with that `id` exist, `receive` writes nothing and exits `0` with `"duplicate": true`. With `--via`, the existing copy must carry the same provenance: an `id` already taken by a local message or by another transport's message exits `1`, because it is a different message rather than a retry. `receive` records provenance before it writes the message, so a retry after a failed write finds it.
 
+## Finding the program to start
+
+A transport starts a-mail from what the bus records, never from a path of its own choosing, so it follows `amail update` and plugin updates without being reconfigured:
+
+| Install | What to start |
+| :--- | :--- |
+| Set up with `amail setup` (package or checkout), macOS and Linux | `~/.a-mail/bin/amail`, the launcher |
+| Any install, any platform | the `python` and `cli` pair in `~/.a-mail/state/install.json`: `<python> <cli> <args>` |
+| A coding app's plugin only (`"source": "plugin"`, `"launcher": null`) | the same pair; the plugin's copy writes the record on each run and refreshes it when the plugin's folder changes |
+
+A send to another node reports `"waiting_for_transport": true`, with a `notice` saying so, when no transport holds the outbox lease.
+
 ## Calling `receive` from a program on Windows
 
-`amail` is installed as a `sh` script with an `amail.cmd` shim, and a program cannot start either with an argument list (Node refuses to spawn a `.cmd` without a shell, and a shell would parse the arguments). Start Python with the script instead:
+`amail` is installed as a `sh` script with an `amail.cmd` shim, and a program cannot start either with an argument list (Node refuses to spawn a `.cmd` without a shell, and a shell would parse the arguments). Start the recorded Python with the recorded CLI instead (both from `state/install.json`, above):
 
 ```text
-python <path-to-checkout>\bin\amail receive --file - --via gateway:<peer> --json
+<python> <cli> receive --file - --via gateway:<peer> --json
 ```
 
 `receive` reads stdin as bytes, so the stored message matches what was sent under any code page. Set `PYTHONUTF8=1` for the child anyway, so its own output and errors are UTF-8.

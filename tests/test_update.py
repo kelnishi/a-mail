@@ -75,6 +75,10 @@ class PlanTests(unittest.TestCase):
             plan = amail.update_plan({"source": "pip", "python": "/usr/bin/python3"}, in_venv=False)
         self.assertIn("own environment", plan["refusal"])
 
+    def test_a_plugin_install_is_refused(self) -> None:
+        plan = amail.update_plan({"source": "plugin", "asset_root": "/plugins/a-mail"})
+        self.assertIn("plugin manager", plan["refusal"])
+
     def test_a_missing_tool_is_refused(self) -> None:
         with mock.patch.object(amail.shutil, "which", return_value=None):
             plan = amail.update_plan({"source": "pipx"})

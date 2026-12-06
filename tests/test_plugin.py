@@ -90,5 +90,82 @@ class PluginBundleTests(unittest.TestCase):
             self.assertGreater(len(replies[1]["result"]["tools"]), 10)
 
 
+class PluginTransportTests(unittest.TestCase):
+    """A plugin-only install has no `amail setup`, so the plugin records itself in state/install.json
+    for a transport to start, and a send to another node says when no transport is running."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.env = dict(os.environ, AMAIL_HOME=str(self.home), HOME=self.tmp.name, PYTHONUTF8="1",
+                        PYTHONDONTWRITEBYTECODE="1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_amail(self, *args: str, program=None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            (program or [sys.executable, str(PLUGIN / "lib" / "amail")]) + list(args),
+            capture_output=True, text=True, encoding="utf-8", env=self.env, timeout=60,
+        )
+
+    def send_remote(self) -> dict:
+        proc = self.run_amail("send", "--from", "claude/p", "--to", "claude/p@beta", "--subject", "x",
+                              "--body", "hi", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def record(self) -> dict:
+        return json.loads((self.home / "state" / "install.json").read_text(encoding="utf-8"))
+
+    def test_a_first_send_records_the_plugin_for_a_transport(self) -> None:
+        self.send_remote()
+        record = self.record()
+        self.assertEqual(record["source"], "plugin")
+        self.assertEqual(Path(record["cli"]), (PLUGIN / "lib" / "amail").resolve())
+        self.assertTrue(Path(record["python"]).is_absolute())
+        # A transport starts a-mail from the record alone and takes the outbox lease.
+        proc = self.run_amail("transport", "take", "--name", "izakaya", "--json",
+                              program=[record["python"], record["cli"]])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["granted"])
+
+    def test_a_send_says_when_no_transport_holds_the_lease(self) -> None:
+        result = self.send_remote()
+        self.assertTrue(result["waiting_for_transport"])
+        self.assertIn("outbox/beta/", result["notice"])
+        self.run_amail("transport", "take", "--name", "izakaya")
+        result = self.send_remote()
+        self.assertNotIn("waiting_for_transport", result)
+        self.assertNotIn("notice", result)
+
+    def test_a_setup_record_is_left_alone(self) -> None:
+        (self.home / "state").mkdir(parents=True)
+        setup_record = {"source": "uv", "python": "/x/python", "cli": "/x/cli.py", "version": "0.13.5"}
+        (self.home / "state" / "install.json").write_text(json.dumps(setup_record), encoding="utf-8")
+        self.send_remote()
+        self.assertEqual(self.record(), setup_record)
+
+    def test_an_unchanged_record_is_not_rewritten(self) -> None:
+        self.send_remote()
+        first = (self.home / "state" / "install.json").read_text(encoding="utf-8")
+        self.run_amail("list")
+        self.assertEqual((self.home / "state" / "install.json").read_text(encoding="utf-8"), first)
+
+    def test_a_stale_plugin_path_is_refreshed(self) -> None:
+        (self.home / "state").mkdir(parents=True)
+        old = {"source": "plugin", "python": "/gone/python", "cli": "/plugins/a-mail/0.13.0/lib/amail",
+               "version": "0.13.0", "launcher": None}
+        (self.home / "state" / "install.json").write_text(json.dumps(old), encoding="utf-8")
+        self.run_amail("list")
+        self.assertEqual(Path(self.record()["cli"]), (PLUGIN / "lib" / "amail").resolve())
+
+    def test_update_sends_the_user_to_the_plugin_manager(self) -> None:
+        self.send_remote()
+        proc = self.run_amail("update", "--dry-run")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("plugin manager", proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
