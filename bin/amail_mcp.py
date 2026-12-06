@@ -630,6 +630,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "annotations": {
             "title": "Wait for a reply",
             "readOnlyHint": True,
+            "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
         },
@@ -649,7 +650,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
             },
         },
-        "annotations": {"title": "What am I waiting on", "readOnlyHint": True, "openWorldHint": False},
+        "annotations": {
+            "title": "What am I waiting on",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
     },
     {
         "name": "amail_tickets",
@@ -669,7 +676,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "node": {"type": "string", "description": "Optional node: ask that node, through transport.ticket_lookup, which tickets this session may spend there."},
             },
         },
-        "annotations": {"title": "List tickets I may spend", "readOnlyHint": True, "openWorldHint": True},
+        "annotations": {
+            "title": "List tickets I may spend",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
     },
     {
         "name": "amail_endorse",
@@ -897,7 +910,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 # MCP tool annotations (hints for clients such as T3 Code, Claude Code, and Codex that decide
 # when to ask before a call). They describe the tool, not a security boundary.
 TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
-    "amail_whoami": {"title": "Who am I", "readOnlyHint": True, "openWorldHint": False},
+    "amail_whoami": {
+        "title": "Who am I",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
     "amail_check": {
         # Reading the inbox also acknowledges undeliverable notices addressed to this session.
         "title": "Check inbox",
@@ -906,8 +925,20 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": True,
         "openWorldHint": False,
     },
-    "amail_list": {"title": "List mail", "readOnlyHint": True, "openWorldHint": False},
-    "amail_read": {"title": "Read a message", "readOnlyHint": True, "openWorldHint": False},
+    "amail_list": {
+        "title": "List mail",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "amail_read": {
+        "title": "Read a message",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
     "amail_send": {
         # With invoke=true it can start a local agent CLI, which may edit files if read_only=false.
         "title": "Send a-mail",
@@ -958,8 +989,20 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "idempotentHint": False,
         "openWorldHint": False,
     },
-    "amail_agents": {"title": "List agents", "readOnlyHint": True, "openWorldHint": False},
-    "amail_relays": {"title": "List relays", "readOnlyHint": True, "openWorldHint": False},
+    "amail_agents": {
+        "title": "List agents",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "amail_relays": {
+        "title": "List relays",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
     "amail_post": {
         "title": "Post relay mail",
         "readOnlyHint": False,

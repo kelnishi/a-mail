@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.12.2] - 2026-12-05
+
+### Fixed
+
+- Every MCP tool declares all four annotation hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) as booleans. The read-only tools declared only `readOnlyHint` and `openWorldHint`, and `amail_wait` lacked `destructiveHint`; directories such as OpenAI's reject a tool with any hint missing.
+
 ## [0.12.1] - 2026-12-05
 
 ### Fixed
