@@ -60,6 +60,8 @@ You need **Python 3.9+** on macOS, Linux, or Windows.
    amail setup
    ```
 
+   For an app that `amail setup` doesn't configure but that reads `SKILL.md` skills, `npx skills add kelnishi/a-mail` installs the skill alone. The skill runs the `amail` CLI, so install a-mail with a package manager above first.
+
    Restart your AI apps afterwards so they load the skill and the server. A clone of this repository is the development install: run `./install.sh` from it ([docs/INSTALL.md](https://github.com/kelnishi/a-mail/blob/main/docs/INSTALL.md) covers Windows and every option).
 
 2. **Send.** In one app, ask another agent for something:
