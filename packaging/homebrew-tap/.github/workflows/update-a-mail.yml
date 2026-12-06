@@ -1,8 +1,11 @@
 name: Update a-mail
 
-# a-mail publishes to PyPI; this tap follows it. Once a day, or when run by hand, the formula is
-# pointed at the newest sdist, installed, tested and audited, and committed only if all three pass.
-# It writes to this repository with its own GITHUB_TOKEN, so no credential is stored anywhere.
+# a-mail publishes to PyPI; this tap follows it. Once a day, or when run by hand, a Linux job asks
+# PyPI for the newest sdist. Only when that differs from the formula does a macOS job point the
+# formula at it, install, test and audit it, and commit only if all three pass. macOS runners cost
+# ten times Linux minutes outside public repositories, so the daily check stays on Linux and macOS
+# runs once per release. It writes to this repository with its own GITHUB_TOKEN, so no credential is
+# stored anywhere.
 
 on:
   schedule:
@@ -17,7 +20,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.formula.outputs.changed }}
+      version: ${{ steps.formula.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare the formula with the newest sdist
+        id: formula
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb
+
   update:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
