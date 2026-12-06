@@ -272,6 +272,8 @@ class SetupRunTests(unittest.TestCase):
             self.assertFalse(link.exists() or link.is_symlink(), link)
         self.assertFalse((self.home / "share" / "SKILL.md").exists())
         self.assertFalse((self.home / "state" / "install.json").exists())
+        for name in ("amail", "amail.cmd", "amail-notify.sh"):
+            self.assertFalse((self.home / "bin" / name).exists(), name)
         self.assertTrue((self.home / "config.json").is_file())
         self.assertEqual(len(list((self.home / "inbox" / "codex").glob("*.md"))), 1)
 

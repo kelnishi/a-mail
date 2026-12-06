@@ -60,7 +60,9 @@ def amail_argv() -> List[str]:
     for beside in (root / "bin" / "amail", root / "cli.py"):  # a checkout; the Python package
         if beside.is_file():
             return [sys.executable, str(beside)]
-    return [sys.executable, str(amail_home() / "bin" / "amail")]
+    # The launcher is a shell script (amail.cmd on Windows), so it runs as a program, not under Python.
+    launcher = amail_home() / "bin" / ("amail.cmd" if os.name == "nt" else "amail")
+    return [str(launcher)]
 
 
 def amail(*args: str, stdin: Optional[bytes] = None) -> subprocess.CompletedProcess:

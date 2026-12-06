@@ -10225,12 +10225,20 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         if attempt(func, *rest):
             print("[removed] " + message.format(*rest))
 
-    for path in (skill_copy, _install_record_path(home)):
-        if path.is_file():
+    # The launcher and the notifier copy are setup's own files. Once a package manager removes
+    # a-mail, a launcher left behind would point at a deleted environment.
+    bin_dir = home / "bin"
+    setup_files = (
+        skill_copy, _install_record_path(home),
+        bin_dir / "amail", bin_dir / "amail.cmd", bin_dir / "amail-notify.sh",
+    )
+    for path in setup_files:
+        if path.is_file() or path.is_symlink():
             path.unlink()
             print(f"[removed] {path}")
-    with contextlib.suppress(OSError):
-        (home / "share").rmdir()
+    for folder in (home / "share", bin_dir):
+        with contextlib.suppress(OSError):
+            folder.rmdir()  # only when empty
 
     if args.purge:
         # Only a directory that holds a bus, and never the user's home or a filesystem root.
