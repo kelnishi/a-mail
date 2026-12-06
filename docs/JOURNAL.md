@@ -10,14 +10,14 @@ A bus operation appends one record per event it causes: a claim appends `picked_
 
 | Event | Written by | State | Extra fields |
 | :--- | :--- | :--- | :--- |
-| `sent` | `send`, `reply`, a subagent's reply | `→ inbox` for a local recipient, `→ outbox` for another node | `delivery`, `target_node`, `in_reply_to`, `reply_to`, `rsvp`, `priority`, `ticket`, `requested_model` |
-| `delivered` | `receive`, `post` (a transport or relay) | `→ inbox` | `ticket`, `spend_code_bound`, `in_reply_to`, `rsvp` |
+| `sent` | `send`, `reply`, a subagent's reply | `→ inbox` for a local recipient, `→ outbox` for another node | `delivery`, `target_node`, `in_reply_to`, `reply_to`, `rsvp`, `priority`, `ticket`, `requested_model`, `attachments` |
+| `delivered` | `receive`, `post` (a transport or relay) | `→ inbox` | `ticket`, `spend_code_bound`, `in_reply_to`, `rsvp`, `attachments` |
 | `picked_up` | `move … processing`, `claim`, `invoke` | `inbox → processing` | `picked_up_by` (`move`, `claim`, `invoke`), `folder`, `endorsement` or `invocation` |
 | `claimed` | `claim` | `inbox → processing` | `endorsement`, `ticket`, `untagged`, `tickets_left`, `standing`, `recovered` |
 | `released` | `claim --release` | `processing → inbox` | `endorsement`, `reason`, `tickets_left` |
 | `archived` | `reply`, `close`, `reject`, `move … archive`, a transport's forward, a reply wait | `→ archive` | `folder`, `note`, `reason`, `reply_id`, `invocation` |
 | `retracted` | `retract` | `inbox → archive` or `outbox → archive` | `folder`, `reason`, `forced` |
-| `endorsement_minted` | `expect` / `endorse` | — | `endorsement`, `minter`, `spender`, `words`, `standing`, `tickets`, `max_requests`, `expires_at`, `requires_spend_code`, `stale_after_seconds`, `warn_before_seconds` |
+| `endorsement_minted` | `expect` / `endorse` | — | `endorsement`, `minter`, `spender`, `words`, `standing`, `tickets`, `max_requests`, `expires_at`, `requires_spend_code`, `accepts_attachments`, `stale_after_seconds`, `warn_before_seconds` |
 | `endorsement_extended` | `expect --extend` | — | the endorsement's terms with its new `expires_at` |
 | `endorsement_revoked` | `expect --revoke`, `--revoke-all`, and a successor session revoking what an ended one left behind | — | the endorsement's terms and `reason` |
 | `invoke_started` | `invoke`, `send --invoke` | — | `invocation`, `harness`, `runner`, `mode`, `model`, `read_only`, `no_reply` |
@@ -27,10 +27,13 @@ A bus operation appends one record per event it causes: a claim appends `picked_
 | `state_pruned` | `cleanup` | — | `table` (`origins.json`, `undeliverable.json`, `invocations`, `requests`, `posting`), `count`, `ids` |
 | `endorsement_pruned` | `cleanup` | — | the endorsement's terms, `ended` (`revoked`, `expired`, `spent`), `ended_at` |
 | `log_trimmed` | `cleanup` | — | `file`, `bytes_before`, `bytes_after` |
+| `attachments_pruned` | `cleanup` | — | `kind` (`attachments`, `staging`, `outbox_manifest`), `count`, `ids` |
 | `edited` | `monitor edit` | `inbox → inbox` | `fields` (`subject`, `body`), `folder`, `before_object` |
 | `deleted` | `monitor delete` | `inbox →`, `outbox →` or `archive →` | `folder`, `file`, `unreadable` |
 | `poked` | `monitor poke` | — | `poke`, `note` |
 | `poke_delivered` | the wait that takes a poke | — | `poke` |
+
+`attachments` lists each attached file or folder's `name`, `kind`, `bytes` and `sha256`, and a folder's `files`. The journal never holds an attachment's content: it keeps full message bodies, and copying every carried file into it would grow it without bound.
 
 `archived` carries the archive `status` as the bus writes it: `completed` (a reply or a close), `rejected`, `forwarded`, `undeliverable`. A reply's archive is `completed` with the reply's id in `reply_id`. A plain `move … archive` has no status. A retraction is recorded once, as `retracted` with status `retracted`. Unread mail that `cleanup --archive-inbox-older-than` archives is `rejected`, with `cleanup: true` in `extra`.
 

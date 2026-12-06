@@ -21,6 +21,7 @@ Cleanup deletes files, so it is a command for the bus's owner. It has no MCP too
 | Orphaned state | on | `state/` records for messages the bus does not hold | `--no-state` skips it |
 | Ended endorsements | on | Endorsements revoked, expired or spent more than 30 days ago | `--no-endorsements`; `--endorsement-days N` |
 | Logs | on | The start of any log over 1 MB, keeping its last quarter | `--no-logs`; `--log-max-kb N` |
+| Leftover attachments | on | Received attachments, staging and outbox manifests that no message needs | `--no-attachments` |
 | Stale inbox mail | off | Unread inbox mail older than N days, archived | `--archive-inbox-older-than N` |
 | Old archive months | off | `archive/<YYYY-MM>/` folders before a month, deleted | `--prune-archive-before YYYY-MM` |
 
@@ -45,6 +46,18 @@ An endorsement ends when it is revoked, expires, or has no tickets left. It stay
 ### Logs
 
 `state/notifier.log`, `state/notifier.err.log` and the worker logs under `state/invocations/` are trimmed in place to their last quarter once they pass the limit, so a process writing to one keeps writing. The log of a running subagent is not trimmed. `state/journal-errors.log` is never trimmed: each line is a gap that `amail journal status` and `verify` report.
+
+### Leftover attachments
+
+Attachments live outside the message files ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments)), so removing a message leaves its files behind.
+
+| Leftover | Removed when | Kept when |
+| :--- | :--- | :--- |
+| `attachments/<id>/` | Its message is gone | It is under an hour old: `receive` moves the files before it files the message |
+| `state/staging/<node>/<id>/` | It was opened more than `attachments.staging_hours` ago (24 by default); its reservation goes with it | — |
+| `outbox/<node>/<id>.manifest.<name>.jsonl` | Its message has left the outbox | It is under an hour old: `send` writes the manifest before the message |
+
+Before removing them, cleanup appends one `attachments_pruned` record per kind, with the count and the message ids.
 
 ### Stale inbox mail
 

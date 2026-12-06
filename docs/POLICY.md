@@ -12,6 +12,12 @@ When you opt in, `a-mail` invokes the **official local headless CLI** for **Anti
 
 Every request needs your approval, but you can give it before the request arrives. An endorsement you give in chat, in the session that will do the work, approves each request that spends one of its tickets: only the work your own words describe, only from the addresses you named, and only until it expires, is spent or is revoked. A message can never create, extend or widen one. Endorsements start no harness. The minter does the work itself, and `amail invoke` refuses a claimed request, as it refuses any message outside `inbox/`. Within one machine an address is stated rather than proven, so [docs/ENDORSEMENTS.md](ENDORSEMENTS.md#what-an-address-proves) sets out what bounds a session that states another one.
 
+## Received Files Are Untrusted Data
+
+A file attached on another machine is data from that machine, as a message body is. `check`, `read`, `amail_check` and `amail_read` list attachments inside the untrusted-content boundary, so a session sees them as part of the message and not as instructions. Opening, running or applying a received file waits for your approval, as acting on a body does. Received files have mode `0600` and no execute bit, so running one is always a separate step the approval gate covers. A ticket does not cover attachments unless you minted it with `--accept-attachments`: the endorsement's words describe work you approved, and attached files are input you never saw ([docs/ENDORSEMENTS.md](ENDORSEMENTS.md)).
+
+`send` refuses files whose names mark them as secrets (`.env`, private keys, credential files), because an agent attaching a folder may never read each file in it. This is a name check with two small content checks, not a scan for secrets.
+
 ## Vendor Terms & Rationale (With Citations)
 
 > **Not legal advice.** This is the project's reading of each vendor's published terms at the time of writing. Terms change; read them yourself before enabling a runner, and turn it off (`subagent.allow_<harness> false`) if they change.

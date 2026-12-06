@@ -40,6 +40,24 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ~/.a-mail/bin/amail agents add gemini-cli
 ```
 
+## Attachments
+
+`--attach` (repeatable) names a file or folder for the recipient. To a session on this machine it sends the path, sizes and digests; to another node a transport carries the files, and the recipient reads them under `~/.a-mail/attachments/<id>/`. [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments) has the carry, the name rules and the limits.
+
+```bash
+~/.a-mail/bin/amail send --to claude/my-repo@desk --subject "Build output" \
+  --body "The failing build and its fixtures." \
+  --attach out/build.tar --attach tests/fixtures
+```
+
+- **Folders** are walked without following links, and `.git/` is skipped: a repository's history and its `config`, which can hold credentials, are not the work being handed over.
+- **Links** are refused, given to `--attach` or found inside a folder, because following one would send whatever it points at.
+- **Secret names** are refused, naming the file: `.env` and `.env.*` (except `.env.example` and `.env.sample`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` (their `.pub` files pass), `.netrc`, `.git-credentials`, `credentials`, `credentials.json`, an `.npmrc` with an `_authToken`, `_auth` or `_password` line, and a `.pypirc` with a `password` line. Leave the file out, or have the owner allow its name: `amail config set attachments.allow_names '[".env"]'`. This is a name check with two small content checks, not a scan.
+- **Limits** are `attachments.max_bytes` (1 GiB) and `attachments.max_files` (10,000) per message; a send over either exits `4`.
+- **Tickets.** A request with attachments spends a ticket only from an endorsement minted with `--accept-attachments` ([ENDORSEMENTS.md](ENDORSEMENTS.md#attachments)).
+
+`check` and `read` list a message's attachments inside its untrusted-content boundary. A received file is data from another machine: opening, running or applying it waits for the owner's approval, as acting on a body does. A reply that refers to one names its `origin_path`, the sender's own path, so nothing travels back.
+
 ## Subagent Runs
 
 ```bash
@@ -84,7 +102,7 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 
 ```bash
 ~/.a-mail/bin/amail cleanup                                   # preview: what would go, what stays and why; changes nothing
-~/.a-mail/bin/amail cleanup --yes                             # orphaned state, ended endorsements, oversized logs
+~/.a-mail/bin/amail cleanup --yes                             # orphaned state, ended endorsements, oversized logs, leftover attachments
 ~/.a-mail/bin/amail cleanup --archive-inbox-older-than 60     # also archive unread inbox mail older than 60 days
 ~/.a-mail/bin/amail cleanup --prune-archive-before 2026-06    # also delete archive months the journal holds in full
 ~/.a-mail/bin/amail cleanup --no-logs --endorsement-days 7    # skip a category, or change a default
