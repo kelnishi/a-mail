@@ -183,7 +183,7 @@ def check_setup(amail: str, package_dir: Path, version: str) -> int:
         # `amail update` reads the record: a wheel in a plain virtual environment upgrades with that
         # environment's pip, then reruns setup from the record. --dry-run only prints both commands.
         planned = run([amail, "update", "--home", str(home), "--dry-run"], env).stdout
-        if record["source"] == "pip" and "-m pip install --upgrade a-mail" not in planned:
+        if record["source"] == "pip" and "-m pip install --upgrade a-mail-agents" not in planned:
             fail(f"`amail update --dry-run` planned no pip upgrade: {planned!r}")
         if "setup --home" not in planned or "--from-record" not in planned:
             fail(f"`amail update --dry-run` planned no setup --from-record: {planned!r}")

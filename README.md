@@ -277,12 +277,12 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 | Installed with | `amail update` runs |
 | :--- | :--- |
 | Homebrew | `brew upgrade a-mail` |
-| pipx | `pipx upgrade a-mail` |
-| uv | `uv tool upgrade a-mail` |
-| pip, in a virtual environment | `<that environment's python> -m pip install --upgrade a-mail` |
+| pipx | `pipx upgrade a-mail-agents` |
+| uv | `uv tool upgrade a-mail-agents` |
+| pip, in a virtual environment | `<that environment's python> -m pip install --upgrade a-mail-agents` |
 | A git checkout | `git pull --ff-only origin main`, only when the checkout is on `main` with no uncommitted changes |
 
-It refuses, and says why, for a checkout on another branch or with local changes, for pip outside a virtual environment, and when the tool isn't on `PATH`. Afterwards it reports the old and new versions and, on macOS and Linux, lists any a-mail MCP servers that started before the upgrade: they run the old code until their harness restarts them.
+It refuses, and says why, for a checkout on another branch or with local changes, for an unpacked release, for pip outside a virtual environment, and when the tool isn't on `PATH`. Afterwards it reports the old and new versions and, on macOS and Linux, lists any a-mail MCP servers that started before the upgrade: they run the old code until their harness restarts them.
 
 ```bash
 amail update --check     # the installed and latest versions; changes nothing (--json for scripts)

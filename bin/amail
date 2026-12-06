@@ -10325,7 +10325,9 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 # One command upgrades a-mail through whatever installed it, then runs the new code's
 # `setup --from-record`, so a version that needs a new hook or config block gets it.
 
-PYPI_PROJECT_URL = "https://pypi.org/pypi/a-mail/json"
+# The PyPI distribution; the Homebrew formula is `a-mail`.
+PYPI_PACKAGE = "a-mail-agents"
+PYPI_PROJECT_URL = "https://pypi.org/pypi/a-mail-agents/json"
 UPDATE_CHECK_TIMEOUT_S = 10
 
 
@@ -10366,11 +10368,11 @@ def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[
     if source == "brew":
         plan["command"] = ["brew", "upgrade", "a-mail"]
     elif source == "pipx":
-        plan["command"] = ["pipx", "upgrade", "a-mail"]
+        plan["command"] = ["pipx", "upgrade", PYPI_PACKAGE]
     elif source == "uv":
-        plan["command"] = ["uv", "tool", "upgrade", "a-mail"]
+        plan["command"] = ["uv", "tool", "upgrade", PYPI_PACKAGE]
     elif source == "pip":
-        plan["command"] = [python, "-m", "pip", "install", "--upgrade", "a-mail"]
+        plan["command"] = [python, "-m", "pip", "install", "--upgrade", PYPI_PACKAGE]
         if in_venv is None:
             in_venv = _python_in_venv(python)
         if not in_venv:
@@ -10392,6 +10394,11 @@ def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[
             dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
             if dirty.stdout.strip():
                 plan["refusal"] = f"The checkout at {root} has uncommitted changes; commit or stash them first."
+    elif source == "archive":
+        plan["refusal"] = (
+            f"a-mail runs from an unpacked release at {root}, which nothing upgrades in place. Unpack a newer "
+            f"release and run its install.sh, or install the package: pipx install {PYPI_PACKAGE}"
+        )
     else:
         plan["refusal"] = f"Unknown install source {source!r} in the setup record."
     tool = plan["command"][0] if plan["command"] else ""
@@ -10419,7 +10426,7 @@ def latest_version(record: Dict[str, Any]) -> Dict[str, Any]:
             data = json.loads(resp.read().decode("utf-8"))
         return {"latest": str(data["info"]["version"]), "reason": None}
     except urllib.error.HTTPError as exc:
-        reason = "a-mail is not published on PyPI yet" if exc.code == 404 else f"PyPI answered {exc.code}"
+        reason = "a-mail-agents is not published on PyPI yet" if exc.code == 404 else f"PyPI answered {exc.code}"
         return {"latest": None, "reason": reason}
     except (OSError, ValueError, KeyError) as exc:
         return {"latest": None, "reason": f"PyPI could not be reached: {exc}"}
@@ -10472,7 +10479,7 @@ def _setup_runner(record: Dict[str, Any], home: Path) -> List[str]:
         if stable.is_file():
             return [str(stable)]
     if os.name == "nt":
-        if source == "git" or not record.get("python"):
+        if source in ("git", "archive") or not record.get("python"):
             return [str(record.get("python") or sys.executable), str(record.get("cli") or AMAIL_SCRIPT_PATH)]
     else:
         launcher = Path(str(record.get("launcher") or (home / "bin" / "amail")))

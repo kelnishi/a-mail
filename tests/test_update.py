@@ -64,9 +64,9 @@ class PlanTests(unittest.TestCase):
 
     def test_each_package_source_upgrades_with_its_own_tool(self) -> None:
         self.assertEqual(self.plan("brew")["command"], ["brew", "upgrade", "a-mail"])
-        self.assertEqual(self.plan("pipx")["command"], ["pipx", "upgrade", "a-mail"])
-        self.assertEqual(self.plan("uv")["command"], ["uv", "tool", "upgrade", "a-mail"])
-        self.assertEqual(self.plan("pip")["command"], ["/venv/bin/python", "-m", "pip", "install", "--upgrade", "a-mail"])
+        self.assertEqual(self.plan("pipx")["command"], ["pipx", "upgrade", "a-mail-agents"])
+        self.assertEqual(self.plan("uv")["command"], ["uv", "tool", "upgrade", "a-mail-agents"])
+        self.assertEqual(self.plan("pip")["command"], ["/venv/bin/python", "-m", "pip", "install", "--upgrade", "a-mail-agents"])
         for source in ("brew", "pipx", "uv", "pip"):
             self.assertIsNone(self.plan(source)["refusal"], source)
 
@@ -79,6 +79,9 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(amail.shutil, "which", return_value=None):
             plan = amail.update_plan({"source": "pipx"})
         self.assertIn("'pipx' is not on PATH", plan["refusal"])
+
+    def test_an_unpacked_release_is_refused(self) -> None:
+        self.assertIn("unpacked release", amail.update_plan({"source": "archive", "asset_root": "/x"})["refusal"])
 
     def test_an_unknown_source_is_refused(self) -> None:
         self.assertIn("Unknown install source", amail.update_plan({"source": "conda"})["refusal"])
@@ -181,7 +184,7 @@ class UpdateFlowTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(calls, [
             [str(self.launcher), "--version"],
-            ["pipx", "upgrade", "a-mail"],
+            ["pipx", "upgrade", "a-mail-agents"],
             [str(self.launcher), "setup", "--home", str(self.home), "--from-record"],
             [str(self.launcher), "--version"],
         ])
@@ -205,7 +208,7 @@ class UpdateFlowTests(unittest.TestCase):
         self.write_record(source="uv")
         code, calls, out = self.run_update("--dry-run")
         self.assertEqual((code, calls), (0, [[str(self.launcher), "--version"]]))
-        self.assertIn("[dry-run] uv tool upgrade a-mail", out)
+        self.assertIn("[dry-run] uv tool upgrade a-mail-agents", out)
         self.assertIn(f"[dry-run] {self.launcher} setup --home {self.home} --from-record", out)
 
     def test_a_refused_update_runs_no_upgrade(self) -> None:
