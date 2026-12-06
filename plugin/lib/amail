@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.14.2"
+VERSION = "0.14.3"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -4797,13 +4797,16 @@ RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
 def _asset_root() -> Path:
-    """The folder holding SKILL.md, relays/, templates/ and transports/: beside this file in the
-    Python package, one level up in a checkout or release tarball (where this file is bin/amail)."""
+    """The folder holding skills/, relays/, templates/ and transports/: beside this file in the
+    Python package, one level up in a checkout, release tarball or plugin (where this file is
+    bin/amail or lib/amail)."""
     here = Path(__file__).resolve().parent
     return here if (here / "relays").is_dir() else here.parent
 
 
 ASSET_ROOT = _asset_root()
+# The skill's own folder, SKILL.md with its references/: the only folder `npx skills add` installs.
+SKILL_DIR = ASSET_ROOT / "skills" / "a-mail"
 BUILTIN_RELAYS_DIR = ASSET_ROOT / "relays"
 
 
@@ -9548,7 +9551,7 @@ def detect_install_source(cli_path: Path, prefix: Path, asset_root: Path) -> str
     """How this copy of a-mail was installed: brew, pipx, uv, git, pip, plugin (a coding app's
     plugin folder) or archive (an unpacked release, which no package manager or git updates).
     `cli_path` is the running CLI script, `prefix` the running environment (sys.prefix),
-    `asset_root` the folder with SKILL.md."""
+    `asset_root` the folder with skills/, relays/ and templates/."""
     if plugin_root(str(cli_path)) is not None:
         return "plugin"
     paths = [Path(cli_path).as_posix(), Path(prefix).as_posix()]
@@ -9723,7 +9726,7 @@ def remove_managed_references(skill_dir: Path, references_copy: Path) -> bool:
             and (
                 marker.is_file()
                 or _same_bytes(references_copy / path.name, path)
-                or _same_bytes(ASSET_ROOT / REFERENCES_DIR / path.name, path)
+                or _same_bytes(SKILL_DIR / REFERENCES_DIR / path.name, path)
             )
         )
         if managed:
@@ -9746,7 +9749,7 @@ def remove_managed_skill(link: Path, skill_copy: Path) -> bool:
         and (
             marker.is_file()
             or _same_bytes(skill_copy, link)
-            or _same_bytes(ASSET_ROOT / "SKILL.md", link)
+            or _same_bytes(SKILL_DIR / "SKILL.md", link)
             or _is_a_mail_skill(link)
         )
     )
@@ -10067,7 +10070,7 @@ class _Setup:
 
     def reference_names(self) -> List[str]:
         try:
-            return sorted(p.name for p in (ASSET_ROOT / REFERENCES_DIR).iterdir() if p.is_file() and p.suffix == ".md")
+            return sorted(p.name for p in (SKILL_DIR / REFERENCES_DIR).iterdir() if p.is_file() and p.suffix == ".md")
         except OSError:
             return []
 
@@ -10075,7 +10078,7 @@ class _Setup:
         """Put the skill's reference files in the home beside its SKILL.md copy, and drop any there
         that a-mail no longer ships (share/ holds only setup's own files)."""
         names = self.reference_names()
-        changed = [n for n in names if self.place(self.references_copy / n, ASSET_ROOT / REFERENCES_DIR / n, 0o644)]
+        changed = [n for n in names if self.place(self.references_copy / n, SKILL_DIR / REFERENCES_DIR / n, 0o644)]
         stale = [p for p in sorted(self.references_copy.glob("*.md")) if p.name not in names] if self.references_copy.is_dir() else []
         if not self.dry_run:
             for path in stale:
@@ -10103,7 +10106,7 @@ class _Setup:
 
     def skills(self) -> None:
         print("==> Linking SKILL.md into AI harnesses")
-        source = ASSET_ROOT / "SKILL.md"
+        source = SKILL_DIR / "SKILL.md"
         kind = "link" if self.follow_checkout else "copy"
         if not self.place(self.skill_copy, source, 0o644):
             print(f"  [ok] {kind} is current: {self.skill_copy}")

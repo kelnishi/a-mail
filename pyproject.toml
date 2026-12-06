@@ -58,8 +58,7 @@ dev-mode-exact = true
 "bin/amail_mcp.py" = "amail/amail_mcp.py"
 "bin/amail_json_cfg.py" = "amail/amail_json_cfg.py"
 "bin/amail-notify.sh" = "amail/amail-notify.sh"
-"SKILL.md" = "amail/SKILL.md"
-"references" = "amail/references"
+"skills" = "amail/skills"
 "relays" = "amail/relays"
 "templates" = "amail/templates"
 "transports" = "amail/transports"
@@ -67,5 +66,5 @@ dev-mode-exact = true
 [tool.hatch.build.targets.sdist]
 include = [
   "/bin", "/pkg", "/relays", "/templates", "/transports", "/docs", "/tests",
-  "/SKILL.md", "/references", "/README.md", "/CHANGELOG.md", "/LICENSE", "/install.sh", "/uninstall.sh", "/pyproject.toml",
+  "/skills", "/README.md", "/CHANGELOG.md", "/LICENSE", "/install.sh", "/uninstall.sh", "/pyproject.toml",
 ]

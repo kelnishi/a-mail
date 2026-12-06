@@ -46,7 +46,7 @@ cmd //c "$(winpath "$AMAIL_HOME/bin/amail.cmd")" count >/dev/null || fail "amail
 
 echo "[2/6] the skill is in place, as a link or as a current copy"
 SKILL="$FAKE_HOME/.claude/skills/a-mail/SKILL.md"
-[[ -L "$SKILL" ]] || cmp -s "$REPO_ROOT/SKILL.md" "$SKILL" || fail "expected $SKILL to be a link to, or a copy of, SKILL.md"
+[[ -L "$SKILL" ]] || cmp -s "$REPO_ROOT/skills/a-mail/SKILL.md" "$SKILL" || fail "expected $SKILL to be a link to, or a copy of, SKILL.md"
 
 echo "[3/6] the hook and the MCP entry name what Windows can run"
 CLAUDE_JSON="$(winpath "$FAKE_HOME/.claude.json")"
@@ -90,7 +90,7 @@ echo "[5/6] updating a managed skill copy refreshes in place without .bak clutte
 if [[ ! -L "$SKILL" ]]; then
   printf '%s\n' '---' 'name: a-mail' '---' 'old version' > "$SKILL"
   HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --no-notifier >/dev/null
-  cmp -s "$REPO_ROOT/SKILL.md" "$SKILL" || fail "managed skill copy was not refreshed"
+  cmp -s "$REPO_ROOT/skills/a-mail/SKILL.md" "$SKILL" || fail "managed skill copy was not refreshed"
   ls "$FAKE_HOME/.claude/skills/a-mail" | grep -q '\.bak\.' && fail "refreshing a managed copy left a .bak file"
   # Also verify uninstall removes a stale managed copy (e.g. after git pull).
   printf '%s\n' '---' 'name: a-mail' '---' 'stale after pull' > "$SKILL"

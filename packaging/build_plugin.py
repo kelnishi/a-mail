@@ -31,8 +31,7 @@ COPIES: List[Tuple[str, str]] = [
     ("bin/amail_json_cfg.py", "lib/amail_json_cfg.py"),
     ("relays", "relays"),
     ("templates", "templates"),
-    ("SKILL.md", "skills/a-mail/SKILL.md"),
-    ("references", "skills/a-mail/references"),
+    ("skills/a-mail", "skills/a-mail"),
     ("LICENSE", "LICENSE"),
 ]
 MANIFESTS = [".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json", ".codex-plugin/plugin.json"]
