@@ -47,3 +47,18 @@ uv venv "$pkg/venv" && uv pip install -p "$pkg/venv/bin/python" "$pkg"/dist/*.wh
 ```
 
 An editable install (`pip install -e .`, `uv sync`) installs copies of the files, so it runs the code as it was at install time; run `bin/amail` from the checkout to try edits.
+
+### Windows
+
+macOS and Linux runs cannot show the platform differences that fail Windows CI, and each of these has failed it at least once:
+
+| On Windows | So |
+| :--- | :--- |
+| Text mode writes `\r\n` (`Path.write_text`, `open(..., "w")`) | Write bytes, or pass `newline=""`, for any file that is hashed, compared byte for byte, or read by code that expects `\n` (journal files, message files, copies checked against a source) |
+| `core.autocrlf` checks text files out as CRLF | Compare checked-in copies after normalizing line endings, or mark them binary in `.gitattributes` |
+| The default encoding is cp1252, not UTF-8 | Pass `encoding="utf-8"` to every `open`, `read_text`, `write_text`, and to `subprocess.run(..., text=True)` |
+| A file another process is still deleting raises `PermissionError`, not `FileExistsError` | Treat `PermissionError` on a lock file as "held" and retry |
+| A symlink target reads back as `\\?\C:\…` | Strip the prefix before comparing paths |
+| A `.cmd` shim runs through `cmd.exe`, which cuts arguments at the first newline | Pass multi-line text on stdin, never in argv |
+
+Before opening a PR that touches file I/O, paths, subprocesses or locks, run the suite natively on Windows as well. The fleet's Windows machine is spaceheater, and its lanes are Linux, so ask the a-mail session running there (Remote Control "a-mail windows") to run `python -m unittest discover -s tests` in a worktree of the pushed branch, and wait for its summary.

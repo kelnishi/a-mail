@@ -325,7 +325,7 @@ class TestJournalIntegrity(JournalTestBase):
         month.write_bytes(original)
         self.assertEqual(self.verify()[0], 0)
         obj = self.jdir / "objects" / recs[0]["object"][:2] / recs[0]["object"]
-        obj.write_text(obj.read_text(encoding="utf-8") + "tampered\n", encoding="utf-8")
+        obj.write_bytes(obj.read_bytes() + b"tampered\n")
         code, report = self.verify()
         self.assertEqual(code, 1)
         self.assertEqual(report["first_error"]["seq"], 1)
@@ -364,7 +364,7 @@ class TestJournalIntegrity(JournalTestBase):
         # A full rewrite: a new, internally consistent chain verifies, and only the anchor catches it.
         month = self.jdir / f"{recs[0]['ts'][:7]}.jsonl"
         rewritten, prev = [], ""
-        for raw in month.read_text(encoding="utf-8").splitlines():
+        for raw in month.read_bytes().decode("utf-8").splitlines():
             rec = json.loads(raw)
             rec["subject"] = "Rewritten"
             rec["prev"] = prev
@@ -372,8 +372,9 @@ class TestJournalIntegrity(JournalTestBase):
             rec["hash"] = amail_journal.record_hash(rec)
             prev = rec["hash"]
             rewritten.append(amail_journal.canonical(rec))
-        month.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
-        (self.jdir / "HEAD").write_text(json.dumps({"seq": len(rewritten), "hash": prev, "file": month.name}), encoding="utf-8")
+        # Bytes, not text: text mode writes \r\n on Windows, and the journal is LF-only.
+        month.write_bytes(("\n".join(rewritten) + "\n").encode("utf-8"))
+        (self.jdir / "HEAD").write_bytes(json.dumps({"seq": len(rewritten), "hash": prev, "file": month.name}).encode("utf-8"))
         self.assertEqual(self.verify()[0], 0)
         code, report = self.verify("--anchor", recs[-1]["hash"])
         self.assertEqual(code, 1)
