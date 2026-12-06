@@ -536,7 +536,8 @@ class TestJournalModule(unittest.TestCase):
         )
 
     def test_month_rollover_keeps_the_chain(self) -> None:
-        tz = datetime.timezone(datetime.timedelta(hours=-8))
+        # Month files follow this machine's local time, so the test's times are local too.
+        tz = datetime.datetime.now().astimezone().tzinfo
         r1 = self._append("sent", datetime.datetime(2026, 12, 31, 23, 59, 59, tzinfo=tz), text="---\nid: a\n---\n")
         r2 = self._append("picked_up", datetime.datetime(2027, 1, 1, 0, 0, 1, tzinfo=tz))
         files = [p.name for p in amail_journal.month_files(self.jdir)]
