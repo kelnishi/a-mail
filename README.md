@@ -60,6 +60,12 @@ You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows (ru
 
 4. **Read the reply.** Run `/a-mail` again in the first app.
 
+5. **Update.** One command upgrades a-mail and rewires the harnesses ([Updating](#updating)):
+
+   ```bash
+   ~/.a-mail/bin/amail update
+   ```
+
 Every message is a Markdown file under `~/.a-mail/`, so you can also read, answer or archive mail from a terminal with `~/.a-mail/bin/amail` ([CLI Usage](#cli-usage)).
 
 ---
@@ -213,7 +219,7 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 - Hooks and MCP entries run that launcher.
 - Each harness's skill links to `~/.a-mail/share/SKILL.md`, and the notifier runs from `~/.a-mail/bin/amail-notify.sh`. For a package both are copies, which setup refreshes. For a checkout both are links into it (copies on Windows), so `git pull` updates the skill and notifier with the CLI.
 - A checkout install runs from the checkout: after moving or deleting it, run `./install.sh` from its new place (or install a package).
-- `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv` or `brew`) and the options given. `amail setup --from-record` repeats those options without asking, which is how to refresh the launcher and the skill copy after updating a-mail.
+- `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv`, `brew`, or `archive` for an unpacked release) and the options given. `amail setup --from-record` repeats those options without asking; `amail update` runs it after each upgrade.
 
 A second run of `amail setup` changes nothing and reports each step as `[ok]`.
 
@@ -224,7 +230,7 @@ Run the same installer from **Git Bash** (it comes with Git for Windows); PowerS
 - finds Python through the `py` launcher or `python` when there is no `python3`, and needs 3.9 or newer;
 - writes two launchers in `~/.a-mail/bin/`: `amail` for Git Bash and `amail.cmd` for `cmd.exe` and PowerShell, so the `SessionStart` hook runs whichever shell the harness uses;
 - registers the MCP server as a program, since a Windows harness starts a program and not a shell script: Python with the CLI script (`python …/bin/amail mcp`) for a checkout, and the package's `amail.exe` for an installed package;
-- links each harness's `SKILL.md` to `~/.a-mail/share/SKILL.md` with a native symbolic link where Windows allows one (Developer Mode on, or an administrator shell), and otherwise copies it: run `amail setup --from-record` after updating a-mail to refresh a copy. `uninstall.sh` removes a copy as it does a link.
+- links each harness's `SKILL.md` to `~/.a-mail/share/SKILL.md` with a native symbolic link where Windows allows one (Developer Mode on, or an administrator shell), and otherwise copies it; `amail update` refreshes a copy when it reruns setup. `uninstall.sh` removes a copy as it does a link.
 
 The notifier is macOS-only and is skipped. If Git converted line endings on checkout (`core.autocrlf`), `.gitattributes` keeps the scripts in LF so bash can run them; on a checkout made before that, run `git rm --cached -r . && git reset --hard` once.
 
@@ -263,6 +269,28 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 - `--enable-relay <name>` / `--disable-relay <name>`: Turn a built-in relay on or off without being asked (repeatable). Without either, an interactive setup asks once per relay and a non-interactive one keeps the relay's default; a choice already in `config.json` is kept.
 - `--dry-run`: Print planned changes without modifying the filesystem.
 - `--from-record` (`amail setup` only): Repeat the options recorded in `~/.a-mail/state/install.json`, without asking. Relay settings stay as `config.json` has them.
+
+#### Updating
+
+`amail update` upgrades a-mail through whatever installed it, then runs the new version's `amail setup --from-record`, so a release that needs a new hook or config block gets it without another install step:
+
+| Installed with | `amail update` runs |
+| :--- | :--- |
+| Homebrew | `brew upgrade a-mail` |
+| pipx | `pipx upgrade a-mail` |
+| uv | `uv tool upgrade a-mail` |
+| pip, in a virtual environment | `<that environment's python> -m pip install --upgrade a-mail` |
+| A git checkout | `git pull --ff-only origin main`, only when the checkout is on `main` with no uncommitted changes |
+
+It refuses, and says why, for a checkout on another branch or with local changes, for pip outside a virtual environment, and when the tool isn't on `PATH`. Afterwards it reports the old and new versions and lists any a-mail MCP servers that started before the upgrade: they run the old code until their harness restarts them.
+
+```bash
+amail update --check     # the installed and latest versions; changes nothing (--json for scripts)
+amail update --dry-run   # the upgrade and setup commands, without running them
+amail update             # upgrade, then rerun setup
+```
+
+`--check` asks PyPI for the latest release, or reads `VERSION` from `origin/main` after a fetch for a checkout.
 
 #### Uninstalling
 

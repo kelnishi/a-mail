@@ -2,6 +2,13 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.14.0] - 2026-12-05
+
+### Added
+
+- `amail update` upgrades a-mail through the source `amail setup` recorded: `brew upgrade a-mail`, `pipx upgrade a-mail`, `uv tool upgrade a-mail`, pip in a virtual environment, or `git pull --ff-only origin main` for a checkout on a clean `main`. It then runs the new version's `amail setup --from-record` through the launcher, reports the old and new versions, and lists a-mail MCP servers that started before the upgrade. It refuses a checkout on another branch or with uncommitted changes, pip outside a virtual environment, and a source whose tool isn't on `PATH`.
+- `amail update --check` reports the installed version and the latest one (PyPI, or `origin/main` for a checkout) without changing anything; `--json` for scripts. `--dry-run` prints the upgrade and setup commands.
+
 ## [0.13.0] - 2026-12-05
 
 ### Added

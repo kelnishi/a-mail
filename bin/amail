@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -10321,6 +10321,210 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- amail update -----------------------------------------------------------------------------
+# One command upgrades a-mail through whatever installed it, then runs the new code's
+# `setup --from-record`, so a version that needs a new hook or config block gets it.
+
+PYPI_PROJECT_URL = "https://pypi.org/pypi/a-mail/json"
+UPDATE_CHECK_TIMEOUT_S = 10
+
+
+def version_tuple(version: str) -> Tuple[int, ...]:
+    """'0.13.0' -> (0, 13, 0); a part that isn't a number counts as 0."""
+    parts = []
+    for piece in str(version or "").strip().lstrip("v").split("."):
+        digits = re.match(r"\d+", piece)
+        parts.append(int(digits.group()) if digits else 0)
+    return tuple(parts)
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+
+def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[str, Any]:
+    """How to upgrade this install: {"source", "command", "refusal"}. `refusal` names why a-mail
+    won't upgrade it (a checkout off main or with local changes, a tool missing from PATH, pip
+    outside a virtual environment); the command is then only a suggestion."""
+    source = str(record.get("source") or "")
+    python = str(record.get("python") or sys.executable)
+    root = Path(str(record.get("asset_root") or ASSET_ROOT))
+    plan: Dict[str, Any] = {"source": source, "command": [], "refusal": None}
+    if source == "brew":
+        plan["command"] = ["brew", "upgrade", "a-mail"]
+    elif source == "pipx":
+        plan["command"] = ["pipx", "upgrade", "a-mail"]
+    elif source == "uv":
+        plan["command"] = ["uv", "tool", "upgrade", "a-mail"]
+    elif source == "pip":
+        plan["command"] = [python, "-m", "pip", "install", "--upgrade", "a-mail"]
+        if in_venv is None:
+            in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        if not in_venv:
+            plan["refusal"] = (
+                f"a-mail was installed with pip into {python}'s own environment, which a-mail won't "
+                "change for you. Upgrade it with that pip, or reinstall with pipx or uv."
+            )
+    elif source == "git":
+        plan["command"] = ["git", "-C", str(root), "pull", "--ff-only", "origin", "main"]
+        branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+        if branch.returncode != 0:
+            plan["refusal"] = f"{root} is not a git checkout git can read: {branch.stderr.strip()}"
+        elif branch.stdout.strip() != "main":
+            plan["refusal"] = (
+                f"The checkout at {root} is on '{branch.stdout.strip()}', not main. An update installs "
+                "main only; switch to main yourself, or install a-mail from a package."
+            )
+        else:
+            dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
+            if dirty.stdout.strip():
+                plan["refusal"] = f"The checkout at {root} has uncommitted changes; commit or stash them first."
+    else:
+        plan["refusal"] = f"Unknown install source {source!r} in the setup record."
+    tool = plan["command"][0] if plan["command"] else ""
+    if not plan["refusal"] and tool and not (os.path.isabs(tool) or shutil.which(tool)):
+        plan["refusal"] = f"'{tool}' is not on PATH, and this a-mail was installed with it."
+    return plan
+
+
+def latest_version(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The newest version available from this install's source: {"latest", "reason"}. A checkout
+    reads VERSION from origin/main after a fetch; every package source asks PyPI."""
+    if record.get("source") == "git":
+        root = Path(str(record.get("asset_root") or ASSET_ROOT))
+        fetched = _git(root, "fetch", "--quiet", "origin", "main")
+        if fetched.returncode != 0:
+            return {"latest": None, "reason": f"git fetch failed: {fetched.stderr.strip()}"}
+        shown = _git(root, "show", "origin/main:bin/amail")
+        found = re.search(r'^VERSION = "([^"]+)"', shown.stdout, re.M)
+        return {"latest": found.group(1) if found else None, "reason": None if found else "no VERSION on origin/main"}
+    import urllib.error
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(PYPI_PROJECT_URL, timeout=UPDATE_CHECK_TIMEOUT_S) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return {"latest": str(data["info"]["version"]), "reason": None}
+    except urllib.error.HTTPError as exc:
+        reason = "a-mail is not published on PyPI yet" if exc.code == 404 else f"PyPI answered {exc.code}"
+        return {"latest": None, "reason": reason}
+    except (OSError, ValueError, KeyError) as exc:
+        return {"latest": None, "reason": f"PyPI could not be reached: {exc}"}
+
+
+def _parse_etime(etime: str) -> Optional[int]:
+    """ps's elapsed time, [[dd-]hh:]mm:ss, in seconds."""
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", etime.strip())
+    if not m:
+        return None
+    days, hours, minutes, seconds = (int(g) if g else 0 for g in m.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def stale_mcp_servers(started_before_s: float) -> List[Dict[str, Any]]:
+    """`amail mcp` servers that started more than `started_before_s` seconds ago, so before the
+    update: they keep running the old code until their harness restarts them. Empty where `ps`
+    isn't available (Windows) or is refused."""
+    if os.name == "nt":
+        return []
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,etime=,args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not re.search(r"(?:^|[\s/])(?:amail|cli\.py)(?:\.cmd)?\s+(?:.*\s)?mcp(?:\s|$)", parts[2]):
+            continue
+        age = _parse_etime(parts[1])
+        if age is not None and age > started_before_s:
+            found.append({"pid": int(parts[0]), "age_s": age, "command": parts[2][:200]})
+    return found
+
+
+def _setup_runner(record: Dict[str, Any], home: Path) -> List[str]:
+    """How to start the newly installed a-mail: the launcher setup wrote, which survives the
+    upgrade; on Windows (where the launcher is a shell script) the recorded Python and CLI."""
+    if os.name == "nt":
+        return [str(record.get("python") or sys.executable), str(record.get("cli") or AMAIL_SCRIPT_PATH)]
+    launcher = Path(str(record.get("launcher") or (home / "bin" / "amail")))
+    if launcher.is_file():
+        return [str(launcher)]
+    return [sys.executable, stable_install_path(AMAIL_SCRIPT_PATH)]
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """Upgrade a-mail through the source that installed it, then rerun setup with the recorded choices."""
+    home = _setup_amail_home(args, _setup_user_home())
+    record = load_install_record(home)
+    recorded = record is not None
+    if record is None:
+        record = {
+            "source": detect_install_source(Path(AMAIL_SCRIPT_PATH), Path(sys.prefix), ASSET_ROOT),
+            "python": sys.executable,
+            "cli": stable_install_path(AMAIL_SCRIPT_PATH),
+            "asset_root": str(ASSET_ROOT),
+            "version": VERSION,
+        }
+    installed = str(record.get("version") or VERSION)
+
+    if args.check:
+        found = latest_version(record)
+        latest = found["latest"]
+        available = bool(latest) and version_tuple(latest) > version_tuple(installed)
+        result = {"installed": installed, "latest": latest, "source": record.get("source"),
+                  "update_available": available, "reason": found["reason"]}
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif latest is None:
+            print(f"a-mail {installed} ({record.get('source')}); the latest version is unknown: {found['reason']}")
+        elif available:
+            print(f"a-mail {installed} ({record.get('source')}); {latest} is available: run 'amail update'.")
+        else:
+            print(f"a-mail {installed} ({record.get('source')}) is the latest ({latest}).")
+        return 0
+
+    plan = update_plan(record)
+    setup_cmd = _setup_runner(record, home) + ["setup", "--home", str(home)] + (["--from-record"] if recorded else [])
+    if plan["refusal"]:
+        hint = f" The command would be: {' '.join(plan['command'])}" if plan["command"] else ""
+        raise AmailError(plan["refusal"] + hint)
+    if args.dry_run:
+        print(f"==> a-mail {installed}, installed with {plan['source']}")
+        print(f"  [dry-run] {' '.join(plan['command'])}")
+        print(f"  [dry-run] {' '.join(setup_cmd)}")
+        return 0
+
+    started = time.time()
+    print(f"==> Upgrading a-mail {installed} ({plan['source']}): {' '.join(plan['command'])}", flush=True)
+    upgraded = subprocess.run(plan["command"], check=False)
+    if upgraded.returncode != 0:
+        raise AmailError(f"The upgrade exited {upgraded.returncode}; a-mail is unchanged.")
+    print(f"==> Rerunning setup with the new version: {' '.join(setup_cmd)}", flush=True)
+    rerun = subprocess.run(setup_cmd, check=False)
+    if rerun.returncode != 0:
+        raise AmailError(
+            f"The upgrade went through, but setup exited {rerun.returncode}; run '{' '.join(setup_cmd)}' again."
+        )
+    probe = subprocess.run(_setup_runner(record, home) + ["--version"], capture_output=True, text=True, check=False)
+    now = probe.stdout.strip().replace("amail ", "", 1) or "unknown"
+    print("")
+    if now == installed:
+        print(f"==> a-mail {installed} was already the latest; setup is current.")
+    else:
+        print(f"==> Updated a-mail {installed} -> {now}.")
+    stale = stale_mcp_servers(time.time() - started)
+    if stale and now != installed:
+        print(f"    {len(stale)} a-mail MCP server(s) started before the update still run {installed}:")
+        for proc in stale:
+            print(f"      pid {proc['pid']}: {proc['command']}")
+        print("    Restart a-mail's MCP server in each harness (reconnect it, or restart the session).")
+    if not recorded:
+        print("    This install had no setup record; the setup above wrote one, so the next update repeats its choices.")
+    return 0
+
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amail",
@@ -11172,6 +11376,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_uninstall.add_argument("--purge", action="store_true", help="Also delete the a-mail home, including archived mail.")
     p_uninstall.set_defaults(func=cmd_uninstall)
+
+    p_update = subparsers.add_parser(
+        "update",
+        help="Upgrade a-mail through the package manager or checkout that installed it, then rerun setup.",
+        description=(
+            "Upgrade a-mail with the source recorded by 'amail setup' (brew, pipx, uv, pip in a virtual "
+            "environment, or a git checkout on a clean main), then run the new version's "
+            "'amail setup --from-record'."
+        ),
+    )
+    p_update.add_argument("--home", default=None, help="The a-mail home (default: $AMAIL_HOME or ~/.a-mail).")
+    p_update.add_argument("--check", action="store_true", help="Report the installed and latest versions; change nothing.")
+    p_update.add_argument("--dry-run", action="store_true", help="Print the upgrade and setup commands without running them.")
+    p_update.add_argument("--json", action="store_true", help="With --check, print JSON.")
+    p_update.set_defaults(func=cmd_update)
 
     return parser
 

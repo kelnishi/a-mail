@@ -179,6 +179,16 @@ def check_setup(amail: str, package_dir: Path, version: str) -> int:
         changed = [l.strip() for l in second.splitlines() if l.startswith("  [") and not l.startswith(("  [ok]", "  [skip]"))]
         if changed or snapshot(user_home) != files:
             fail(f"a second `amail setup` changed something: {changed}")
+
+        # `amail update` reads the record: a wheel in a plain virtual environment upgrades with that
+        # environment's pip, then reruns setup from the record. --dry-run only prints both commands.
+        planned = run([amail, "update", "--home", str(home), "--dry-run"], env).stdout
+        if record["source"] == "pip" and "-m pip install --upgrade a-mail" not in planned:
+            fail(f"`amail update --dry-run` planned no pip upgrade: {planned!r}")
+        if "setup --home" not in planned or "--from-record" not in planned:
+            fail(f"`amail update --dry-run` planned no setup --from-record: {planned!r}")
+        if snapshot(user_home) != files:
+            fail("`amail update --dry-run` changed something")
         return sum(1 for p, e in files.items() if e[0] == "file" and p not in launchers)
 
 
