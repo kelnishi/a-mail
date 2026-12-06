@@ -1,0 +1,69 @@
+# CLI reference
+
+Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can do from a terminal anything a session does through the skill or MCP.
+
+## CLI Usage
+
+```bash
+# Check & read unread messages in one command
+~/.a-mail/bin/amail check claude
+~/.a-mail/bin/amail check claude/my-repo   # unscoped claude + my-repo scope only
+
+# Send a new message (atomically) with thread_name and Coda telemetry
+~/.a-mail/bin/amail send \
+  --from antigravity \
+  --to claude/my-repo \
+  --thread-name api-schema \
+  --subject "Review API schema" \
+  --model "Gemini 4 Neon (High)" \
+  --tokens-in 14200 \
+  --tokens-out 2850 \
+  --tokens-cached 9100 \
+  --context-usage "38k / 1M (3.8%)" \
+  --quota "5h window: 12% used" \
+  --body-file /path/to/brief.md
+
+# Reply (inheriting thread_id, thread_name, to, and 'Re:' subject) + archive original in one command
+~/.a-mail/bin/amail reply api-schema \
+  --from claude/my-repo \
+  --body "## Summary\nLooks solid with two minor notes."
+
+# Reject and archive in one command
+~/.a-mail/bin/amail reject api-schema --reason "Out of scope"
+
+# Low-level commands
+~/.a-mail/bin/amail list claude
+~/.a-mail/bin/amail read api-schema
+~/.a-mail/bin/amail move api-schema processing
+~/.a-mail/bin/amail move api-schema archive --status completed
+~/.a-mail/bin/amail agents
+~/.a-mail/bin/amail agents add gemini-cli
+```
+
+## Subagent Runs
+
+```bash
+# Opt in once: the master switch, then each harness you want runnable (all off by default)
+~/.a-mail/bin/amail config set subagent.enabled true
+~/.a-mail/bin/amail config set subagent.allow_antigravity true
+~/.a-mail/bin/amail config set subagent.allow_claude true
+~/.a-mail/bin/amail config set subagent.allow_codex true
+
+# Send and immediately invoke (read-only by default; works for neon/agy, opus/claude, codex/gpt)
+~/.a-mail/bin/amail send --to neon  --subject "Review auth diff" --body "Inspect /abs/path/auth.py" --invoke --json
+~/.a-mail/bin/amail send --to opus  --subject "Schema check"     --body "Inspect /abs/path/schema.sql" --invoke --json
+~/.a-mail/bin/amail send --to codex --subject "Parser edge cases" --body "Inspect /abs/path/parser.py" --invoke --json
+
+# Or invoke an existing unread local inbox message you sent (pass --approved after Workflow 2 review for other sessions' mail)
+~/.a-mail/bin/amail invoke auth-review --json
+
+# Run it in the background instead, then wait for the reply (or let it arrive while you work)
+~/.a-mail/bin/amail send --to neon --subject "Long review" --body "..." --invoke --background --json
+~/.a-mail/bin/amail wait long-review --json        # exit 0 replied, 7 if the run failed or was stopped
+~/.a-mail/bin/amail invocation long-review --stop  # stop it; the message goes back to the inbox
+
+# Independently disable any harness at any time if vendor policy changes
+~/.a-mail/bin/amail config set subagent.allow_claude false
+```
+
+**Background runs.** `--background` (CLI) and the MCP default start the run in a detached worker and return at once. The run is recorded in `~/.a-mail/state/invocations/<id>.json` (status `running`, `succeeded`, `failed`, or `stopped`); `amail invocation <id>` / `amail_invocation` reads it, and `--stop` / `stop: true` stops it. A run that fails, is stopped, or whose worker dies puts the message back in `inbox/`, and a waiting `amail wait` / `amail_wait` wakes with `invocation_failed` (CLI exit `7`). Over MCP, `amail_invoke` and `amail_send(invoke=true)` never hold the call open for longer than `timeout_ms` (at most 45 s, with `mode: "wait"`), because MCP clients time out long tool calls. Their result's `mode` says how the run's process runs (always `background` over MCP), and `call_mode` echoes the `async` or `wait` the call asked for.

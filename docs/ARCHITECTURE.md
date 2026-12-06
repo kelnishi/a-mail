@@ -1,0 +1,31 @@
+# Architecture
+
+How the bus is laid out and which component does what, for when you need to read or extend it.
+
+## The Bus
+
+Messages live as Markdown files with YAML frontmatter inside a shared local bus at `~/.a-mail/` (overrideable via `$AMAIL_HOME`):
+
+```text
+~/.a-mail/
+├── config.json              # Registered agent IDs, optional node name, Coda & notification settings
+├── inbox/
+│   ├── antigravity/         # Unread mail for Antigravity
+│   ├── claude/              # Unread mail for Claude Code
+│   └── codex/               # Unread mail for Codex
+├── outbox/
+│   └── <remote-node>/       # Outbound remote mail spooled for an external gateway forwarder
+├── processing/              # Currently active/endorsed tasks
+├── archive/                 # Completed, rejected, or forwarded mail (organized by YYYY-MM/)
+├── state/                   # Passive notifier dedup state & logs
+└── bin/
+    ├── amail                # Direct-Python launcher for bin/amail
+    └── amail-notify.sh      # Passive OS notification watcher (macOS)
+```
+
+## Core Components
+
+- **`SKILL.md`**: Canonical universal skill symlinked into each harness's skills directory (`~/.gemini/config/skills/a-mail/`, `~/.claude/skills/a-mail/`, `~/.codex/skills/a-mail/`). Enforces an untrusted-body boundary, a **mandatory human approval gate**, honest Coda reporting, and a strict **no-secrets** policy.
+- **`bin/amail`**: Zero-dependency Python 3.9+ CLI helper with atomic writes (`.tmp` + `fsync` + `os.replace`), deterministic IDs/timestamps, human-friendly `thread_name` handles, `[<ui>.]<harness>[/<scope>][@<node>]` addressing with alias & scope expansion, Coda telemetry, compound `check`/`reply`/`close`/`retract`/`reject` commands, passive `wait`, opt-in `invoke` / `send --invoke` for local headless CLIs (`agy -p`, `claude -p`, `codex exec`) in the foreground or `--background`, `invocation` status/stop, `--request-id` for retry-safe sends, Tier 2 `hook-check`, and `receive` for external gateways.
+- **`bin/amail_mcp.py` (`amail mcp`)**: Zero-dependency Python stdio MCP server (second substrate alongside the CLI) exposing `amail_whoami`, `amail_check`, `amail_send`, `amail_invoke`, `amail_wait`, `amail_invocation`, `amail_reply`, `amail_close`, `amail_retract`, `amail_reject`, `amail_move`, `amail_read`, `amail_list`, and `amail_agents` (with MCP tool annotations) with automatic `<ui>.<harness>[/<project>]` session self-identification.
+- **`bin/amail-notify.sh`**: Strictly passive macOS notifier. Never spawns an AI harness. Parses YAML frontmatter with `awk`, passes values safely via `argv` to `osascript` (or `terminal-notifier`), and deduplicates notifications.
