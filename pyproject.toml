@@ -56,6 +56,7 @@ dev-mode-exact = true
 [tool.hatch.build.targets.wheel.force-include]
 "bin/amail" = "amail/cli.py"
 "bin/amail_mcp.py" = "amail/amail_mcp.py"
+"bin/amail_journal.py" = "amail/amail_journal.py"
 "bin/amail_json_cfg.py" = "amail/amail_json_cfg.py"
 "bin/amail-notify.sh" = "amail/amail-notify.sh"
 "skills" = "amail/skills"

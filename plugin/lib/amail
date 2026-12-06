@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.14.4"
+VERSION = "0.15.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -287,6 +287,20 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "argv",
         None,
         "Command that asks another node which tickets this session may spend: a JSON argument array, run as <argv...> <node> --for <address>, never through a shell.",
+    ),
+    "journal.enabled": (
+        "journal",
+        "enabled",
+        "bool",
+        True,
+        "Record every message event in the hash-chained journal, with full message bodies (docs/JOURNAL.md).",
+    ),
+    "journal.path": (
+        "journal",
+        "path",
+        "str",
+        "",
+        "Absolute path of the journal directory (empty = <a-mail home>/journal).",
     ),
     "coda.enabled": (
         "coda",
@@ -1394,6 +1408,138 @@ def get_undeliverable_for_sender(
     return matched
 
 
+# --- Journal (docs/JOURNAL.md) ------------------------------------------------------------------
+#
+# Every message event is appended to a hash-chained journal that the bus's own cleanup never
+# touches. A journal failure never fails the bus: it is logged to state/journal-errors.log and
+# reported as a gap by `amail journal status` and `verify`.
+
+_JOURNAL_MODULE: Any = None
+_JOURNAL_WARNED = False
+
+
+def _journal_module() -> Any:
+    global _JOURNAL_MODULE
+    if _JOURNAL_MODULE is None:
+        if __package__:  # the installed package: amail.cli
+            from . import amail_journal  # type: ignore
+        else:  # bin/amail run as a script, beside bin/amail_journal.py
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import amail_journal  # type: ignore
+
+        _JOURNAL_MODULE = amail_journal
+    return _JOURNAL_MODULE
+
+
+def journal_settings(home: Path, cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Path]:
+    """(enabled, directory). On unless journal.enabled is false; journal.path moves it."""
+    cfg = cfg if cfg is not None else load_config(home)
+    section = cfg.get("journal") if isinstance(cfg.get("journal"), dict) else {}
+    enabled = section.get("enabled", True) is not False
+    raw = str(section.get("path") or "").strip()
+    if not raw:
+        return enabled, home / "journal"
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise AmailError(f"journal.path must be an absolute path, not {raw!r}.")
+    return enabled, path
+
+
+def journal_errors_path(home: Path) -> Path:
+    return home / "state" / "journal-errors.log"
+
+
+def _journal_gap(home: Path, event: str, message_id: Optional[str], exc: BaseException) -> None:
+    global _JOURNAL_WARNED
+    error = f"{type(exc).__name__}: {exc}"
+    try:
+        _journal_module().log_gap(journal_errors_path(home), event, message_id, error)
+    except Exception:
+        pass
+    if not _JOURNAL_WARNED:
+        _JOURNAL_WARNED = True
+        print(f"amail warning: the journal did not record {event} ({error}); logged as a gap.", file=sys.stderr)
+
+
+def _state_top(label: Optional[str]) -> Optional[str]:
+    return str(label).split("/", 1)[0] if label else None
+
+
+def journal_event(
+    home: Path,
+    event: str,
+    *,
+    meta: Optional[Dict[str, Any]] = None,
+    text: Optional[str] = None,
+    path: Optional[Path] = None,
+    message_id: Optional[str] = None,
+    state_from: Optional[str] = None,
+    state_to: Optional[str] = None,
+    status: Optional[str] = None,
+    actor: Optional[str] = None,
+    via: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+    witnessed: bool = True,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Append one event to the journal and return the record (None when the journal is off or
+    the write failed). Never raises: the bus goes on whatever happens here."""
+    msg_id = message_id or (str(meta.get("id")) if meta and meta.get("id") else None)
+    try:
+        cfg = cfg if cfg is not None else load_config(home)
+        enabled, jdir = journal_settings(home, cfg)
+        if not enabled:
+            return None
+        if text is None and path is not None:
+            text = path.read_text(encoding="utf-8")
+        if meta is None and text is not None:
+            meta, _ = parse_message_text(text)
+        meta = meta or {}
+        msg_id = msg_id or (str(meta.get("id")) if meta.get("id") else None)
+        if via is None and msg_id:
+            via = get_message_via(home, msg_id)
+        fields = {
+            "event": event,
+            "message_id": msg_id,
+            "thread_id": meta.get("thread_id"),
+            "from": meta.get("from"),
+            "to": meta.get("to"),
+            "subject": meta.get("subject"),
+            "via": via,
+            "state_from": _state_top(state_from),
+            "state_to": _state_top(state_to),
+            "status": status,
+            "actor": actor,
+            "node": get_local_node(cfg),
+            "witnessed": witnessed,
+            "extra": extra or {},
+        }
+        return _journal_module().append(jdir, fields, text=text, lock=_StateTableLock)
+    except Exception as exc:
+        _journal_gap(home, event, msg_id, exc)
+        return None
+
+
+def journal_endorsement_event(home: Path, event: str, view: Dict[str, Any], actor: Optional[str], **extra: Any) -> None:
+    """An endorsement event: its terms, never a spend code or a mint PIN."""
+    fields = {
+        "endorsement": view.get("id"),
+        "minter": view.get("minter"),
+        "spender": view.get("spender"),
+        "words": view.get("words"),
+        "standing": view.get("standing"),
+        "tickets": view.get("tickets"),
+        "tickets_left": view.get("tickets_left"),
+        "max_requests": view.get("max_requests"),
+        "expires_at": view.get("expires_at"),
+        "requires_spend_code": view.get("requires_spend_code"),
+    }
+    fields.update(extra)
+    journal_event(home, event, actor=actor, extra=fields)
+
+
 def init_home(home: Path, agents: Optional[List[str]] = None) -> Path:
     agent_list = [validate_harness_name(a) for a in (agents or list(DEFAULT_AGENTS))]
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2337,6 +2483,25 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             except OSError:
                 pass
         raise
+    journal_event(
+        home,
+        "sent",
+        meta=frontmatter,
+        text=content,
+        state_to=delivery if delivery == "outbox" else "inbox",
+        actor=sender,
+        cfg=cfg,
+        extra={
+            "delivery": delivery,
+            "target_node": to_node if is_remote else local_node,
+            "in_reply_to": in_reply_to,
+            "reply_to": reply_to,
+            "rsvp": rsvp,
+            "priority": priority,
+            "ticket": frontmatter.get("ticket"),
+            "requested_model": requested_model,
+        },
+    )
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -3340,6 +3505,52 @@ def _finish_invocation_job(
     except (OSError, AmailError):
         # Never let bookkeeping mask the outcome of a run that already happened.
         pass
+    _journal_invocation(home, job, "invoke_finished")
+
+
+def _journal_invocation(home: Path, job: Dict[str, Any], event: str) -> None:
+    """invoke_started / invoke_finished. A finished run whose message went back to inbox/ (a failed
+    or stopped run, or a reply that could not be posted) is recorded as that move."""
+    claimed, source = job.get("claimed_path"), job.get("source_path")
+    returned = bool(
+        event == "invoke_finished" and claimed and source
+        and not Path(str(claimed)).exists() and Path(str(source)).exists()
+    )
+    meta: Dict[str, Any] = {"id": job.get("target_id"), "thread_id": job.get("thread_id")}
+    for candidate in (claimed, source):
+        if candidate and Path(str(candidate)).is_file():
+            try:
+                meta, _ = parse_message_file(Path(str(candidate)))
+            except AmailError:
+                pass
+            break
+    extra: Dict[str, Any] = {
+        "invocation": job.get("target_id"),
+        "harness": job.get("harness"),
+        "runner": job.get("runner"),
+        "mode": job.get("mode"),
+        "model": job.get("model"),
+        "read_only": job.get("read_only"),
+        "no_reply": job.get("no_reply") or None,
+    }
+    if event == "invoke_finished":
+        extra.update({
+            "result": job.get("status"),
+            "error": job.get("error"),
+            "reply_id": job.get("reply_id"),
+            "post_error": job.get("post_error"),
+            "returned_to_inbox": returned or None,
+        })
+    journal_event(
+        home,
+        event,
+        meta=meta,
+        message_id=str(job.get("target_id") or "") or None,
+        state_from="processing" if returned else None,
+        state_to="inbox" if returned else None,
+        actor=job.get("reply_sender"),
+        extra=extra,
+    )
 
 
 def _refresh_invocation_job(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
@@ -3567,7 +3778,9 @@ def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[st
     # With no_reply the message stays in inbox/ (otherwise a successful run would strand it in
     # processing/ where `check` cannot see it).
     if not job["no_reply"]:
-        moved = _move_core(home, msg_id, "processing", picked_up_by="invoke")
+        moved = _move_core(
+            home, msg_id, "processing", picked_up_by="invoke", journal_extra={"invocation": msg_id},
+        )
         job["claimed_path"] = str(moved["path"])
     job["mode"] = mode
     job["status"] = "running"
@@ -3581,6 +3794,7 @@ def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[st
     except BaseException:
         _restore_claimed_message(job)
         raise
+    _journal_invocation(home, job, "invoke_started")
     return job
 
 
@@ -3740,7 +3954,11 @@ def _execute_invocation(home: Path, job: Dict[str, Any], *, emit_warnings: bool 
             post_error = f"Subagent run succeeded but posting the reply failed: {exc}"
         else:
             try:
-                archived_result = _move_core(home, msg_id, "archive", status="completed")
+                archived_result = _move_core(
+                    home, msg_id, "archive", status="completed",
+                    journal_actor=reply_result["from"],
+                    journal_extra={"reply_id": reply_result["id"], "invocation": msg_id},
+                )
             except AmailError as exc:
                 post_error = (
                     f"Subagent reply {reply_result['id']} was posted but archiving {msg_id} failed "
@@ -4476,7 +4694,10 @@ def cmd_reply(args: argparse.Namespace) -> int:
 
     archived_result: Optional[Dict[str, Any]] = None
     if not args.keep_open and not parent_state.startswith("archive"):
-        archived_result = _move_core(home, parent_id, "archive", status="completed")
+        archived_result = _move_core(
+            home, parent_id, "archive", status="completed",
+            journal_actor=reply_result["from"], journal_extra={"reply_id": reply_result["id"]},
+        )
 
     payload = {
         "reply": reply_result,
@@ -4768,6 +4989,20 @@ def deliver_inbound(
         if bound_ticket:
             release_spend_code(home, bound_ticket, msg_id)
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
+    journal_event(
+        home,
+        "delivered",
+        text=raw_content,
+        state_to="inbox",
+        via=via,
+        cfg=cfg,
+        extra={
+            "ticket": meta.get("ticket"),
+            "spend_code_bound": code_bound,
+            "in_reply_to": meta.get("in_reply_to"),
+            "rsvp": meta.get("rsvp"),
+        },
+    )
     result = {
         "id": msg_id,
         "duplicate": False,
@@ -5706,6 +5941,249 @@ def cmd_transport(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- amail journal (docs/JOURNAL.md) ------------------------------------------------------------
+
+
+def journal_status_core(home: Path) -> Dict[str, Any]:
+    enabled, jdir = journal_settings(home)
+    out: Dict[str, Any] = {"enabled": enabled, "path": str(jdir)}
+    out.update(_journal_module().status(jdir))
+    gaps = _journal_module().read_gaps(journal_errors_path(home))
+    out["gaps"] = len(gaps)
+    out["gaps_log"] = str(journal_errors_path(home))
+    return out
+
+
+# `amail journal verify` exit codes. 3 is not used: a-mail exits 3 for a sandbox or temporary error.
+JOURNAL_VERIFY_INTACT = 0
+JOURNAL_VERIFY_BROKEN = 1
+JOURNAL_VERIFY_GAPS = 2
+
+
+def journal_verify_core(
+    home: Path, archive: Optional[str] = None, anchors: Optional[Sequence[str]] = None
+) -> Dict[str, Any]:
+    """Verify the live journal (or an export) and each anchor. `exit_code` is 0 intact, 1 broken or
+    an anchor missing, 2 intact with logged gaps (the live journal only)."""
+    jmod = _journal_module()
+    wanted: List[str] = []
+    for raw in anchors or []:
+        anchor = str(raw or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", anchor):
+            raise AmailError(f"An anchor is a record's 64-hex-digit hash (from `amail journal status`), not {raw!r}.")
+        wanted.append(anchor)
+    if archive:
+        try:
+            report = jmod.verify_archive(Path(archive).expanduser(), wanted)
+        except jmod.JournalError as exc:
+            raise AmailError(str(exc)) from exc
+        report["gaps"] = 0
+        report["gap_entries"] = []
+    else:
+        enabled, jdir = journal_settings(home)
+        report = jmod.verify(jdir, wanted)
+        gaps = jmod.read_gaps(journal_errors_path(home))
+        report.update({"enabled": enabled, "path": str(jdir), "gaps": len(gaps), "gap_entries": gaps})
+    if not report["ok"]:
+        report["exit_code"] = JOURNAL_VERIFY_BROKEN
+    elif report["gaps"]:
+        report["exit_code"] = JOURNAL_VERIFY_GAPS
+    else:
+        report["exit_code"] = JOURNAL_VERIFY_INTACT
+    return report
+
+
+def _journal_filters(
+    message: Optional[str], thread: Optional[str], since: Optional[str], until: Optional[str], event: Optional[str]
+) -> Dict[str, Any]:
+    jmod = _journal_module()
+    try:
+        return {
+            "message": message or None,
+            "thread": thread or None,
+            "event": event or None,
+            "since_ms": jmod.parse_iso_ms(since) if since else None,
+            "until_ms": jmod.parse_iso_ms(until) if until else None,
+        }
+    except jmod.JournalError as exc:
+        raise AmailError(str(exc)) from exc
+
+
+def journal_list_core(
+    home: Path,
+    *,
+    message: Optional[str] = None,
+    thread: Optional[str] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+    event: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    _, jdir = journal_settings(home)
+    filters = _journal_filters(message, thread, since, until, event)
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise AmailError("limit must be a whole number, 0 or more.")
+    records = _journal_module().list_records(jdir, filters, limit=limit)
+    return {"path": str(jdir), "count": len(records), "records": records}
+
+
+def journal_export_core(home: Path, out: str, since: Optional[str] = None, until: Optional[str] = None) -> Dict[str, Any]:
+    cfg = load_config(home)
+    _, jdir = journal_settings(home, cfg)
+    filters = _journal_filters(None, None, since, until, None)
+    out_path = Path(out).expanduser().resolve()
+    if out_path.suffix.lower() != ".zip":
+        raise AmailError("--out names a .zip file.")
+    if jdir.resolve() == out_path.parent or jdir.resolve() in out_path.parents:
+        raise AmailError("Write the export outside the journal directory.")
+    manifest = _journal_module().export(
+        jdir,
+        out_path,
+        since_ms=filters["since_ms"],
+        until_ms=filters["until_ms"],
+        manifest_extra={
+            "range": {"since": since, "until": until, "since_ms": filters["since_ms"], "until_ms": filters["until_ms"]},
+            "amail_version": VERSION,
+            "node": get_local_node(cfg),
+        },
+    )
+    return {"out": str(out_path), "manifest": manifest}
+
+
+def journal_import_core(home: Path) -> Dict[str, Any]:
+    """Backfill the journal from the mail already on the bus, oldest first, as unwitnessed records."""
+    cfg = load_config(home)
+    enabled, jdir = journal_settings(home, cfg)
+    if not enabled:
+        raise AmailError("The journal is off (journal.enabled is false); turn it on to import.")
+    known = {str(r.get("message_id")) for r in _journal_module().iter_records(jdir) if r.get("message_id")}
+    found: List[Tuple[float, str, str, Path, Dict[str, Any], str]] = []
+    for label, path in iter_state_files(home, state="all"):
+        try:
+            text = path.read_text(encoding="utf-8")
+            meta, _ = parse_message_text(text)
+        except (OSError, UnicodeDecodeError, AmailError):
+            continue
+        found.append((parse_created_at(meta, path).timestamp(), str(path), label, path, meta, text))
+    found.sort(key=lambda row: (row[0], row[1]))
+    imported = 0
+    skipped = 0
+    failed: List[str] = []
+    for _, _, label, path, meta, text in found:
+        msg_id = str(meta.get("id") or path.stem)
+        if msg_id in known:
+            skipped += 1
+            continue
+        rec = journal_event(
+            home,
+            "imported",
+            meta=meta,
+            text=text,
+            message_id=msg_id,
+            state_to=label,
+            status=meta.get("status"),
+            witnessed=False,
+            cfg=cfg,
+            extra={"folder": label, "created_at": meta.get("created_at"), "archived_at": meta.get("archived_at")},
+        )
+        if rec is None:
+            failed.append(msg_id)
+        else:
+            imported += 1
+            known.add(msg_id)
+    return {"path": str(jdir), "imported": imported, "skipped": skipped, "failed": failed}
+
+
+def _journal_record_line(rec: Dict[str, Any]) -> str:
+    move = ""
+    if rec.get("state_from") or rec.get("state_to"):
+        move = f" {rec.get('state_from') or ''}->{rec.get('state_to') or ''}"
+    status = f" [{rec['status']}]" if rec.get("status") else ""
+    who = f" {rec.get('from')} -> {rec.get('to')}" if rec.get("from") or rec.get("to") else ""
+    subject = f" \"{rec['subject']}\"" if rec.get("subject") else ""
+    target = rec.get("message_id") or (rec.get("extra") or {}).get("endorsement") or "-"
+    witnessed = "" if rec.get("witnessed", True) else " (imported)"
+    return f"{str(rec.get('seq')):>6} {rec.get('ts')} {rec.get('event')}{witnessed} {target}{who}{move}{status}{subject}"
+
+
+def cmd_journal(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    sub = args.journal_cmd
+    if sub == "status":
+        st = journal_status_core(home)
+        if args.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+            return 0
+        print(f"journal: {'on' if st['enabled'] else 'off'} ({st['path']})")
+        print(f"records: {st['records']}, objects: {st['objects']}, on disk: {st['bytes']} bytes")
+        if st["head_seq"] is not None:
+            # One line to copy off this machine: `amail journal verify --anchor <hash>` checks it later.
+            print(f"head: {st['head_seq']} {st['head_hash']}")
+        if st["gaps"]:
+            print(f"gaps: {st['gaps']} journal write(s) failed; see {st['gaps_log']}")
+        return 0
+    if sub == "verify":
+        report = journal_verify_core(home, getattr(args, "archive", None), getattr(args, "anchor", None))
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            where = report.get("archive") or report.get("path")
+            for row in report.get("anchors") or []:
+                if row["found"]:
+                    print(f"anchor {row['hash']}: seq {row['seq']} at {row['ts']}")
+                else:
+                    print(f"anchor {row['hash']}: NOT FOUND in the chain")
+            if report["ok"]:
+                print(f"intact: {report['records']} record(s) in {where}, head {report.get('head_hash') or '-'}")
+            else:
+                err = report["first_error"]
+                print(
+                    f"BROKEN: {where}: first problem at seq {err.get('seq')} "
+                    f"({err.get('file')} line {err.get('line')}): {err.get('problem')}"
+                )
+                for more in report["errors"][1:]:
+                    print(f"  also seq {more.get('seq')} ({more.get('file')} line {more.get('line')}): {more.get('problem')}")
+            for note in report.get("warnings") or []:
+                print(f"note: {note}")
+            if report.get("gaps"):
+                print(f"gaps: {report['gaps']} journal write(s) failed and are missing from the chain ({journal_errors_path(home)}):")
+                for gap in report.get("gap_entries") or []:
+                    print(f"  {gap.get('ts')} {gap.get('event')} {gap.get('message_id') or '-'}: {gap.get('error')}")
+        return int(report["exit_code"])
+    if sub == "list":
+        listed = journal_list_core(
+            home, message=args.message, thread=args.thread, since=args.since, until=args.until,
+            event=args.event, limit=args.limit,
+        )
+        if args.json:
+            print(json.dumps(listed["records"], indent=2, ensure_ascii=False))
+        elif not listed["records"]:
+            print("No journal records match.")
+        else:
+            for rec in listed["records"]:
+                print(_journal_record_line(rec))
+        return 0
+    if sub == "export":
+        result = journal_export_core(home, args.out, since=args.since, until=args.until)
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            m = result["manifest"]
+            print(
+                f"Exported {m['record_count']} record(s) (seq {m['first_seq']}-{m['last_seq']}) "
+                f"and {m['objects']} object(s) to {result['out']}"
+            )
+        return 0
+    result = journal_import_core(home)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"Imported {result['imported']} message(s); {result['skipped']} already journaled.")
+        if result["failed"]:
+            print(f"Not recorded ({len(result['failed'])}): {', '.join(result['failed'])}; see {journal_errors_path(home)}")
+    return 0 if not result["failed"] else 3
+
+
 def cmd_node(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     cfg = load_config(home)
@@ -5748,11 +6226,14 @@ def _move_core(
     close_note: Optional[str] = None,
     picked_up_by: str = "move",
     extra_meta: Optional[Dict[str, Any]] = None,
+    journal_actor: Optional[str] = None,
+    journal_extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Move a message to processing/ or archive/.
 
     A move into processing/ stamps `picked_up_at` (milliseconds) and `picked_up_by` (claim,
-    invoke or move) on the message, so a reply's Coda can time the hand-off."""
+    invoke or move) on the message, so a reply's Coda can time the hand-off. The journal records
+    the move (`picked_up` or `archived`), with journal_actor and journal_extra when given."""
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
@@ -5791,6 +6272,15 @@ def _move_core(
                 atomic_write_text(dest_path, render_message(meta, body))
             except (OSError, AmailError):
                 pass
+            journal_event(
+                home,
+                "picked_up",
+                meta=meta,
+                state_from=source_state,
+                state_to="processing",
+                actor=journal_actor,
+                extra={"picked_up_by": picked_up_by, "folder": source_state, **(journal_extra or {})},
+            )
     else:
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -5840,6 +6330,21 @@ def _move_core(
         else:
             if dest_path.resolve() != source_path.resolve():
                 os.replace(source_path, dest_path)
+        journal_event(
+            home,
+            "archived",
+            path=dest_path,
+            state_from=source_state,
+            state_to="archive",
+            status=meta.get("status"),
+            actor=journal_actor,
+            extra={
+                "folder": source_state,
+                "note": meta.get("close_note"),
+                "reason": meta.get("rejection_reason") or meta.get("undeliverable_reason") or meta.get("retraction_reason"),
+                **(journal_extra or {}),
+            },
+        )
 
     result: Dict[str, Any] = {
         "id": meta.get("id") or source_path.stem,
@@ -5861,12 +6366,16 @@ def _move_core(
 
 def cmd_move(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
+    actor: Optional[str] = None
     if getattr(args, "lease", None):
         try:
             check_transport_lease(home, args.lease)
         except AmailLeaseError as exc:
             return _lease_refusal(exc, args.json)
-    result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason)
+        holder = _load_state_json(_transport_path(home)).get("holder")
+        if isinstance(holder, dict) and holder.get("name"):
+            actor = f"transport:{holder['name']}"
+    result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason, journal_actor=actor)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -5983,6 +6492,7 @@ def _retract_core(
     if not (source_state.startswith("inbox") or source_state.startswith("outbox")):
         raise AmailError(f"Cannot retract {msg_id} from state {source_state!r}.")
 
+    actor_addr: Optional[str] = caller or None
     if not force:
         cfg = load_config(home)
         local_node = get_local_node(cfg)
@@ -6007,6 +6517,7 @@ def _retract_core(
                 f"Cannot retract {msg_id}: caller {caller_addr!r} does not match sender {msg_from!r} "
                 "(use 'amail reject' or 'amail close' for received mail, or --force on the CLI)."
             )
+        actor_addr = str(caller_addr)
 
     created_dt = parse_created_at(meta, source_path)
     ym = created_dt.strftime("%Y-%m")
@@ -6060,6 +6571,16 @@ def _retract_core(
                 claim_path.unlink()
             except OSError:
                 pass
+    journal_event(
+        home,
+        "retracted",
+        text=updated,
+        state_from=source_state,
+        state_to="archive",
+        status="retracted",
+        actor=actor_addr,
+        extra={"folder": source_state, "reason": cleaned_reason, "forced": bool(force) or None},
+    )
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -7074,6 +7595,9 @@ def endorse_core(
         table[eid] = rec
         _save_endorsements(home, table)
     view = endorsement_view(rec, now_ts)
+    journal_endorsement_event(
+        home, "endorsement_minted", view, minter, stale_after_seconds=stale_s, warn_before_seconds=warn_s,
+    )
     if codes:
         # Shown once, here. The bus keeps only their hashes.
         view["spend_codes"] = codes
@@ -7153,7 +7677,9 @@ def extend_endorsement_core(
         rec["heartbeat_ts"] = now_ts
         rec.setdefault("extended", []).append(format_iso_timestamp(now_local()))
         _save_endorsements(home, table)
-        return endorsement_view(rec, now_ts)
+        view = endorsement_view(rec, now_ts)
+    journal_endorsement_event(home, "endorsement_extended", view, caller)
+    return view
 
 
 def revoke_endorsements_core(
@@ -7193,6 +7719,8 @@ def revoke_endorsements_core(
                 rec["revoke_reason"] = note
             revoked.append(endorsement_view(rec, now_ts))
         _save_endorsements(home, table)
+    for view in revoked:
+        journal_endorsement_event(home, "endorsement_revoked", view, None, reason=note)
     return revoked
 
 
@@ -7652,6 +8180,10 @@ def endorsement_check_core(home: Path, caller: str, read_only: bool = False) -> 
         left = [] if read_only else _dispose_left_behind_locked(table, caller, cfg, brand, now_ts)
         if left:
             _save_endorsements(home, table)
+            for rec in left:
+                journal_endorsement_event(
+                    home, "endorsement_revoked", endorsement_view(rec, now_ts), caller, reason=rec.get("revoke_reason"),
+                )
         at_address = [
             rec
             for _, rec in sorted(table.items(), key=lambda kv: str(kv[1].get("created_at") or ""))
@@ -7793,6 +8325,11 @@ def claim_core(
                 if left:
                     _save_endorsements(home, table)
                     inherited.extend(endorsement_view(rec, now_ts) for rec in left)
+                    for rec in left:
+                        journal_endorsement_event(
+                            home, "endorsement_revoked", endorsement_view(rec, now_ts), caller,
+                            reason=rec.get("revoke_reason"),
+                        )
                 unknown = session_unknown_reason(table, caller, cfg)
                 if unknown:
                     raise AmailError(unknown + " It claims none of the endorsements minted at this address.")
@@ -7906,7 +8443,10 @@ def claim_core(
                         claims.append(claim_entry)
                         _save_endorsements(home, table)
                     try:
-                        moved = _move_core(home, msg_id, "processing", picked_up_by="claim")
+                        moved = _move_core(
+                            home, msg_id, "processing", picked_up_by="claim",
+                            journal_actor=caller, journal_extra={"endorsement": rec.get("id")},
+                        )
                     except AmailError:
                         if not recovering:
                             if not rec.get("standing"):
@@ -7919,6 +8459,23 @@ def claim_core(
                     held.pop(msg_id, None)
                     claimed_rec = rec
                     claimed = {"path": moved["path"], "frontmatter": meta, "body": body}
+                    journal_event(
+                        home,
+                        "claimed",
+                        meta=meta,
+                        state_from="inbox",
+                        state_to="processing",
+                        actor=caller,
+                        cfg=cfg,
+                        extra={
+                            "endorsement": rec.get("id"),
+                            "ticket": meta.get("ticket"),
+                            "untagged": is_untagged or None,
+                            "tickets_left": rec.get("tickets_left"),
+                            "standing": bool(rec.get("standing")) or None,
+                            "recovered": recovering or None,
+                        },
+                    )
                     if is_untagged:
                         claimed["untagged"] = True
             # An open endorsement entering its warning window wakes the minter once per expiry, so the
@@ -7995,6 +8552,16 @@ def release_claim_core(home: Path, msg_id_raw: str, caller: str, reason: Optiona
             })
         _save_endorsements(home, table)
         view = endorsement_view(rec)
+    journal_event(
+        home,
+        "released",
+        meta=meta,
+        state_from="processing",
+        state_to="inbox",
+        actor=caller,
+        cfg=cfg,
+        extra={"endorsement": rec.get("id"), "reason": (reason or "").strip()[:500] or None, "tickets_left": rec.get("tickets_left")},
+    )
     return {"event": "released", "message_id": msg_id, "endorsement": view, "reason": reason or ""}
 
 
@@ -8734,6 +9301,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                 raise AmailError(f"Invalid value for {key}: control characters are not allowed.")
             if key in ("subagent.agy_bin", "subagent.claude_bin", "subagent.codex_bin") and not parsed:
                 raise AmailError(f"{key} cannot be empty.")
+            if key == "journal.path" and parsed and not Path(parsed).expanduser().is_absolute():
+                raise AmailError("journal.path must be an absolute path (or empty for <a-mail home>/journal).")
             if key in ("subagent.agy_model", "subagent.claude_model", "subagent.codex_model") and parsed:
                 _validate_subagent_model(parsed, field=key)
 
@@ -11588,6 +12157,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_tstatus.add_argument("--json", action="store_true", help="Output JSON.")
     p_tstatus.set_defaults(func=cmd_transport)
 
+    # journal (docs/JOURNAL.md)
+    p_journal = subparsers.add_parser(
+        "journal", help="The hash-chained record of every message event: status, verify, list, export, import."
+    )
+    journal_sub = p_journal.add_subparsers(dest="journal_cmd", required=True)
+    p_jstatus = journal_sub.add_parser("status", help="On or off, where it is, records, head, size on disk and logged gaps.")
+    p_jstatus.add_argument("--json", action="store_true", help="Output JSON.")
+    p_jverify = journal_sub.add_parser(
+        "verify",
+        help="Recompute every hash and the chain and check every object. Exit 0 intact; 1 broken (naming the "
+        "first bad record) or an anchor not found; 2 intact but journal writes failed (gaps, listed).",
+    )
+    p_jverify.add_argument("--archive", metavar="FILE.zip", help="Verify an export instead of the live journal.")
+    p_jverify.add_argument(
+        "--anchor", action="append", metavar="HASH",
+        help="A record hash kept off this machine (from `journal status`); fails unless the chain holds it. Repeatable.",
+    )
+    p_jverify.add_argument("--json", action="store_true", help="Output JSON.")
+    p_jlist = journal_sub.add_parser("list", help="Journal records, oldest first.")
+    p_jlist.add_argument("--message", metavar="ID", help="Only records of this message id.")
+    p_jlist.add_argument("--thread", metavar="ID", help="Only records of this thread id.")
+    p_jlist.add_argument("--since", metavar="ISO", help="Only records at or after this time (e.g. 2026-12-01).")
+    p_jlist.add_argument("--until", metavar="ISO", help="Only records at or before this time.")
+    p_jlist.add_argument("--event", metavar="KIND", help="Only this event kind (sent, delivered, picked_up, archived, ...).")
+    p_jlist.add_argument("--limit", type=int, help="At most this many records: the most recent, still oldest first.")
+    p_jlist.add_argument("--json", action="store_true", help="Output JSON.")
+    p_jexport = journal_sub.add_parser(
+        "export", help="Zip the month files holding records in a range, their message objects and a manifest."
+    )
+    p_jexport.add_argument("--out", required=True, metavar="FILE.zip", help="The zip to write.")
+    p_jexport.add_argument("--since", metavar="ISO", help="First time to cover.")
+    p_jexport.add_argument("--until", metavar="ISO", help="Last time to cover.")
+    p_jexport.add_argument("--json", action="store_true", help="Output JSON.")
+    p_jimport = journal_sub.add_parser(
+        "import", help="Backfill the journal from mail already on the bus (unwitnessed records), skipping journaled ids."
+    )
+    p_jimport.add_argument("--json", action="store_true", help="Output JSON.")
+    for p_j in (p_jstatus, p_jverify, p_jlist, p_jexport, p_jimport):
+        p_j.set_defaults(func=cmd_journal)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -11747,6 +12356,8 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         return "change aliases"
     if func is cmd_node and getattr(args, "node_cmd", None) == "set":
         return "change the node name"
+    if func is cmd_journal and getattr(args, "journal_cmd", None) in ("import", "export"):
+        return f"{args.journal_cmd} the journal"
     return None
 
 

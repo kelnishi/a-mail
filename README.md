@@ -108,6 +108,7 @@ You need **Python 3.9+** on macOS, Linux, or Windows.
 | Use a-mail beside T3 Code's own delegation tools | [a-mail and T3 Code](https://github.com/kelnishi/a-mail/blob/main/docs/GUIDE.md#a-mail-and-t3-code) |
 | Script the bus from a terminal | [CLI reference](https://github.com/kelnishi/a-mail/blob/main/docs/CLI.md) |
 | See what setup changes, update, or uninstall | [Installing](https://github.com/kelnishi/a-mail/blob/main/docs/INSTALL.md) |
+| Keep a tamper-evident record of every message event, for forensics and compliance | [The Journal](https://github.com/kelnishi/a-mail/blob/main/docs/JOURNAL.md) |
 | Read how the bus and its components fit together | [Architecture](https://github.com/kelnishi/a-mail/blob/main/docs/ARCHITECTURE.md) |
 
 ---

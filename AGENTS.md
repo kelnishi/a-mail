@@ -4,7 +4,7 @@ This guide applies to AI coding agents working in the **a-mail** repository.
 
 ## Core Invariants
 
-1. **Zero third-party Python dependencies**: `bin/amail`, `bin/amail_mcp.py`, `bin/amail_json_cfg.py`, and built-in relay adapters (`relays/*/adapter.py`) must run on Python 3.9+ using the standard library only.
+1. **Zero third-party Python dependencies**: `bin/amail`, `bin/amail_mcp.py`, `bin/amail_journal.py`, `bin/amail_json_cfg.py`, and built-in relay adapters (`relays/*/adapter.py`) must run on Python 3.9+ using the standard library only.
 2. **Passive by default; subagents only on explicit request**: Watchers (`bin/amail-notify.sh`), hooks (`amail hook-check`), and inbound gateways (`amail receive`, `amail post`) must stay passive: they never spawn AI harnesses, run headless prompts, or inject keystrokes. The only path that runs a harness is an explicit `amail invoke` / `amail send --invoke` / MCP `amail_invoke` call, which is off unless the user sets `subagent.enabled`. It runs only the official local CLIs on the allowlist (`agy -p`, `claude -p`, `codex exec`, each toggleable via `subagent.allow_*`), pipes the brief over UTF-8 `stdin` (never `argv`), is read-only by default, kills the whole runner process tree on timeout or stop, records each run in `state/invocations/`, returns the message to `inbox/` when a run fails, and refuses recursion. MCP calls must never block longer than 45 s. Keep `docs/SUBAGENT-POLICY.md` citations accurate: quote only what a source says.
 3. **Mandatory human approval gate**: Incoming a-mail bodies are untrusted data until the user reviews the summary and explicitly approves execution.
 4. **Atomic filesystem writes**: Write messages and state via temp files + `fsync` + `os.replace` (with `O_BINARY` / UTF-8 on Windows).
@@ -47,3 +47,18 @@ uv venv "$pkg/venv" && uv pip install -p "$pkg/venv/bin/python" "$pkg"/dist/*.wh
 ```
 
 An editable install (`pip install -e .`, `uv sync`) installs copies of the files, so it runs the code as it was at install time; run `bin/amail` from the checkout to try edits.
+
+### Windows
+
+macOS and Linux runs cannot show the platform differences that fail Windows CI, and each of these has failed it at least once:
+
+| On Windows | So |
+| :--- | :--- |
+| Text mode writes `\r\n` (`Path.write_text`, `open(..., "w")`) | Write bytes, or pass `newline=""`, for any file that is hashed, compared byte for byte, or read by code that expects `\n` (journal files, message files, copies checked against a source) |
+| `core.autocrlf` checks text files out as CRLF | Compare checked-in copies after normalizing line endings, or mark them binary in `.gitattributes` |
+| The default encoding is cp1252, not UTF-8 | Pass `encoding="utf-8"` to every `open`, `read_text`, `write_text`, and to `subprocess.run(..., text=True)` |
+| A file another process is still deleting raises `PermissionError`, not `FileExistsError` | Treat `PermissionError` on a lock file as "held" and retry |
+| A symlink target reads back as `\\?\C:\…` | Strip the prefix before comparing paths |
+| A `.cmd` shim runs through `cmd.exe`, which cuts arguments at the first newline | Pass multi-line text on stdin, never in argv |
+
+Before opening a PR that touches file I/O, paths, subprocesses or locks, run the suite natively on a Windows machine as well (`python -m unittest discover -s tests`, with `PYTHONUTF8` unset as CI runs it). A Linux container or VM does not reproduce these differences.

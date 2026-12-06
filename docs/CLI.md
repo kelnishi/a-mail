@@ -67,3 +67,15 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ```
 
 **Background runs.** `--background` (CLI) and the MCP default start the run in a detached worker and return at once. The run is recorded in `~/.a-mail/state/invocations/<id>.json` (status `running`, `succeeded`, `failed`, or `stopped`); `amail invocation <id>` / `amail_invocation` reads it, and `--stop` / `stop: true` stops it. A run that fails, is stopped, or whose worker dies puts the message back in `inbox/`, and a waiting `amail wait` / `amail_wait` wakes with `invocation_failed` (CLI exit `7`). Over MCP, `amail_invoke` and `amail_send(invoke=true)` never hold the call open for longer than `timeout_ms` (at most 45 s, with `mode: "wait"`), because MCP clients time out long tool calls. Their result's `mode` says how the run's process runs (always `background` over MCP), and `call_mode` echoes the `async` or `wait` the call asked for.
+
+## The Journal
+
+```bash
+~/.a-mail/bin/amail journal status                      # on or off, records, gaps, and "head: <seq> <hash>" to keep elsewhere
+~/.a-mail/bin/amail journal verify --anchor <hash>      # exit 1 naming the first record edited, removed or reordered, or a missing anchor
+~/.a-mail/bin/amail journal list --thread thr_1a2b3c    # what happened to a thread, oldest first
+~/.a-mail/bin/amail journal export --out ~/journal-2026-12.zip --since 2026-12-01
+~/.a-mail/bin/amail journal import                      # backfill from mail already on the bus
+```
+
+[docs/JOURNAL.md](JOURNAL.md) has the record format, the hash chain, and what the chain does not prove.
