@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.15.1"
+VERSION = "0.15.2"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -1431,6 +1431,25 @@ def _journal_module() -> Any:
 
         _JOURNAL_MODULE = amail_journal
     return _JOURNAL_MODULE
+
+
+_REPORT_MODULE: Any = None
+
+
+def _report_module() -> Any:
+    """bin/amail_report.py, the query layer behind `amail report` and MCP `amail_report`."""
+    global _REPORT_MODULE
+    if _REPORT_MODULE is None:
+        if __package__:  # the installed package: amail.cli
+            from . import amail_report  # type: ignore
+        else:  # bin/amail run as a script, beside bin/amail_report.py
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import amail_report  # type: ignore
+
+        _REPORT_MODULE = amail_report
+    return _REPORT_MODULE
 
 
 def journal_settings(home: Path, cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Path]:
@@ -6957,6 +6976,101 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     if failed:
         print(f"{failed} change(s) failed; see {journal_errors_path(home)} for journal write failures.")
     return 3 if failed else 0
+
+
+# --- amail report (docs/REPORT.md) --------------------------------------------------------------
+
+REPORT_OPERATIONS = ("search", "thread", "graph", "stats")
+REPORT_FILTERS = ("text", "thread", "since", "until", "harness", "ui", "node", "address", "via")
+
+
+def _report_dataset(home: Path, source: Optional[str], filters: Mapping[str, Any]) -> Tuple[Any, Dict[str, Any], Dict[str, Any]]:
+    rmod = _report_module()
+    core = sys.modules[__name__]
+    try:
+        ds = rmod.load(core, home, source=source or "auto")
+        f = rmod.make_filters(core, **{k: filters.get(k) for k in REPORT_FILTERS})
+    except rmod.ReportError as exc:
+        raise AmailError(str(exc)) from exc
+    return rmod, ds, f
+
+
+def report_query_core(
+    home: Path,
+    operation: str,
+    *,
+    ident: Optional[str] = None,
+    source: Optional[str] = None,
+    limit: Optional[int] = None,
+    bodies: bool = False,
+    by: str = "address",
+    **filters: Any,
+) -> Dict[str, Any]:
+    """One report over the journal (or the bus when the journal is off): search, thread, graph or stats."""
+    if operation not in REPORT_OPERATIONS:
+        raise AmailError(f"operation must be one of: {', '.join(REPORT_OPERATIONS)}.")
+    rmod, ds, f = _report_dataset(home, source, filters)
+    try:
+        if operation == "search":
+            return rmod.search(ds, f, limit=limit, bodies=bodies)
+        if operation == "thread":
+            return rmod.thread_trace(ds, ident or "", f, bodies=bodies)
+        if operation == "graph":
+            return rmod.graph(ds, f, by=by)
+        return rmod.stats(ds, f)
+    except rmod.ReportError as exc:
+        raise AmailError(str(exc)) from exc
+
+
+def report_html_core(
+    home: Path, out: Optional[str] = None, *, bodies: bool = True, source: Optional[str] = None, **filters: Any
+) -> Dict[str, Any]:
+    """Write the self-contained HTML report (mode 0600) and say where."""
+    rmod, ds, f = _report_dataset(home, source, filters)
+    path = Path(out).expanduser() if out else rmod.default_html_path()
+    if path.suffix.lower() not in (".html", ".htm"):
+        raise AmailError("--out names an .html file.")
+    page, summary = rmod.render_html(ds, f, bodies=bodies, version=VERSION)
+    try:
+        written = rmod.write_private(path, page)
+    except rmod.ReportError as exc:
+        raise AmailError(str(exc)) from exc
+    summary.update(out=str(written), source=ds["source"])
+    return summary
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    sub = args.report_cmd
+    filters = {k: getattr(args, k, None) for k in REPORT_FILTERS}
+    if sub == "search":
+        words = " ".join(getattr(args, "terms", None) or [])
+        filters["text"] = " ".join(x for x in (words, filters.get("text") or "") if x) or None
+    rmod = _report_module()
+    if sub == "html":
+        res = report_html_core(home, args.out, bodies=not args.no_bodies, source=args.source, **filters)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        for note in res["notes"]:
+            print(f"note: {note}")
+        print(
+            f"Wrote {res['out']}: {res['messages']} message(s) from the {res['source']}, "
+            f"{'with' if res['bodies'] else 'without'} bodies. Open it in a browser; it makes no network requests."
+        )
+        return 0
+    res = report_query_core(
+        home, sub, ident=getattr(args, "ident", None), source=args.source, limit=getattr(args, "limit", None),
+        bodies=bool(getattr(args, "bodies", False)), by=getattr(args, "by", None) or "address", **filters,
+    )
+    if sub == "graph" and args.dot:
+        print(rmod.to_dot(res), end="")
+    elif args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        formatter = {"search": rmod.format_search, "thread": rmod.format_thread, "graph": rmod.format_graph, "stats": rmod.format_stats}[sub]
+        print(formatter(res), end="")
+    return 0
 
 
 def cmd_node(args: argparse.Namespace) -> int:
@@ -12999,6 +13113,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delete archive month folders before this month, each only when the journal holds every message in it.",
     )
     p_cleanup.set_defaults(func=cmd_cleanup)
+
+    # report (docs/REPORT.md)
+    p_report = subparsers.add_parser(
+        "report", help="Offline views of the mail that went through the bus: search, thread, graph, stats, html."
+    )
+    report_sub = p_report.add_subparsers(dest="report_cmd", required=True)
+    p_rsearch = report_sub.add_parser("search", help="Messages whose subject, body or addresses hold every word given.")
+    p_rsearch.add_argument("terms", nargs="*", metavar="TEXT", help="Words to find (case-insensitive; all must appear).")
+    p_rsearch.add_argument("--limit", type=int, help="At most this many messages: the most recent, still oldest first.")
+    p_rsearch.add_argument("--bodies", action="store_true", help="Include each message's body.")
+    p_rthread = report_sub.add_parser(
+        "thread", help="A thread's messages and events in order, with pick-up and reply latencies."
+    )
+    p_rthread.add_argument("ident", metavar="THREAD", help="A thread id, a thread name, or the id of a message in the thread.")
+    p_rthread.add_argument("--bodies", action="store_true", help="Include each message's body.")
+    p_rgraph = report_sub.add_parser("graph", help="Who sent to whom: edges with message counts.")
+    p_rgraph.add_argument("--by", choices=("address", "harness", "ui", "node"), default="address", help="What a graph node is (default: address).")
+    p_rgraph.add_argument("--dot", action="store_true", help="Print Graphviz DOT instead.")
+    p_rstats = report_sub.add_parser(
+        "stats", help="Counts by sender, recipient, harness, UI, node, via and day; latency median and p90; undeliverable and retracted."
+    )
+    p_rhtml = report_sub.add_parser(
+        "html", help="Write one self-contained HTML file (mode 0600) with every view; it makes no network requests."
+    )
+    p_rhtml.add_argument("--out", metavar="FILE.html", help="Where to write it (default: ./amail-report-<time>.html).")
+    p_rhtml.add_argument("--no-bodies", action="store_true", help="Leave message bodies out, for a copy to hand to someone else.")
+    for p_r in (p_rsearch, p_rthread, p_rgraph, p_rstats, p_rhtml):
+        p_r.add_argument("--source", choices=("auto", "journal", "bus"), default="auto",
+                         help="Read the journal or the bus's folders (default: the journal when it is on and has records).")
+        p_r.add_argument("--text", help="Only messages whose subject, body or addresses hold every word of this.")
+        if p_r is not p_rthread:
+            p_r.add_argument("--thread", metavar="ID|NAME", help="Only this thread (id or name).")
+        p_r.add_argument("--since", metavar="ISO", help="Only messages sent at or after this time (e.g. 2026-12-01).")
+        p_r.add_argument("--until", metavar="ISO", help="Only messages sent at or before this time; a bare date covers that whole day.")
+        p_r.add_argument("--harness", help="Only messages from or to this harness (claude, codex, antigravity, ...).")
+        p_r.add_argument("--ui", help="Only messages from or to this UI (t3, cli, desktop, ...; '(none)' for none).")
+        p_r.add_argument("--node", help="Only messages from or to this node.")
+        p_r.add_argument("--address", help="Only messages from or to this address; one without a UI matches every UI.")
+        p_r.add_argument("--via", help="Only mail that arrived through this transport or relay ('local' for none).")
+        p_r.add_argument("--json", action="store_true", help="Output JSON.")
+        p_r.set_defaults(func=cmd_report)
 
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")

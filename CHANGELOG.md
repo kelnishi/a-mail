@@ -2,6 +2,17 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.15.2] - 2026-12-06
+
+### Added
+
+- `amail report` ([docs/REPORT.md](docs/REPORT.md)), an offline view of the mail that went through the bus. It reads the journal, or the bus's folders when the journal is off or has no records, and says which it read.
+- `amail report search | thread | graph | stats`, each with `--json`. `thread` traces one thread's messages and events in time order with pick-up and reply latencies; `graph` lists who sent to whom (`--by address|harness|ui|node`, `--dot` for Graphviz); `stats` counts by sender, recipient, harness, UI, node, via and day, and gives the latency median and p90 and the undeliverable, retracted and rejected counts.
+- Every report command takes the same filters: `--text`, `--thread`, `--since`, `--until`, `--harness`, `--ui`, `--node`, `--address`, `--via`.
+- `amail report html [--out FILE] [--no-bodies]` writes one self-contained HTML file (mode `0600`) with search, filters, a thread trace with a sequence diagram, a graph, statistics with charts and a timeline. Its Content-Security-Policy allows only its own inline script and style by hash, so the page makes no network request. `--no-bodies` leaves message bodies out.
+- MCP `amail_report` (read-only): `operation` = `search`, `thread` or `stats`, with the same filters.
+- `bin/amail_report.py`, standard library only, is the query layer the CLI, the MCP tool and the HTML file share.
+
 ## [0.15.1] - 2026-12-06
 
 ### Added

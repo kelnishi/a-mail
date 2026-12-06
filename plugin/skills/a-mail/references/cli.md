@@ -41,6 +41,11 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail journal import [--json]` | Backfill the journal from the mail already in inbox, processing, archive and outbox, as unwitnessed `imported` records; skips journaled ids (CLI only) |
 | `~/.a-mail/bin/amail cleanup [--json]` | Preview what cleanup would remove (docs/CLEANUP.md): orphaned `state/` records, ended endorsements, oversized logs, and with `--archive-inbox-older-than DAYS` or `--prune-archive-before YYYY-MM` stale inbox mail and old archive months. Changes nothing |
 | `~/.a-mail/bin/amail cleanup --yes [options]` | Make the changes the preview lists, each journaled first. Deletes files, so the owner runs it; an agent shows the preview and leaves `--yes` to the owner (CLI only; refused in a read-only subagent) |
+| `~/.a-mail/bin/amail report search [TEXT ...] [--limit N] [--bodies] [filters] [--json]` | Past mail (docs/REPORT.md), from the journal or else the bus's folders: messages holding every word, oldest first. Filters on every report command: `--text`, `--thread`, `--since`, `--until`, `--harness`, `--ui`, `--node`, `--address`, `--via`, `--source journal\|bus` (MCP `amail_report` with `operation: search`) |
+| `~/.a-mail/bin/amail report thread <id\|name\|message-id> [--bodies] [filters] [--json]` | A thread's messages and events in time order, with pick-up and reply latencies (MCP `operation: thread`) |
+| `~/.a-mail/bin/amail report graph [--by address\|harness\|ui\|node] [--dot] [filters] [--json]` | Who sent to whom, with counts; `--dot` prints Graphviz (CLI only) |
+| `~/.a-mail/bin/amail report stats [filters] [--json]` | Counts by sender, recipient, harness, UI, node, via and day; latency median and p90; undeliverable and retracted counts (MCP `operation: stats`) |
+| `~/.a-mail/bin/amail report html [--out <file.html>] [--no-bodies] [filters]` | Write one offline HTML page with search, filters, thread traces, a graph, stats and a timeline; mode `0600`, no network requests (CLI only) |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |

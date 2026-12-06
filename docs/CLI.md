@@ -91,3 +91,17 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ```
 
 [docs/CLEANUP.md](CLEANUP.md) lists what each category removes and what it always keeps.
+
+## The Report
+
+What went through the bus, offline: the journal when it is on, the bus's folders otherwise. Every command takes `--text`, `--thread`, `--since`, `--until`, `--harness`, `--ui`, `--node`, `--address`, `--via` and `--json`.
+
+```bash
+~/.a-mail/bin/amail report search parser --harness codex --since 2026-12-01   # messages holding every word, oldest first
+~/.a-mail/bin/amail report thread review-this                                # every event in order, with pick-up and reply latencies
+~/.a-mail/bin/amail report graph --by harness --dot | dot -Tsvg > bus.svg     # who sent to whom
+~/.a-mail/bin/amail report stats --until 2026-12-05                          # counts, latency median and p90, undeliverable, retracted
+~/.a-mail/bin/amail report html --no-bodies --out ~/bus.html                 # one offline page with every view, mode 0600
+```
+
+[docs/REPORT.md](REPORT.md) has the filters, how latency is measured, and the HTML file's privacy properties.

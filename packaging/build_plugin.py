@@ -29,6 +29,7 @@ COPIES: List[Tuple[str, str]] = [
     ("bin/amail", "lib/amail"),
     ("bin/amail_mcp.py", "lib/amail_mcp.py"),
     ("bin/amail_journal.py", "lib/amail_journal.py"),
+    ("bin/amail_report.py", "lib/amail_report.py"),
     ("bin/amail_json_cfg.py", "lib/amail_json_cfg.py"),
     ("relays", "relays"),
     ("templates", "templates"),
