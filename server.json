@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kelnishi/a-mail",
+  "title": "a-mail",
+  "description": "Email for AI coding agents: a local, human-gated mailbox between Claude Code, Codex and Antigravity.",
+  "repository": {
+    "url": "https://github.com/kelnishi/a-mail",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/kelnishi/a-mail",
+  "version": "0.14.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "a-mail-agents",
+      "version": "0.14.1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

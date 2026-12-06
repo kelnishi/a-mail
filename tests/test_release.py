@@ -142,5 +142,31 @@ class PyPIReadmeTests(unittest.TestCase):
                     path = url[len(base):].split("#", 1)[0].split("?", 1)[0]
                     self.assertTrue((REPO_ROOT / path).exists(), url)
 
+
+class McpRegistryTests(unittest.TestCase):
+    """The release job publishes server.json to the MCP Registry, which refuses it unless the version
+    it names is on PyPI and that release's description carries the server's `mcp-name`."""
+
+    def setUp(self) -> None:
+        self.server = json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+        self.package = self.server["packages"][0]
+        self.pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+    def test_server_json_names_this_version(self) -> None:
+        version = re.search(r'^VERSION = "([^"]+)"', (REPO_ROOT / "bin" / "amail").read_text(encoding="utf-8"), re.M).group(1)
+        self.assertEqual(self.server["version"], version)
+        self.assertEqual(self.package["version"], version)
+
+    def test_the_readme_carries_the_ownership_marker(self) -> None:
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"<!-- mcp-name: {self.server['name']} -->", readme)
+
+    def test_the_package_and_its_launch_command_exist(self) -> None:
+        self.assertEqual(self.package["registryType"], "pypi")
+        self.assertIn(f'name = "{self.package["identifier"]}"', self.pyproject)
+        # `uvx <identifier> mcp` runs the command named after the package.
+        self.assertRegex(self.pyproject, rf'(?m)^{re.escape(self.package["identifier"])} = "amail\.cli:main"$')
+        self.assertEqual([a["value"] for a in self.package["packageArguments"]], ["mcp"])
+
 if __name__ == "__main__":
     unittest.main()

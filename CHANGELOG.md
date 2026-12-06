@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.14.1] - 2026-12-06
+
+### Added
+
+- `server.json` describes a-mail for the MCP Registry as `io.github.kelnishi/a-mail`, launched as `uvx a-mail-agents mcp`, and the release workflow publishes it after the PyPI upload with GitHub's OIDC token. The README carries the registry's `mcp-name` ownership marker, and `tests/test_release.py` fails when `server.json`, `VERSION`, the marker or the package name disagree.
+- `a-mail-agents` is a second name for the `amail` command, because `uvx a-mail-agents` runs the command named after the package.
+- The README links a-mail's Glama listing with its score badge.
+
+### Fixed
+
+- The release workflow's PyPI environment linked `pypi.org/project/a-mail/`, which is not this package; it links `a-mail-agents`.
+
 ## [0.14.0] - 2026-12-05
 
 ### Added

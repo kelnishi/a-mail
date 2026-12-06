@@ -2,7 +2,8 @@ name: Release
 
 # A version tag (v0.14.1) on a commit in main publishes that version: PyPI through trusted
 # publishing, which needs no stored token, then a GitHub Release with the same files and the
-# CHANGELOG section as notes. The Homebrew tap picks the release up from PyPI on its own schedule.
+# CHANGELOG section as notes, and server.json to the MCP Registry through GitHub's OIDC token,
+# which needs none either. The Homebrew tap picks the release up from PyPI on its own schedule.
 
 on:
   push:
@@ -60,7 +61,7 @@ jobs:
     # The PyPI project's trusted publisher names this workflow and this environment.
     environment:
       name: pypi
-      url: https://pypi.org/project/a-mail/
+      url: https://pypi.org/project/a-mail-agents/
     permissions:
       id-token: write
     steps:
@@ -88,3 +89,44 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v head="## [$version]" 'index($0, head) == 1 {on = 1; next} on && /^## \[/ {exit} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/* --title "a-mail $version" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag
+
+  mcp-registry:
+    # The registry confirms ownership by finding `mcp-name: io.github.kelnishi/a-mail` in the
+    # package's PyPI description, so it runs after the upload.
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Download mcp-publisher and verify its signature
+        run: |
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base/$archive.sigstore.json"
+          python -m pip install --quiet sigstore
+          python -m sigstore verify identity \
+            --bundle "$archive.sigstore.json" \
+            --cert-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --cert-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+
+      - name: Publish server.json to the MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          # PyPI can take a minute to serve a new upload's description.
+          for attempt in 1 2 3 4 5; do
+            if ./mcp-publisher publish; then exit 0; fi
+            sleep 30
+          done
+          exit 1

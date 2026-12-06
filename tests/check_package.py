@@ -64,6 +64,10 @@ def main() -> None:
     amail = shutil.which("amail")
     if not amail:
         fail("the `amail` command is not on PATH in this environment")
+    # `uvx a-mail-agents mcp`, the MCP Registry's launch command, runs this one.
+    named = shutil.which("a-mail-agents")
+    if not named:
+        fail("the `a-mail-agents` command is not on PATH in this environment")
 
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / ".a-mail"
@@ -73,6 +77,8 @@ def main() -> None:
         version = run([amail, "--version"], env).stdout.strip()
         if version != f"amail {cli.VERSION}":
             fail(f"`amail --version` printed {version!r}")
+        if run([named, "--version"], env).stdout.strip() != version:
+            fail("`a-mail-agents --version` disagrees with `amail --version`")
         if run([sys.executable, "-m", "amail", "--version"], env).stdout.strip() != version:
             fail("`python -m amail --version` disagrees with `amail --version`")
         # `invoke` starts its worker as `python <package>/cli.py`, outside the package.

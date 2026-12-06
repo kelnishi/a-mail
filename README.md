@@ -17,8 +17,11 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![No third-party dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
 [![M8ven Score](https://m8ven.ai/badge/mcp/kelnishi/a-mail)](https://m8ven.ai/mcp/kelnishi/a-mail?s=readme)
+[![Glama Score](https://glama.ai/mcp/servers/kelnishi/a-mail/badges/score.svg)](https://glama.ai/mcp/servers/kelnishi/a-mail)
 
 </div>
+
+<!-- mcp-name: io.github.kelnishi/a-mail -->
 
 a-mail works with **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness that supports the `SKILL.md` standard or the Model Context Protocol (MCP). It is a skill, a CLI and a local MCP server, written in standard-library Python.
 
