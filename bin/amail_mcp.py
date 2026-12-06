@@ -957,6 +957,41 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["operation"],
         },
     },
+    {
+        "name": "amail_report",
+        "description": (
+            "Query the history of the mail that went through the bus (docs/REPORT.md). It reads the journal, or "
+            "the bus's folders when the journal is off or empty; 'source' and 'notes' in the result say which. "
+            "operation 'search': messages oldest first, at most 'limit' (default 50, the most recent), without "
+            "bodies unless bodies=true. 'thread': one thread's messages and every event in time order, with "
+            "pick-up and reply latencies; 'thread' names it by id, name or a message id. 'stats': counts by sender, "
+            "recipient, harness, UI, node, via, day, status and event; latency median and p90; undeliverable, "
+            "retracted and rejected counts. Every operation takes the same filters. The graph and the HTML "
+            "report are CLI only (amail report graph | html)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["search", "thread", "stats"], "description": "What to report."},
+                "thread": {
+                    "type": "string",
+                    "description": "thread: the thread to trace (id, name or a message id). search, stats: only this thread.",
+                },
+                "text": {"type": "string", "description": "Only messages whose subject, body or addresses hold every word of this."},
+                "since": {"type": "string", "description": "Only messages sent at or after this ISO-8601 time."},
+                "until": {"type": "string", "description": "Only messages sent at or before this ISO-8601 time; a bare date covers the whole day."},
+                "harness": {"type": "string", "description": "Only messages from or to this harness."},
+                "ui": {"type": "string", "description": "Only messages from or to this UI ('(none)' for an address without one)."},
+                "node": {"type": "string", "description": "Only messages from or to this node."},
+                "address": {"type": "string", "description": "Only messages from or to this address; one without a UI matches every UI."},
+                "via": {"type": "string", "description": "Only mail that arrived through this transport or relay ('local' for none)."},
+                "source": {"type": "string", "enum": ["auto", "journal", "bus"], "description": "What to read (default auto)."},
+                "limit": {"type": "integer", "description": "search: at most this many messages, the most recent (default 50)."},
+                "bodies": {"type": "boolean", "description": "search, thread: include message bodies (default false)."},
+            },
+            "required": ["operation"],
+        },
+    },
 ]
 
 
@@ -1059,6 +1094,13 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     },
     "amail_journal": {
         "title": "Read the journal",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "amail_report": {
+        "title": "Report on past mail",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,
@@ -1825,6 +1867,31 @@ def amail_journal(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Ses
     raise core.AmailError("operation must be one of: status, verify, list.")
 
 
+def amail_report(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
+    operation = _str_or_none(arguments.get("operation"))
+    if operation not in ("search", "thread", "stats"):
+        raise core.AmailError("operation must be one of: search, thread, stats.")
+    limit = _int_or_none(core, arguments.get("limit"), "limit")
+    thread = _str_or_none(arguments.get("thread"))
+    return core.report_query_core(
+        home,
+        operation,
+        ident=thread if operation == "thread" else None,
+        source=_str_or_none(arguments.get("source")),
+        limit=(50 if limit is None else limit) if operation == "search" else None,
+        bodies=bool(arguments.get("bodies", False)),
+        text=_str_or_none(arguments.get("text")),
+        thread=None if operation == "thread" else thread,
+        since=_str_or_none(arguments.get("since")),
+        until=_str_or_none(arguments.get("until")),
+        harness=_str_or_none(arguments.get("harness")),
+        ui=_str_or_none(arguments.get("ui")),
+        node=_str_or_none(arguments.get("node")),
+        address=_str_or_none(arguments.get("address")),
+        via=_str_or_none(arguments.get("via")),
+    )
+
+
 # Each MCP tool's handler is the function of the same name.
 TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_whoami": amail_whoami,
@@ -1848,6 +1915,7 @@ TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_relays": amail_relays,
     "amail_post": amail_post,
     "amail_journal": amail_journal,
+    "amail_report": amail_report,
 }
 
 
@@ -1886,8 +1954,10 @@ SERVER_STALE_NOTICE = (
 def _code_stamp(core: Any) -> Tuple[Optional[float], ...]:
     """Modification times of the files this server runs, to notice an update while it runs."""
     stamps: List[Optional[float]] = []
-    journal_module = os.path.join(os.path.dirname(os.path.realpath(__file__)), "amail_journal.py")
-    for path in (getattr(core, "AMAIL_SCRIPT_PATH", None), __file__, journal_module):
+    here = os.path.dirname(os.path.realpath(__file__))
+    journal_module = os.path.join(here, "amail_journal.py")
+    report_module = os.path.join(here, "amail_report.py")
+    for path in (getattr(core, "AMAIL_SCRIPT_PATH", None), __file__, journal_module, report_module):
         try:
             stamps.append(os.stat(os.path.realpath(str(path))).st_mtime)
         except (OSError, TypeError):
