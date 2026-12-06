@@ -2,6 +2,22 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.4] - 2026-12-05
+
+### Added
+
+- `plugin/` is a-mail as a plugin for Claude Code, Antigravity and Codex: one folder with each app's manifest, the skill, the MCP server and the `SessionStart` hook, running a copy of the CLI in `plugin/lib/`. `packaging/build_plugin.py` refreshes the copies and the manifests' version, and `tests/test_plugin.py` fails while they differ from the sources. The repository root carries a Claude Code marketplace (`.claude-plugin/marketplace.json`) and a Codex one (`.agents/plugins/marketplace.json`), so `/plugin install a-mail --marketplace kelnishi/a-mail` installs it in Claude Code.
+- `docs/PRIVACY.md`: what a-mail stores, and the optional features that reach the network.
+- `SKILL.md` says where the CLI is when a-mail came as a plugin and `~/.a-mail/bin/amail` does not exist.
+
+### Changed
+
+- `amail setup` leaves a harness with the a-mail plugin to the plugin: it writes no skill link, hook or MCP entry there and removes the ones an earlier setup wrote. In Codex the a-mail block keeps only the `--sandbox-write` root. It reads Claude Code's `installed_plugins.json`, Antigravity's `plugins/a-mail/` folder, and an enabled `[plugins."a-mail@…"]` table in Codex's `config.toml`.
+
+### Fixed
+
+- The MCP server reported version `0.8.0` in `serverInfo`; it reports a-mail's own version.
+
 ## [0.13.3] - 2026-12-05
 
 ### Changed

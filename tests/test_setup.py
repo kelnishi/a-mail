@@ -189,6 +189,44 @@ class SetupRunTests(unittest.TestCase):
         else:  # Windows without Developer Mode: a managed copy
             self.assertEqual(link.read_bytes(), copy.read_bytes())
 
+    def test_a_harness_with_the_plugin_is_left_to_it(self) -> None:
+        self.setup("--sandbox-write")
+        claude_settings = self.user_home / ".claude" / "settings.json"
+        self.assertIn("hook-check claude", claude_settings.read_text(encoding="utf-8"))
+        # The plugin is then installed in all three harnesses, each recorded its own way.
+        plugins = self.user_home / ".claude" / "plugins"
+        plugins.mkdir(parents=True)
+        (plugins / "installed_plugins.json").write_text(
+            json.dumps({"version": 2, "plugins": {"a-mail@claude-plugins-community": [{"scope": "user"}]}}), encoding="utf-8"
+        )
+        (self.user_home / ".gemini" / "config" / "plugins" / "a-mail").mkdir(parents=True)
+        codex_toml = self.user_home / ".codex" / "config.toml"
+        codex_toml.write_text(codex_toml.read_text(encoding="utf-8") + "\n[plugins.\"a-mail@a-mail\"]\nenabled = true\n", encoding="utf-8")
+
+        out = self.setup("--sandbox-write").stdout
+        for link in self.skill_links():
+            self.assertFalse(link.exists() or link.is_symlink(), link)
+        self.assertNotIn("hook-check", claude_settings.read_text(encoding="utf-8"))
+        self.assertIn("echo existing", claude_settings.read_text(encoding="utf-8"))
+        self.assertNotIn("a-mail", json.loads((self.user_home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"])
+        self.assertNotIn("a-mail-inbox", json.loads((self.user_home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8")))
+        agy_mcp = json.loads((self.user_home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("a-mail", agy_mcp.get("mcpServers", {}))
+        codex_text = codex_toml.read_text(encoding="utf-8")
+        self.assertNotIn("mcp_servers.a-mail", codex_text)
+        self.assertNotIn("hook-check", codex_text)
+        self.assertIn("writable_roots", codex_text)  # the sandbox root is setup's, not the plugin's
+        self.assertIn("the a-mail plugin provides it", out)
+        # T3 Code has no plugin, so it keeps setup's server, and the launcher stays for the CLI.
+        t3 = json.loads((self.user_home / ".t3" / "userdata" / "settings.json").read_text(encoding="utf-8"))
+        self.assertIn("a-mail", t3["mcpServers"])
+        self.assertTrue((self.home / "bin" / "amail").exists())
+
+        # A disabled Codex plugin hands Codex back to setup.
+        codex_toml.write_text(codex_toml.read_text(encoding="utf-8").replace("enabled = true\n", "enabled = false\n"), encoding="utf-8")
+        self.setup("--sandbox-write")
+        self.assertIn("mcp_servers.a-mail", codex_toml.read_text(encoding="utf-8"))
+
     def test_setup_writes_stable_paths_and_records_the_install(self) -> None:
         self.setup()
         copy = self.home / "share" / "SKILL.md"

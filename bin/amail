@@ -25,12 +25,12 @@ import tempfile
 import sys
 import time
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.13.3"
+VERSION = "0.13.4"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -9639,6 +9639,65 @@ def _same_bytes(a: Path, b: Path) -> bool:
         return False
 
 
+def remove_managed_skill(link: Path, skill_copy: Path) -> bool:
+    """Remove a SKILL.md that setup placed: a link, or the copy Windows got where it refused a link
+    (current, or stale after an update). A user's own file of that name stays."""
+    marker = link.parent / ".SKILL.md.a-mail-copy"
+    managed = link.is_symlink() or (
+        link.is_file()
+        and (
+            marker.is_file()
+            or _same_bytes(skill_copy, link)
+            or _same_bytes(ASSET_ROOT / "SKILL.md", link)
+            or _is_a_mail_skill(link)
+        )
+    )
+    if not managed:
+        return False
+    link.unlink()
+    with contextlib.suppress(OSError):
+        marker.unlink()
+    with contextlib.suppress(OSError):
+        link.parent.rmdir()
+    return True
+
+
+_CODEX_PLUGIN_TABLE_RE = re.compile(r"""^\[plugins\.(?:'a-mail@[^']*'|"a-mail@[^"]*")\][ \t]*$""")
+
+
+def plugin_harnesses(user_home: Path) -> Set[str]:
+    """The harnesses where the a-mail plugin is installed, each read from its own record: Claude
+    Code's installed_plugins.json, Antigravity's plugins folder, and a [plugins.'a-mail@…'] table in
+    Codex's config.toml that is not disabled."""
+    found: Set[str] = set()
+    try:
+        data = json.loads((user_home / ".claude" / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))
+        plugins = data.get("plugins", data) if isinstance(data, dict) else {}
+        if isinstance(plugins, dict) and any(str(k).split("@", 1)[0] == "a-mail" for k in plugins):
+            found.add("claude")
+    except (OSError, ValueError):
+        pass
+    if (user_home / ".gemini" / "config" / "plugins" / "a-mail").is_dir():
+        found.add("antigravity")
+    codex_toml = Path(os.environ.get("CODEX_HOME") or str(user_home / ".codex")) / "config.toml"
+    try:
+        lines = codex_toml.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for i, line in enumerate(lines):
+        if not _CODEX_PLUGIN_TABLE_RE.match(line.strip()):
+            continue
+        enabled = True
+        for rest in lines[i + 1 :]:
+            if rest.strip().startswith("["):
+                break
+            if re.match(r"\s*enabled\s*=\s*false\b", rest):
+                enabled = False
+        if enabled:
+            found.add("codex")
+    return found
+
+
 class _Setup:
     """One run of `amail setup`: where things go, what the user chose, and the output lines."""
 
@@ -9660,6 +9719,22 @@ class _Setup:
         self.notifier_changed = False
         self.cfg = _json_cfg_module()
         self.relay_results: Dict[str, bool] = {}
+        # A harness with the a-mail plugin gets its skill, hook and MCP server from the plugin, so
+        # setup leaves it to the plugin and removes what an earlier setup put there.
+        self.plugins = plugin_harnesses(self.user_home)
+
+    def plugin_owns(self, harness: str, what: str, remove: Any, path: Path, *rest: Any) -> bool:
+        """When the a-mail plugin is installed in `harness`, remove setup's own `what` from `path`
+        (with `remove(path, *rest)`) and return True, so the caller writes nothing there."""
+        if harness not in self.plugins:
+            return False
+        if self.dry_run:
+            print(f"  [dry-run] leave {what} to the a-mail plugin; remove setup's from {path}")
+        elif remove(path, *rest):
+            print(f"  [removed] {what} from {path} (the a-mail plugin provides it)")
+        else:
+            print(f"  [skip] {what} (the a-mail plugin provides it)")
+        return True
 
     # Paths as a native program reads them: C:/Users/... on Windows, unchanged elsewhere.
     def native(self, path: Any) -> str:
@@ -9898,14 +9973,17 @@ class _Setup:
             print(f"  [{'linked' if self.follow_checkout else 'copied'}] {self.skill_copy} <- {source}")
         uh = self.user_home
         linked = 0
-        for name, detect, skill_dir in (
-            ("Antigravity", uh / ".gemini" / "config", uh / ".gemini" / "config" / "skills" / "a-mail"),
-            ("Claude Code", uh / ".claude", uh / ".claude" / "skills" / "a-mail"),
-            ("Codex", uh / ".codex", uh / ".codex" / "skills" / "a-mail"),
+        for harness, name, detect, skill_dir in (
+            ("antigravity", "Antigravity", uh / ".gemini" / "config", uh / ".gemini" / "config" / "skills" / "a-mail"),
+            ("claude", "Claude Code", uh / ".claude", uh / ".claude" / "skills" / "a-mail"),
+            ("codex", "Codex", uh / ".codex", uh / ".codex" / "skills" / "a-mail"),
         ):
-            if self.has(detect):
+            link = skill_dir / "SKILL.md"
+            if self.plugin_owns(harness, f"{name} skill", remove_managed_skill, link, self.skill_copy):
+                linked += 1
+            elif self.has(detect):
                 print(f"  Harness: {name}")
-                self.link_skill(skill_dir / "SKILL.md")
+                self.link_skill(link)
                 linked += 1
             else:
                 print(f"  [skip] {name} ({detect} not found; pass --all-harnesses to pre-create)")
@@ -9933,10 +10011,13 @@ class _Setup:
         uh = self.user_home
         if self.has(uh / ".gemini" / "config"):
             path = uh / ".gemini" / "config" / "hooks.json"
-            changed = not self.dry_run and self.edit(self.cfg.set_agy_hook, path, cmd)
-            self.report(changed, "Antigravity SessionStart hook", path)
+            if not self.plugin_owns("antigravity", "Antigravity SessionStart hook", self.cfg.unset_agy_hook, path):
+                changed = not self.dry_run and self.edit(self.cfg.set_agy_hook, path, cmd)
+                self.report(changed, "Antigravity SessionStart hook", path)
         if self.has(uh / ".claude"):
             path = uh / ".claude" / "settings.json"
+            if self.plugin_owns("claude", "Claude Code SessionStart hook", self.cfg.unset_claude_hook, path):
+                return
             changed = not self.dry_run and self.edit(self.cfg.set_claude_hook, path, cmd)
             self.report(changed, "Claude Code SessionStart hook", path)
 
@@ -9986,12 +10067,14 @@ class _Setup:
         uh = self.user_home
         if self.has(uh / ".gemini" / "config"):
             path = uh / ".gemini" / "config" / "mcp_config.json"
-            changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "antigravity", script=script)
-            self.report(changed, "Antigravity MCP server", path)
+            if not self.plugin_owns("antigravity", "Antigravity MCP server", self.cfg.unset_mcp, path):
+                changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "antigravity", script=script)
+                self.report(changed, "Antigravity MCP server", path)
         if self.has(uh / ".claude"):
             path = uh / ".claude.json"
-            changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "claude", stdio_type=True, script=script)
-            self.report(changed, "Claude Code MCP server", path)
+            if not self.plugin_owns("claude", "Claude Code MCP server", self.cfg.unset_mcp, path):
+                changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "claude", stdio_type=True, script=script)
+                self.report(changed, "Claude Code MCP server", path)
         # T3 Code reads MCP servers for its agent sessions from <t3-home>/userdata/settings.json. It runs
         # several harnesses, so the entry pins the UI (AMAIL_UI=t3) and lets a-mail detect the harness.
         t3_home = Path(os.environ.get("T3CODE_HOME") or str(uh / ".t3"))
@@ -10009,12 +10092,18 @@ class _Setup:
         toml = codex_dir / "config.toml"
         print(f"==> Configuring Codex ({toml})")
         kw: Dict[str, Optional[str]] = {}
-        if not self.choices["no_mcp"]:
+        plugin = "codex" in self.plugins
+        if not self.choices["no_mcp"] and not plugin:
             kw["mcp_cmd"], kw["script"] = self.mcp_command()
-        if not self.choices["no_hooks"]:
+        if not self.choices["no_hooks"] and not plugin:
             kw["hook_cmd"] = self.native(self.launcher)
         if self.choices["sandbox_write"]:
             kw["sandbox_write"] = self.native(self.home)
+        if plugin and not kw:
+            self.plugin_owns("codex", "Codex a-mail block", self.cfg.unset_codex, toml)
+            return
+        if plugin:
+            print("  The a-mail plugin provides Codex's MCP server and hook; the block keeps only the sandbox root.")
         if not kw:
             print("  [skip] Codex (--no-mcp and --no-hooks, without --sandbox-write)")
             return
@@ -10028,7 +10117,7 @@ class _Setup:
             print(f"  [ok] Codex a-mail block in {toml}")
             return
         print(f"  [configured] Codex a-mail block in {toml} (sessions pick it up when they next start)")
-        if not self.choices["no_hooks"]:
+        if not self.choices["no_hooks"] and not plugin:
             print("    Codex runs a new hook only after you trust it: open /hooks in Codex and trust a-mail's SessionStart hook.")
         if not self.choices["sandbox_write"]:
             print("    Codex's sandbox cannot write to the a-mail home; rerun with --sandbox-write to allow it.")
@@ -10247,25 +10336,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         user_home / ".codex" / "skills" / "a-mail" / "SKILL.md",
     ] + [Path(d) / "SKILL.md" for d in recorded_dirs if isinstance(d, str)]
     for link in links:
-        marker = link.parent / ".SKILL.md.a-mail-copy"
-        # A link, or the copy Windows got where it refused a link (current, or stale after an update).
-        managed = link.is_symlink() or (
-            link.is_file()
-            and (
-                marker.is_file()
-                or _same_bytes(skill_copy, link)
-                or _same_bytes(ASSET_ROOT / "SKILL.md", link)
-                or _is_a_mail_skill(link)
-            )
-        )
-        if not managed:
-            continue
-        link.unlink()
-        with contextlib.suppress(OSError):
-            marker.unlink()
-        with contextlib.suppress(OSError):
-            link.parent.rmdir()
-        print(f"[removed] {link}")
+        if remove_managed_skill(link, skill_copy):
+            print(f"[removed] {link}")
 
     sandbox_dir = "~/.a-mail" if home == (user_home / ".a-mail").resolve() else str(home)
     settings = user_home / ".claude" / "settings.json"

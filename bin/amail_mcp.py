@@ -17,7 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "a-mail"
-SERVER_VERSION = "0.8.0"
+# Reported only when the core module carries no VERSION; serverInfo otherwise reports a-mail's own.
+SERVER_VERSION = "0.0.0"
 
 class SessionIdentity:
     """Tracks auto-detected <agent>[/<scope>] for the active MCP client session."""
@@ -1833,7 +1834,7 @@ def serve_stdio(core: Any, home: Path, in_stream: Any = None, out_stream: Any = 
                         },
                         "serverInfo": {
                             "name": SERVER_NAME,
-                            "version": SERVER_VERSION,
+                            "version": getattr(core, "VERSION", SERVER_VERSION),
                         },
                     },
                 },
