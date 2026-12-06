@@ -61,4 +61,4 @@ macOS and Linux runs cannot show the platform differences that fail Windows CI, 
 | A symlink target reads back as `\\?\C:\…` | Strip the prefix before comparing paths |
 | A `.cmd` shim runs through `cmd.exe`, which cuts arguments at the first newline | Pass multi-line text on stdin, never in argv |
 
-Before opening a PR that touches file I/O, paths, subprocesses or locks, run the suite natively on Windows as well. The fleet's Windows machine is spaceheater, and its lanes are Linux, so ask the a-mail session running there (Remote Control "a-mail windows") to run `python -m unittest discover -s tests` in a worktree of the pushed branch, and wait for its summary.
+Before opening a PR that touches file I/O, paths, subprocesses or locks, run the suite natively on a Windows machine as well (`python -m unittest discover -s tests`, with `PYTHONUTF8` unset as CI runs it). A Linux container or VM does not reproduce these differences.
