@@ -16,7 +16,6 @@
 [![MIT License](https://img.shields.io/github/license/kelnishi/a-mail)](LICENSE)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![No third-party dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
-[![M8ven Verified](https://m8ven.ai/badge/mcp/kelnishi/a-mail?variant=verified)](https://m8ven.ai/mcp/kelnishi/a-mail?s=readme)
 [![M8ven Score](https://m8ven.ai/badge/mcp/kelnishi/a-mail)](https://m8ven.ai/mcp/kelnishi/a-mail?s=readme)
 
 </div>
