@@ -2,6 +2,14 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.2] - 2026-12-05
+
+### Added
+
+- A `v*` tag on `main` publishes the release: `.github/workflows/release.yml` checks that the tag matches `VERSION` and has a CHANGELOG section, builds and checks the package, publishes it to PyPI through trusted publishing (no stored token), and creates a GitHub Release with the CHANGELOG section as notes.
+- `packaging/homebrew-tap/` holds the Homebrew tap's formula and its update workflow, which points the formula at the newest PyPI sdist once a day (or when run by hand), installs, tests and audits it, and commits with the tap's own token.
+- The README installs from Homebrew (`brew install kelnishi/tap/a-mail`), pipx or uv, then runs `amail setup`; a clone stays the development install. CONTRIBUTING describes the release steps.
+
 ## [0.13.1] - 2026-12-05
 
 ### Added

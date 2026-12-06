@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Tests for the release tooling that runs outside this repository's test job: the Homebrew tap's
+formula updater (packaging/homebrew-tap/) and the release workflow's CHANGELOG extraction. Neither
+touches the network."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TAP = REPO_ROOT / "packaging" / "homebrew-tap"
+
+_spec = importlib.util.spec_from_file_location("update_formula", TAP / ".github" / "scripts" / "update_formula.py")
+update_formula = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(update_formula)
+
+SHA = "ab" * 32
+PYPI = {
+    "info": {"version": "0.14.7"},
+    "urls": [
+        {"packagetype": "bdist_wheel", "url": "https://files.example/a_mail-0.14.7-py3-none-any.whl",
+         "digests": {"sha256": "cd" * 32}},
+        {"packagetype": "sdist", "url": "https://files.example/a_mail-0.14.7.tar.gz", "digests": {"sha256": SHA}},
+    ],
+}
+
+
+class FormulaUpdaterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.formula = self.tmp / "a-mail.rb"
+        shutil.copy(TAP / "Formula" / "a-mail.rb", self.formula)
+        self.pypi = self.tmp / "pypi.json"
+        self.pypi.write_text(json.dumps(PYPI), encoding="utf-8")
+        self.output = self.tmp / "github_output"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_updater(self) -> dict:
+        self.output.write_text("", encoding="utf-8")
+        old = os.environ.get("GITHUB_OUTPUT")
+        os.environ["GITHUB_OUTPUT"] = str(self.output)
+        try:
+            self.assertEqual(update_formula.main([str(self.formula), "--json", str(self.pypi)]), 0)
+        finally:
+            if old is None:
+                os.environ.pop("GITHUB_OUTPUT")
+            else:
+                os.environ["GITHUB_OUTPUT"] = old
+        return dict(line.split("=", 1) for line in self.output.read_text(encoding="utf-8").split())
+
+    def test_the_sdist_replaces_url_and_sha256_and_nothing_else(self) -> None:
+        before = self.formula.read_text(encoding="utf-8")
+        self.assertEqual(self.run_updater(), {"changed": "true", "version": "0.14.7"})
+        after = self.formula.read_text(encoding="utf-8")
+        self.assertIn('url "https://files.example/a_mail-0.14.7.tar.gz"', after)
+        self.assertIn(f'sha256 "{SHA}"', after)
+        changed = [(a, b) for a, b in zip(before.splitlines(), after.splitlines()) if a != b]
+        self.assertEqual(len(changed), 2, changed)
+
+    def test_a_current_formula_is_left_alone(self) -> None:
+        self.run_updater()
+        self.assertEqual(self.run_updater(), {"changed": "false", "version": "0.14.7"})
+
+    def test_a_release_without_an_sdist_stops(self) -> None:
+        self.pypi.write_text(json.dumps({"info": {"version": "1.0.0"}, "urls": PYPI["urls"][:1]}), encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            update_formula.main([str(self.formula), "--json", str(self.pypi)])
+
+    def test_the_formula_tests_the_version_it_installs(self) -> None:
+        text = self.formula.read_text(encoding="utf-8")
+        self.assertIn('assert_match "amail #{version}"', text)
+        self.assertRegex(text, r'depends_on "python@3\.\d+"')
+
+
+@unittest.skipIf(shutil.which("awk") is None, "awk is not on PATH")
+class ReleaseNotesTests(unittest.TestCase):
+    def test_the_workflow_extracts_exactly_the_tagged_section(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        program = re.search(r"awk -v head=\"## \[\$version\]\" '([^']+)'", workflow).group(1)
+        changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        versions = re.findall(r"^## \[([^\]]+)\]", changelog, re.M)
+        notes = subprocess.run(["awk", "-v", f"head=## [{versions[1]}]", program, str(REPO_ROOT / "CHANGELOG.md")],
+                               capture_output=True, text=True, check=True).stdout
+        body = changelog.split(f"## [{versions[1]}]", 1)[1].split("\n", 1)[1].split(f"## [{versions[2]}]", 1)[0]
+        self.assertEqual(notes.strip(), body.strip())
+        self.assertNotIn("## [", notes)
+
+
+if __name__ == "__main__":
+    unittest.main()
