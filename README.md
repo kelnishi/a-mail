@@ -282,7 +282,7 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 | pip, in a virtual environment | `<that environment's python> -m pip install --upgrade a-mail` |
 | A git checkout | `git pull --ff-only origin main`, only when the checkout is on `main` with no uncommitted changes |
 
-It refuses, and says why, for a checkout on another branch or with local changes, for pip outside a virtual environment, and when the tool isn't on `PATH`. Afterwards it reports the old and new versions and lists any a-mail MCP servers that started before the upgrade: they run the old code until their harness restarts them.
+It refuses, and says why, for a checkout on another branch or with local changes, for pip outside a virtual environment, and when the tool isn't on `PATH`. Afterwards it reports the old and new versions and, on macOS and Linux, lists any a-mail MCP servers that started before the upgrade: they run the old code until their harness restarts them.
 
 ```bash
 amail update --check     # the installed and latest versions; changes nothing (--json for scripts)
@@ -290,7 +290,7 @@ amail update --dry-run   # the upgrade and setup commands, without running them
 amail update             # upgrade, then rerun setup
 ```
 
-`--check` asks PyPI for the latest release, or reads `VERSION` from `origin/main` after a fetch for a checkout.
+`--check` compares the installed code's version with the latest release on PyPI (which the Homebrew tap follows within a day), or with `VERSION` on `origin/main` after a fetch for a checkout, and says when `amail update` would refuse.
 
 #### Uninstalling
 

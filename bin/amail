@@ -10330,16 +10330,29 @@ UPDATE_CHECK_TIMEOUT_S = 10
 
 
 def version_tuple(version: str) -> Tuple[int, ...]:
-    """'0.13.0' -> (0, 13, 0); a part that isn't a number counts as 0."""
-    parts = []
-    for piece in str(version or "").strip().lstrip("v").split("."):
-        digits = re.match(r"\d+", piece)
-        parts.append(int(digits.group()) if digits else 0)
-    return tuple(parts)
+    """A sortable form of a version: '0.13' and '0.13.0' compare equal, and a pre-release such as
+    '0.15.0rc1' sorts below '0.15.0'. A part that isn't a number counts as 0."""
+    m = re.match(r"\s*v?(\d+(?:\.\d+)*)(.*)", str(version or ""))
+    if not m:
+        return (0, 0, 0, 0, 0)
+    nums = [int(n) for n in m.group(1).split(".")][:4]
+    nums += [0] * (4 - len(nums))
+    return tuple(nums) + (0 if m.group(2).strip() else 1,)
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+
+def _python_in_venv(python: str) -> bool:
+    """Whether `python` (the interpreter that installed a-mail, not the one running this) runs
+    inside a virtual environment."""
+    probe = "import sys; print(int(sys.prefix != getattr(sys, 'base_prefix', sys.prefix)))"
+    try:
+        out = subprocess.run([python, "-c", probe], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.stdout.strip() == "1"
 
 
 def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[str, Any]:
@@ -10359,7 +10372,7 @@ def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[
     elif source == "pip":
         plan["command"] = [python, "-m", "pip", "install", "--upgrade", "a-mail"]
         if in_venv is None:
-            in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+            in_venv = _python_in_venv(python)
         if not in_venv:
             plan["refusal"] = (
                 f"a-mail was installed with pip into {python}'s own environment, which a-mail won't "
@@ -10421,6 +10434,11 @@ def _parse_etime(etime: str) -> Optional[int]:
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
+# a-mail's CLI (bin/amail, the launcher, amail/cli.py in a package, the console script) with `mcp`
+# as its command, after an optional --home.
+_AMAIL_MCP_RE = re.compile(r"(?:^|\s)(?:\S*[/\\])?(?:amail(?:\.cmd|\.exe)?|amail[/\\]cli\.py)\s+(?:--home\s+\S+\s+)?mcp(?:\s|$)")
+
+
 def stale_mcp_servers(started_before_s: float) -> List[Dict[str, Any]]:
     """`amail mcp` servers that started more than `started_before_s` seconds ago, so before the
     update: they keep running the old code until their harness restarts them. Empty where `ps`
@@ -10428,13 +10446,13 @@ def stale_mcp_servers(started_before_s: float) -> List[Dict[str, Any]]:
     if os.name == "nt":
         return []
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,etime=,args="], capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run(["ps", "-A", "-o", "pid=,etime=,args="], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     found = []
     for line in out.splitlines():
         parts = line.split(None, 2)
-        if len(parts) < 3 or not re.search(r"(?:^|[\s/])(?:amail|cli\.py)(?:\.cmd)?\s+(?:.*\s)?mcp(?:\s|$)", parts[2]):
+        if len(parts) < 3 or not _AMAIL_MCP_RE.search(parts[2]):
             continue
         age = _parse_etime(parts[1])
         if age is not None and age > started_before_s:
@@ -10443,14 +10461,50 @@ def stale_mcp_servers(started_before_s: float) -> List[Dict[str, Any]]:
 
 
 def _setup_runner(record: Dict[str, Any], home: Path) -> List[str]:
-    """How to start the newly installed a-mail: the launcher setup wrote, which survives the
-    upgrade; on Windows (where the launcher is a shell script) the recorded Python and CLI."""
+    """How to start the a-mail that the upgrade installed. A package runs its environment's own
+    console script, through Homebrew's opt link, so a formula that moved to a newer Python still
+    runs; a checkout runs the launcher. Without either, the running interpreter and CLI, each
+    through the opt link."""
+    source = record.get("source")
+    if source in ("brew", "pipx", "uv", "pip") and record.get("python"):
+        script = Path(str(record["python"])).parent / ("amail.exe" if os.name == "nt" else "amail")
+        stable = Path(stable_install_path(str(script)))
+        if stable.is_file():
+            return [str(stable)]
     if os.name == "nt":
-        return [str(record.get("python") or sys.executable), str(record.get("cli") or AMAIL_SCRIPT_PATH)]
-    launcher = Path(str(record.get("launcher") or (home / "bin" / "amail")))
-    if launcher.is_file():
-        return [str(launcher)]
-    return [sys.executable, stable_install_path(AMAIL_SCRIPT_PATH)]
+        if source == "git" or not record.get("python"):
+            return [str(record.get("python") or sys.executable), str(record.get("cli") or AMAIL_SCRIPT_PATH)]
+    else:
+        launcher = Path(str(record.get("launcher") or (home / "bin" / "amail")))
+        if launcher.is_file():
+            return [str(launcher)]
+    return [stable_install_path(sys.executable), stable_install_path(AMAIL_SCRIPT_PATH)]
+
+
+def _runner_version(runner: List[str]) -> Optional[str]:
+    """The version the runner reports, or None when it doesn't start."""
+    try:
+        probe = subprocess.run(runner + ["--version"], capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = probe.stdout.strip()
+    return out.split(" ", 1)[1] if probe.returncode == 0 and out.startswith("amail ") else None
+
+
+def _code_fingerprint(record: Dict[str, Any], runner: List[str]) -> Optional[str]:
+    """What identifies the installed code, to tell whether an upgrade changed it when the version
+    didn't (a pull between releases, a formula revision): a checkout's HEAD, else a hash of the
+    script the runner starts and the CLI it loads."""
+    if record.get("source") == "git":
+        head = _git(Path(str(record.get("asset_root") or ASSET_ROOT)), "rev-parse", "HEAD")
+        return head.stdout.strip() or None
+    digest = hashlib.sha256()
+    for path in [runner[-1], str(record.get("cli") or "")]:
+        try:
+            digest.update(Path(stable_install_path(path)).read_bytes())
+        except OSError:
+            digest.update(b"missing:" + path.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def cmd_update(args: argparse.Namespace) -> int:
@@ -10466,63 +10520,76 @@ def cmd_update(args: argparse.Namespace) -> int:
             "asset_root": str(ASSET_ROOT),
             "version": VERSION,
         }
-    installed = str(record.get("version") or VERSION)
+    runner = _setup_runner(record, home)
+    installed = _runner_version(runner) or VERSION
+    source = record.get("source")
 
     if args.check:
         found = latest_version(record)
         latest = found["latest"]
         available = bool(latest) and version_tuple(latest) > version_tuple(installed)
-        result = {"installed": installed, "latest": latest, "source": record.get("source"),
-                  "update_available": available, "reason": found["reason"]}
+        refusal = update_plan(record)["refusal"] if available else None
+        result = {"installed": installed, "latest": latest, "source": source,
+                  "update_available": available, "refusal": refusal, "reason": found["reason"]}
         if args.json:
             print(json.dumps(result, indent=2))
-        elif latest is None:
-            print(f"a-mail {installed} ({record.get('source')}); the latest version is unknown: {found['reason']}")
+            return 0
+        lag = " (from PyPI; the Homebrew tap follows within a day)" if source == "brew" else ""
+        if latest is None:
+            print(f"a-mail {installed} ({source}); the latest version is unknown: {found['reason']}")
+        elif available and refusal:
+            print(f"a-mail {installed} ({source}); {latest} is available{lag}, but 'amail update' would refuse: {refusal}")
         elif available:
-            print(f"a-mail {installed} ({record.get('source')}); {latest} is available: run 'amail update'.")
+            print(f"a-mail {installed} ({source}); {latest} is available{lag}: run 'amail update'.")
+        elif version_tuple(installed) > version_tuple(latest):
+            print(f"a-mail {installed} ({source}) is newer than the latest release ({latest}).")
         else:
-            print(f"a-mail {installed} ({record.get('source')}) is the latest ({latest}).")
+            print(f"a-mail {installed} ({source}) is the latest ({latest}).")
         return 0
 
     plan = update_plan(record)
-    setup_cmd = _setup_runner(record, home) + ["setup", "--home", str(home)] + (["--from-record"] if recorded else [])
+    setup_tail = ["setup", "--home", str(home)] + (["--from-record"] if recorded else [])
     if plan["refusal"]:
         hint = f" The command would be: {' '.join(plan['command'])}" if plan["command"] else ""
         raise AmailError(plan["refusal"] + hint)
     if args.dry_run:
         print(f"==> a-mail {installed}, installed with {plan['source']}")
         print(f"  [dry-run] {' '.join(plan['command'])}")
-        print(f"  [dry-run] {' '.join(setup_cmd)}")
+        print(f"  [dry-run] {' '.join(runner + setup_tail)}")
         return 0
 
     started = time.time()
+    before = _code_fingerprint(record, runner)
     print(f"==> Upgrading a-mail {installed} ({plan['source']}): {' '.join(plan['command'])}", flush=True)
     upgraded = subprocess.run(plan["command"], check=False)
     if upgraded.returncode != 0:
         raise AmailError(f"The upgrade exited {upgraded.returncode}; a-mail is unchanged.")
+    runner = _setup_runner(record, home)
+    setup_cmd = runner + setup_tail
     print(f"==> Rerunning setup with the new version: {' '.join(setup_cmd)}", flush=True)
     rerun = subprocess.run(setup_cmd, check=False)
     if rerun.returncode != 0:
         raise AmailError(
             f"The upgrade went through, but setup exited {rerun.returncode}; run '{' '.join(setup_cmd)}' again."
         )
-    probe = subprocess.run(_setup_runner(record, home) + ["--version"], capture_output=True, text=True, check=False)
-    now = probe.stdout.strip().replace("amail ", "", 1) or "unknown"
+    now = _runner_version(runner) or "unknown"
+    changed = now != installed or _code_fingerprint(record, runner) != before
     print("")
-    if now == installed:
-        print(f"==> a-mail {installed} was already the latest; setup is current.")
-    else:
+    if now != installed:
         print(f"==> Updated a-mail {installed} -> {now}.")
-    stale = stale_mcp_servers(time.time() - started)
-    if stale and now != installed:
-        print(f"    {len(stale)} a-mail MCP server(s) started before the update still run {installed}:")
+    elif changed:
+        print(f"==> Updated a-mail {now} to newer code with the same version.")
+    else:
+        print(f"==> a-mail {installed} was already the latest; setup is current.")
+    stale = stale_mcp_servers(time.time() - started) if changed else []
+    if stale:
+        print(f"    {len(stale)} a-mail MCP server(s) started before the update and still run the old code:")
         for proc in stale:
             print(f"      pid {proc['pid']}: {proc['command']}")
         print("    Restart a-mail's MCP server in each harness (reconnect it, or restart the session).")
     if not recorded:
         print("    This install had no setup record; the setup above wrote one, so the next update repeats its choices.")
     return 0
-
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -11386,7 +11453,7 @@ def build_parser() -> argparse.ArgumentParser:
             "'amail setup --from-record'."
         ),
     )
-    p_update.add_argument("--home", default=None, help="The a-mail home (default: $AMAIL_HOME or ~/.a-mail).")
+    p_update.add_argument("--home", dest="setup_home", default=None, help="The a-mail home (default: $AMAIL_HOME or ~/.a-mail).")
     p_update.add_argument("--check", action="store_true", help="Report the installed and latest versions; change nothing.")
     p_update.add_argument("--dry-run", action="store_true", help="Print the upgrade and setup commands without running them.")
     p_update.add_argument("--json", action="store_true", help="With --check, print JSON.")
@@ -11413,6 +11480,7 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         cmd_claim: "claim a ticketed request",
         cmd_setup: "set up a-mail",
         cmd_uninstall: "uninstall a-mail",
+        cmd_update: "update a-mail",
     }
     if func in writes:
         return writes[func]

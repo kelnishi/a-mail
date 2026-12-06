@@ -44,9 +44,11 @@ def make_repo(path: Path, version: str = "0.13.0") -> Path:
 
 class VersionTests(unittest.TestCase):
     def test_versions_compare_as_numbers(self) -> None:
-        self.assertGreater(amail.version_tuple("0.13.10"), amail.version_tuple("0.13.9"))
-        self.assertEqual(amail.version_tuple("v1.2"), (1, 2))
-        self.assertEqual(amail.version_tuple("1.2.0rc1"), (1, 2, 0))
+        v = amail.version_tuple
+        self.assertGreater(v("0.13.10"), v("0.13.9"))
+        self.assertEqual(v("v1.2"), v("1.2.0"))
+        self.assertLess(v("0.15.0rc1"), v("0.15.0"))
+        self.assertGreater(v("0.15.0rc1"), v("0.14.9"))
 
     def test_ps_elapsed_time_parses(self) -> None:
         self.assertEqual(amail._parse_etime("05:07"), 307)
@@ -141,22 +143,35 @@ class UpdateFlowTests(unittest.TestCase):
                   "launcher": str(self.launcher), "choices": {}, **fields}
         (self.home / "state" / "install.json").write_text(json.dumps(record), encoding="utf-8")
 
-    def run_update(self, *flags: str, versions=("amail 0.14.0",)) -> tuple:
+    def run_update(self, *flags: str, versions=("0.13.0", "0.14.0"), fingerprints=None) -> tuple:
+        """Run cmd_update with every subprocess faked. `versions` are what --version reports before
+        and after the upgrade; `fingerprints`, when given, what the code hashes to before and after."""
         calls = []
+        reported = iter(versions)
+        last = [versions[0]]
 
         def fake_run(cmd, **kwargs):
             calls.append(list(cmd))
-            out = versions[0] + "\n" if cmd[-1] == "--version" else ""
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            if cmd[-1] == "--version":
+                last[0] = next(reported, last[0])
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"amail {last[0]}\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         args = argparse.Namespace(home=str(self.home), check="--check" in flags, dry_run="--dry-run" in flags,
                                   json="--json" in flags)
+        patches = [
+            mock.patch.object(amail.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(amail.shutil, "which", return_value="/usr/bin/tool"),
+            mock.patch.object(amail, "stale_mcp_servers", return_value=[{"pid": 42, "age_s": 99, "command": "amail mcp"}]),
+            mock.patch.object(amail, "_setup_runner", return_value=[str(self.launcher)]),
+        ]
+        if fingerprints is not None:
+            patches.append(mock.patch.object(amail, "_code_fingerprint", side_effect=list(fingerprints)))
         out = io.StringIO()
-        with mock.patch.object(amail.subprocess, "run", side_effect=fake_run), \
-                mock.patch.object(amail.shutil, "which", return_value="/usr/bin/tool"), \
-                mock.patch.object(amail, "stale_mcp_servers", return_value=[{"pid": 42, "age_s": 99, "command": "amail mcp"}]), \
-                mock.patch.object(amail, "_setup_runner", return_value=[str(self.launcher)]), \
-                contextlib.redirect_stdout(out):
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(contextlib.redirect_stdout(out))
             code = amail.cmd_update(args)
         return code, calls, out.getvalue()
 
@@ -165,6 +180,7 @@ class UpdateFlowTests(unittest.TestCase):
         code, calls, out = self.run_update()
         self.assertEqual(code, 0)
         self.assertEqual(calls, [
+            [str(self.launcher), "--version"],
             ["pipx", "upgrade", "a-mail"],
             [str(self.launcher), "setup", "--home", str(self.home), "--from-record"],
             [str(self.launcher), "--version"],
@@ -173,41 +189,111 @@ class UpdateFlowTests(unittest.TestCase):
         self.assertIn("pid 42", out)
 
     def test_an_install_already_current_says_so(self) -> None:
-        self.write_record(version="0.14.0")
-        _, _, out = self.run_update()
+        self.write_record()
+        _, _, out = self.run_update(versions=("0.14.0", "0.14.0"), fingerprints=("same", "same"))
         self.assertIn("was already the latest", out)
         self.assertNotIn("pid 42", out)
 
-    def test_dry_run_runs_nothing(self) -> None:
+    def test_new_code_with_the_same_version_lists_the_old_servers(self) -> None:
+        # A pull between releases, or a formula revision, changes the code but not VERSION.
+        self.write_record(source="uv")
+        _, _, out = self.run_update(versions=("0.14.0", "0.14.0"), fingerprints=("before", "after"))
+        self.assertIn("newer code with the same version", out)
+        self.assertIn("pid 42", out)
+
+    def test_dry_run_runs_nothing_but_the_version_probe(self) -> None:
         self.write_record(source="uv")
         code, calls, out = self.run_update("--dry-run")
-        self.assertEqual((code, calls), (0, []))
+        self.assertEqual((code, calls), (0, [[str(self.launcher), "--version"]]))
         self.assertIn("[dry-run] uv tool upgrade a-mail", out)
         self.assertIn(f"[dry-run] {self.launcher} setup --home {self.home} --from-record", out)
 
-    def test_a_refused_update_changes_nothing(self) -> None:
+    def test_a_refused_update_runs_no_upgrade(self) -> None:
         self.write_record(source="pip")
-        with mock.patch.object(amail.sys, "prefix", "/usr"), mock.patch.object(amail.sys, "base_prefix", "/usr"):
+        with mock.patch.object(amail, "_python_in_venv", return_value=False):
             with self.assertRaises(amail.AmailError) as caught:
                 self.run_update()
         self.assertIn("own environment", str(caught.exception))
 
-    @unittest.skipIf(amail.os.name == "nt", "the launcher is a shell script outside Windows")
-    def test_the_new_version_runs_through_the_launcher(self) -> None:
-        self.assertEqual(amail._setup_runner({"launcher": str(self.launcher)}, self.home), [str(self.launcher)])
-
-    @unittest.skipIf(amail.os.name != "nt", "Windows runs the recorded Python and CLI")
-    def test_windows_runs_the_recorded_python_and_cli(self) -> None:
-        record = {"python": "C:/venv/Scripts/python.exe", "cli": "C:/venv/Lib/site-packages/amail/cli.py"}
-        self.assertEqual(amail._setup_runner(record, self.home), [record["python"], record["cli"]])
-
-    def test_check_reports_without_changing_anything(self) -> None:
+    def test_check_compares_the_installed_code_not_the_record(self) -> None:
+        # The record says 0.13.0, but the code was pulled to 0.14.1 by hand.
         self.write_record()
         with mock.patch.object(amail, "latest_version", return_value={"latest": "0.14.1", "reason": None}):
-            code, calls, out = self.run_update("--check", "--json")
-        self.assertEqual((code, calls), (0, []))
-        self.assertEqual(json.loads(out), {"installed": "0.13.0", "latest": "0.14.1", "source": "pipx",
-                                           "update_available": True, "reason": None})
+            code, calls, out = self.run_update("--check", "--json", versions=("0.14.1",))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"installed": "0.14.1", "latest": "0.14.1", "source": "pipx",
+                                           "update_available": False, "refusal": None, "reason": None})
+
+    def test_check_says_when_the_update_would_be_refused(self) -> None:
+        self.write_record(source="pip")
+        with mock.patch.object(amail, "latest_version", return_value={"latest": "0.15.0", "reason": None}), \
+                mock.patch.object(amail, "_python_in_venv", return_value=False):
+            _, _, out = self.run_update("--check")
+        self.assertIn("0.15.0 is available, but 'amail update' would refuse", out)
+
+
+class RunnerTests(unittest.TestCase):
+    @unittest.skipIf(amail.os.name == "nt", "Homebrew's opt link is a symlink")
+    def test_brew_runs_the_new_formulas_console_script_through_opt(self) -> None:
+        # After `brew upgrade` the old Cellar folder is gone, and the formula may use a newer Python.
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp).resolve()
+            new_bin = prefix / "Cellar" / "a-mail" / "0.14.1" / "libexec" / "bin"
+            new_bin.mkdir(parents=True)
+            (new_bin / "amail").write_text("#!/bin/sh\n", encoding="utf-8")
+            (prefix / "opt").mkdir()
+            (prefix / "opt" / "a-mail").symlink_to(prefix / "Cellar" / "a-mail" / "0.14.1")
+            record = {"source": "brew", "python": str(prefix / "Cellar/a-mail/0.14.0/libexec/bin/python")}
+            self.assertEqual(amail._setup_runner(record, prefix / "home"),
+                             [str(prefix / "opt" / "a-mail" / "libexec" / "bin" / "amail")])
+
+    def test_a_package_runs_its_environments_console_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_bin = Path(tmp).resolve() / "venv" / ("Scripts" if amail.os.name == "nt" else "bin")
+            venv_bin.mkdir(parents=True)
+            script = venv_bin / ("amail.exe" if amail.os.name == "nt" else "amail")
+            script.write_text("", encoding="utf-8")
+            record = {"source": "pipx", "python": str(venv_bin / "python")}
+            self.assertEqual(amail._setup_runner(record, Path(tmp)), [str(script)])
+
+    @unittest.skipIf(amail.os.name == "nt", "the launcher is a shell script outside Windows")
+    def test_a_checkout_runs_the_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "amail"
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+            self.assertEqual(amail._setup_runner({"source": "git", "launcher": str(launcher)}, Path(tmp)), [str(launcher)])
+
+    def test_the_venv_check_asks_the_recorded_interpreter(self) -> None:
+        self.assertEqual(amail._python_in_venv(amail.sys.executable), amail.sys.prefix != amail.sys.base_prefix)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([amail.sys.executable, "-m", "venv", "--without-pip", str(Path(tmp) / "v")], check=True)
+            python = Path(tmp) / "v" / ("Scripts/python.exe" if amail.os.name == "nt" else "bin/python")
+            self.assertTrue(amail._python_in_venv(str(python)))
+
+
+class CliWiringTests(unittest.TestCase):
+    def test_the_global_home_reaches_update(self) -> None:
+        args = amail.build_parser().parse_args(["--home", "/somewhere/.a-mail", "update", "--dry-run"])
+        self.assertEqual(amail._setup_amail_home(args, Path("/elsewhere")), Path("/somewhere/.a-mail").resolve())
+        args = amail.build_parser().parse_args(["update", "--home", "/other/.a-mail"])
+        self.assertEqual(amail._setup_amail_home(args, Path("/elsewhere")), Path("/other/.a-mail").resolve())
+
+    def test_a_read_only_subagent_cannot_update(self) -> None:
+        args = amail.build_parser().parse_args(["update"])
+        self.assertEqual(amail._read_only_refused_action(args), "update a-mail")
+
+    def test_only_a_mail_mcp_servers_are_matched(self) -> None:
+        cases = {
+            "/Users/u/.a-mail/bin/amail mcp": True,
+            "/opt/homebrew/opt/a-mail/libexec/bin/python /x/site-packages/amail/cli.py mcp": True,
+            "amail --home /h mcp": True,
+            "C:\\v\\Scripts\\amail.exe mcp": True,
+            "python /x/other-project/cli.py mcp": False,
+            "amail send codex --subject mcp": False,
+            "uv run cli.py serve mcp": False,
+        }
+        for command, expected in cases.items():
+            self.assertEqual(bool(amail._AMAIL_MCP_RE.search(command)), expected, command)
 
 
 class CheckoutEndToEndTests(unittest.TestCase):
