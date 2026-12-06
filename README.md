@@ -41,14 +41,18 @@ Most multi-agent setups route every task through one orchestrator that directs i
 
 You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows.
 
-1. **Install.** Install a-mail (on PyPI as `a-mail-agents`) with one of these, then run `amail setup`, which links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them:
+1. **Install.** Install a-mail with **one** of these package managers (it is on PyPI as `a-mail-agents`):
+
+   | Package manager | Command |
+   | :--- | :--- |
+   | Homebrew (macOS, Linux) | `brew install kelnishi/tap/a-mail` |
+   | pipx | `pipx install a-mail-agents` |
+   | uv | `uv tool install a-mail-agents` |
+
+   Then run `amail setup`, which links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them. Preview the changes first:
 
    ```bash
-   brew install kelnishi/tap/a-mail   # Homebrew (macOS, Linux)
-   pipx install a-mail-agents         # pipx
-   uv tool install a-mail-agents      # uv
-
-   amail setup --dry-run              # preview the changes
+   amail setup --dry-run
    amail setup
    ```
 
