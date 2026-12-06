@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.15.4] - 2026-12-06
+
+### Fixed
+
+- The Claude Code plugin manifest (`plugin/.claude-plugin/plugin.json`) drops its `network` field. Claude Code ignores the field, and the Claude plugin directory's validator flags it as unrecognized and as a field it accepts only from verified organizations. The Codex and Antigravity manifests never had it.
+
 ## [0.15.3] - 2026-12-06
 
 ### Added
