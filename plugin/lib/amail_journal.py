@@ -406,6 +406,22 @@ class _Checker:
         self.last: Optional[Dict[str, Any]] = None
         self.errors: List[Dict[str, Any]] = []
         self.objects_ok: Dict[str, bool] = {}
+        self.anchors: Dict[str, Optional[Dict[str, Any]]] = {}
+
+    def want_anchors(self, anchors: Optional[List[str]]) -> None:
+        for raw in anchors or []:
+            self.anchors.setdefault(str(raw).strip().lower(), None)
+
+    def finish_anchors(self) -> List[Dict[str, Any]]:
+        """One row per anchor; an anchor the chain does not hold is an error."""
+        rows: List[Dict[str, Any]] = []
+        for anchor, found in self.anchors.items():
+            if found is None:
+                self.fail("anchor", 0, None, f"anchor {anchor} is not the hash of any record in the chain")
+                rows.append({"hash": anchor, "found": False})
+            else:
+                rows.append({"hash": anchor, "found": True, **found})
+        return rows
 
     def fail(self, file: str, line: int, seq: Any, problem: str) -> None:
         if len(self.errors) < MAX_REPORTED_ERRORS:
@@ -468,11 +484,15 @@ class _Checker:
         self.last = rec
         self.expect_seq = (seq if isinstance(seq, int) else self.expect_seq) + 1
         self.expect_prev = stored if isinstance(stored, str) else ""
+        if isinstance(stored, str) and stored in self.anchors and self.anchors[stored] is None:
+            self.anchors[stored] = {"seq": seq, "ts": rec.get("ts"), "file": name, "line": line_no}
 
 
-def verify(jdir: Path) -> Dict[str, Any]:
-    """Check every record's hash, the prev chain across month files, every object, and HEAD."""
+def verify(jdir: Path, anchors: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Check every record's hash, the prev chain across month files, every object, and HEAD; and
+    that each anchor (a hash kept elsewhere) is the hash of a record in the chain."""
     checker = _Checker(lambda sha: _read_bytes(object_path(jdir, sha)))
+    checker.want_anchors(anchors)
     files = month_files(jdir)
     for path in files:
         try:
@@ -495,7 +515,8 @@ def verify(jdir: Path) -> Dict[str, Any]:
             warnings.append(f"HEAD names seq {head['seq']}; the chain runs to {last_seq} (HEAD was not updated after a write)")
     elif files and checker.records:
         warnings.append("HEAD is missing or unreadable")
-    return _report(checker, files=[p.name for p in files], warnings=warnings)
+    anchor_rows = checker.finish_anchors()
+    return _report(checker, files=[p.name for p in files], warnings=warnings, anchors=anchor_rows)
 
 
 def _read_bytes(path: Path) -> Optional[bytes]:
@@ -520,7 +541,7 @@ def _report(checker: _Checker, **extra: Any) -> Dict[str, Any]:
     return out
 
 
-def verify_archive(zip_path: Path) -> Dict[str, Any]:
+def verify_archive(zip_path: Path, anchors: Optional[List[str]] = None) -> Dict[str, Any]:
     """Check an export offline: its manifest, every record and the chain within it, and every object."""
     try:
         zf = zipfile.ZipFile(str(zip_path))
@@ -543,6 +564,7 @@ def verify_archive(zip_path: Path) -> Dict[str, Any]:
 
         first_seq = manifest.get("first_seq") or 1
         checker = _Checker(get_object, start_seq=int(first_seq), start_prev=str(manifest.get("first_prev") or ""))
+        checker.want_anchors(anchors)
         listed = manifest.get("files") or []
         journal_names = sorted(n for n in names if n.startswith("journal/") and MONTH_FILE_RE.match(n[len("journal/"):]))
         if [f"journal/{f.get('name')}" for f in listed] != journal_names:
@@ -561,7 +583,8 @@ def verify_archive(zip_path: Path) -> Dict[str, Any]:
         if checker.records:
             if checker.last.get("seq") != manifest.get("last_seq") or checker.last.get("hash") != manifest.get("last_hash"):
                 checker.fail("manifest.json", 0, checker.last.get("seq"), "the last record differs from the manifest's last_seq/last_hash")
-        return _report(checker, archive=str(zip_path), manifest=manifest)
+        anchor_rows = checker.finish_anchors()
+        return _report(checker, archive=str(zip_path), manifest=manifest, anchors=anchor_rows)
 
 
 # --- Export ----------------------------------------------------------------------------------
@@ -638,11 +661,20 @@ def export(
 
 
 def _main(argv: List[str]) -> int:
-    if len(argv) != 2 or argv[0] != "verify-archive":
-        print("usage: amail_journal.py verify-archive FILE.zip", file=sys.stderr)
+    usage = "usage: amail_journal.py verify-archive FILE.zip [--anchor HASH ...]"
+    if len(argv) < 2 or argv[0] != "verify-archive":
+        print(usage, file=sys.stderr)
         return 2
+    anchors: List[str] = []
+    rest = argv[2:]
+    while rest:
+        if rest[0] != "--anchor" or len(rest) < 2:
+            print(usage, file=sys.stderr)
+            return 2
+        anchors.append(rest[1])
+        rest = rest[2:]
     try:
-        report = verify_archive(Path(argv[1]))
+        report = verify_archive(Path(argv[1]), anchors)
     except JournalError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

@@ -74,18 +74,32 @@ Moving the setting does not move existing records: copy the directory to the new
 
 ## The journal never blocks the bus
 
-A send, receive or move succeeds whether or not its journal record does. When an append fails (a full disk, a journal directory that is not writable, `journal.path` pointing at a file), a-mail writes a line to `state/journal-errors.log` — timestamp, event, message id and error — prints one warning, and carries on. Each such line is a **gap**: an event that happened and is missing from the chain. `amail journal status` and `amail journal verify` report the number of gaps; the chain itself verifies, because a gap is a record that was never written, not one that was altered.
+A send, receive or move succeeds whether or not its journal record does. When an append fails (a full disk, a journal directory that is not writable, `journal.path` pointing at a file), a-mail writes a line to `state/journal-errors.log` — timestamp, event, message id and error — prints one warning, and carries on. Each such line is a **gap**: an event that happened and is missing from the chain. `amail journal status` reports the number of gaps. `amail journal verify` lists them and exits 2: the chain itself is intact, because a gap is a record that was never written, not one that was altered, but the journal is incomplete.
 
 ## Commands
 
 | Command | What it does |
 | :--- | :--- |
 | `amail journal status [--json]` | On or off, path, record count, head seq and hash, size on disk, and logged gaps |
-| `amail journal verify [--json]` | Recomputes every record's hash and the `prev` chain across month files, checks every object exists and hashes to its name, and checks `HEAD`. Exit 0 when intact; exit 1 naming the first bad seq, file and line |
-| `amail journal verify --archive FILE.zip [--json]` | The same checks on an export, offline |
+| `amail journal verify [--anchor HASH ...] [--json]` | Recomputes every record's hash and the `prev` chain across month files, checks every object exists and hashes to its name, and checks `HEAD`. Each `--anchor` must be the `hash` of some record in the chain; verify reports its seq and `ts` |
+| `amail journal verify --archive FILE.zip [--anchor HASH ...] [--json]` | The same checks on an export, offline |
 | `amail journal list [--message ID] [--thread ID] [--since ISO] [--until ISO] [--event KIND] [--limit N] [--json]` | Records, oldest first; `--limit` keeps the most recent N |
 | `amail journal export --out FILE.zip [--since ISO] [--until ISO] [--json]` | A zip of every month file holding records in the range (whole files, so each stays checkable), the objects they name, and `manifest.json` |
 | `amail journal import [--json]` | Backfills from the inbox, processing, archive and outbox folders, oldest first |
+
+### Verify exit codes
+
+| Exit | Meaning |
+| :--- | :--- |
+| 0 | The chain is intact, every anchor was found, and no gaps are logged |
+| 1 | The chain is broken (verify names the first bad seq, file and line), or an anchor is not in the chain (verify names it) |
+| 2 | The chain is intact and every anchor was found, but gaps are logged; verify lists them |
+
+An export has no gap log, so `verify --archive` exits 0 or 1. `--json` carries the same verdict in `exit_code`, and MCP `amail_journal` returns it with `operation: verify` (anchors in `anchors`).
+
+### Anchors
+
+`amail journal status` prints the head as one line, `head: <seq> <hash>`, meant to be copied somewhere this machine cannot write: a note on another device, a ticket, a message to a colleague. Later, `amail journal verify --anchor <hash>` checks that the chain holds that record. Anchors taken at different times can be given together (`--anchor` repeats).
 
 MCP clients have the read-only `amail_journal` tool with `operation` = `status`, `verify` or `list` (the same filters, `limit` defaulting to 100). Export and import write files, so they are CLI only.
 
@@ -94,7 +108,7 @@ MCP clients have the read-only `amail_journal` tool with `operation` = `status`,
 `manifest.json` records the range, the files with their SHA-256 and record counts, `record_count`, `first_seq`, `first_prev`, `last_seq`, `last_hash`, the journal's `head_seq` and `head_hash` at export time, the a-mail version, the node and the export time. `verify --archive` checks the files against the manifest, recomputes every hash, follows the chain from `first_prev`, and checks every object. `bin/amail_journal.py` runs on its own, so a machine without a-mail can check an export:
 
 ```bash
-python3 amail_journal.py verify-archive journal-2026-12.zip
+python3 amail_journal.py verify-archive journal-2026-12.zip --anchor <hash>
 ```
 
 ### Import
@@ -104,7 +118,7 @@ A bus that held mail before the journal began has no record of that mail. `amail
 ## What the journal does not prove
 
 - **Imported records are reconstructions.** An `imported` record says a file with that text was in that folder when the import ran; it says nothing about when or how it got there, and its `ts` is the time of the import.
-- **The chain detects edits, not a rewrite.** Anyone who can write the journal directory can recompute every hash and write a new, internally consistent chain; verify then passes. Truncating the last records and editing `HEAD` to match passes too. To catch that, keep something outside this machine's reach: an export on another disk or machine, or the head hash (from `amail journal status`) written down elsewhere. A later chain that contains that hash at that seq has not been rewritten up to that point.
+- **The chain detects edits, not a rewrite.** Anyone who can write the journal directory can recompute every hash and write a new, internally consistent chain; verify then passes. Truncating the last records and editing `HEAD` to match passes too. What detects a full rewrite is an anchor kept off the machine: a head hash from `amail journal status`, written down where this machine cannot change it. `amail journal verify --anchor <hash>` exits 1 unless the chain holds that record, so a rewritten chain fails, and so does one truncated below the anchor's seq. An export kept on another disk or machine serves the same purpose, and `verify --archive … --anchor` checks it against an anchor too.
 - **Gaps are events that went unrecorded.** `state/journal-errors.log` names them, and anyone who can write it can edit it.
 - **Time is this machine's clock.** `ts` comes from the local clock when the record is written; it orders events on this machine, not across machines.
 - **Edits made outside a-mail are invisible.** A message file changed by hand, without an a-mail command, appends no record; the next a-mail event on it stores the changed text as a new object.

@@ -71,8 +71,8 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ## The Journal
 
 ```bash
-~/.a-mail/bin/amail journal status                      # on or off, records, head hash, gaps
-~/.a-mail/bin/amail journal verify                      # exit 1 naming the first record that was edited, removed or reordered
+~/.a-mail/bin/amail journal status                      # on or off, records, gaps, and "head: <seq> <hash>" to keep elsewhere
+~/.a-mail/bin/amail journal verify --anchor <hash>      # exit 1 naming the first record edited, removed or reordered, or a missing anchor
 ~/.a-mail/bin/amail journal list --thread thr_1a2b3c    # what happened to a thread, oldest first
 ~/.a-mail/bin/amail journal export --out ~/journal-2026-12.zip --since 2026-12-01
 ~/.a-mail/bin/amail journal import                      # backfill from mail already on the bus

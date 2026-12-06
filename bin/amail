@@ -5954,17 +5954,42 @@ def journal_status_core(home: Path) -> Dict[str, Any]:
     return out
 
 
-def journal_verify_core(home: Path, archive: Optional[str] = None) -> Dict[str, Any]:
+# `amail journal verify` exit codes. 3 is not used: a-mail exits 3 for a sandbox or temporary error.
+JOURNAL_VERIFY_INTACT = 0
+JOURNAL_VERIFY_BROKEN = 1
+JOURNAL_VERIFY_GAPS = 2
+
+
+def journal_verify_core(
+    home: Path, archive: Optional[str] = None, anchors: Optional[Sequence[str]] = None
+) -> Dict[str, Any]:
+    """Verify the live journal (or an export) and each anchor. `exit_code` is 0 intact, 1 broken or
+    an anchor missing, 2 intact with logged gaps (the live journal only)."""
     jmod = _journal_module()
+    wanted: List[str] = []
+    for raw in anchors or []:
+        anchor = str(raw or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", anchor):
+            raise AmailError(f"An anchor is a record's 64-hex-digit hash (from `amail journal status`), not {raw!r}.")
+        wanted.append(anchor)
     if archive:
         try:
-            return jmod.verify_archive(Path(archive).expanduser())
+            report = jmod.verify_archive(Path(archive).expanduser(), wanted)
         except jmod.JournalError as exc:
             raise AmailError(str(exc)) from exc
-    enabled, jdir = journal_settings(home)
-    report = jmod.verify(jdir)
-    gaps = jmod.read_gaps(journal_errors_path(home))
-    report.update({"enabled": enabled, "path": str(jdir), "gaps": len(gaps), "gap_entries": gaps[-20:]})
+        report["gaps"] = 0
+        report["gap_entries"] = []
+    else:
+        enabled, jdir = journal_settings(home)
+        report = jmod.verify(jdir, wanted)
+        gaps = jmod.read_gaps(journal_errors_path(home))
+        report.update({"enabled": enabled, "path": str(jdir), "gaps": len(gaps), "gap_entries": gaps})
+    if not report["ok"]:
+        report["exit_code"] = JOURNAL_VERIFY_BROKEN
+    elif report["gaps"]:
+        report["exit_code"] = JOURNAL_VERIFY_GAPS
+    else:
+        report["exit_code"] = JOURNAL_VERIFY_INTACT
     return report
 
 
@@ -6092,16 +6117,22 @@ def cmd_journal(args: argparse.Namespace) -> int:
         print(f"journal: {'on' if st['enabled'] else 'off'} ({st['path']})")
         print(f"records: {st['records']}, objects: {st['objects']}, on disk: {st['bytes']} bytes")
         if st["head_seq"] is not None:
-            print(f"head: seq {st['head_seq']} {st['head_hash']}")
+            # One line to copy off this machine: `amail journal verify --anchor <hash>` checks it later.
+            print(f"head: {st['head_seq']} {st['head_hash']}")
         if st["gaps"]:
             print(f"gaps: {st['gaps']} journal write(s) failed; see {st['gaps_log']}")
         return 0
     if sub == "verify":
-        report = journal_verify_core(home, getattr(args, "archive", None))
+        report = journal_verify_core(home, getattr(args, "archive", None), getattr(args, "anchor", None))
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
             where = report.get("archive") or report.get("path")
+            for row in report.get("anchors") or []:
+                if row["found"]:
+                    print(f"anchor {row['hash']}: seq {row['seq']} at {row['ts']}")
+                else:
+                    print(f"anchor {row['hash']}: NOT FOUND in the chain")
             if report["ok"]:
                 print(f"intact: {report['records']} record(s) in {where}, head {report.get('head_hash') or '-'}")
             else:
@@ -6115,8 +6146,10 @@ def cmd_journal(args: argparse.Namespace) -> int:
             for note in report.get("warnings") or []:
                 print(f"note: {note}")
             if report.get("gaps"):
-                print(f"gaps: {report['gaps']} journal write(s) failed and are missing from the chain; see {journal_errors_path(home)}")
-        return 0 if report["ok"] else 1
+                print(f"gaps: {report['gaps']} journal write(s) failed and are missing from the chain ({journal_errors_path(home)}):")
+                for gap in report.get("gap_entries") or []:
+                    print(f"  {gap.get('ts')} {gap.get('event')} {gap.get('message_id') or '-'}: {gap.get('error')}")
+        return int(report["exit_code"])
     if sub == "list":
         listed = journal_list_core(
             home, message=args.message, thread=args.thread, since=args.since, until=args.until,
@@ -12132,9 +12165,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_jstatus = journal_sub.add_parser("status", help="On or off, where it is, records, head, size on disk and logged gaps.")
     p_jstatus.add_argument("--json", action="store_true", help="Output JSON.")
     p_jverify = journal_sub.add_parser(
-        "verify", help="Recompute every hash and the chain, check every object; exit 1 naming the first bad record."
+        "verify",
+        help="Recompute every hash and the chain and check every object. Exit 0 intact; 1 broken (naming the "
+        "first bad record) or an anchor not found; 2 intact but journal writes failed (gaps, listed).",
     )
     p_jverify.add_argument("--archive", metavar="FILE.zip", help="Verify an export instead of the live journal.")
+    p_jverify.add_argument(
+        "--anchor", action="append", metavar="HASH",
+        help="A record hash kept off this machine (from `journal status`); fails unless the chain holds it. Repeatable.",
+    )
     p_jverify.add_argument("--json", action="store_true", help="Output JSON.")
     p_jlist = journal_sub.add_parser("list", help="Journal records, oldest first.")
     p_jlist.add_argument("--message", metavar="ID", help="Only records of this message id.")

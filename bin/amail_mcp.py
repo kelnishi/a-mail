@@ -935,7 +935,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Read the bus's journal, the hash-chained record of every message event (docs/JOURNAL.md). "
             "operation 'status': on or off, path, record count, head seq and hash, size, logged gaps. "
             "'verify': recompute every hash and the chain and check every message object; ok=false names "
-            "the first bad record. 'list': records oldest first, filtered by message, thread, since, until "
+            "the first bad record or a missing anchor, and exit_code is 0 intact, 1 broken, 2 intact with gaps. 'list': records oldest first, filtered by message, thread, since, until "
             "and event, at most 'limit' (default 100, the most recent). Export and import are CLI only."
         ),
         "inputSchema": {
@@ -948,6 +948,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "until": {"type": "string", "description": "list: only records at or before this ISO-8601 time."},
                 "event": {"type": "string", "description": "list: only this event kind (sent, delivered, archived, ...)."},
                 "limit": {"type": "integer", "description": "list: at most this many records, the most recent (default 100)."},
+                "anchors": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "verify: record hashes kept elsewhere; ok=false unless the chain holds each one.",
+                },
             },
             "required": ["operation"],
         },
@@ -1802,7 +1807,10 @@ def amail_journal(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Ses
     if operation == "status":
         return core.journal_status_core(home)
     if operation == "verify":
-        return core.journal_verify_core(home)
+        anchors = arguments.get("anchors") or []
+        if not isinstance(anchors, list):
+            raise core.AmailError("'anchors' is a list of record hashes.")
+        return core.journal_verify_core(home, anchors=[str(a) for a in anchors])
     if operation == "list":
         limit = _int_or_none(core, arguments.get("limit"), "limit")
         return core.journal_list_core(

@@ -331,6 +331,54 @@ class TestJournalIntegrity(JournalTestBase):
         self.assertEqual(report["first_error"]["seq"], 1)
         self.assertIn("altered", report["first_error"]["problem"])
 
+    def test_exit_codes_and_anchors(self) -> None:
+        recs = self._populate()
+        # 0: intact, no gaps.
+        code, report = self.verify()
+        self.assertEqual((code, report["exit_code"], report["gaps"]), (0, 0, 0))
+
+        # status prints the head as one line to copy elsewhere.
+        status = self.run_amail("journal", "status").stdout
+        self.assertIn(f"head: {recs[-1]['seq']} {recs[-1]['hash']}", status)
+
+        # Anchors kept elsewhere: each found one is reported with its seq and ts.
+        code, report = self.verify("--anchor", recs[0]["hash"], "--anchor", recs[-1]["hash"].upper())
+        self.assertEqual(code, 0, report)
+        self.assertEqual(
+            [(a["seq"], a["ts"], a["found"]) for a in report["anchors"]],
+            [(1, recs[0]["ts"], True), (recs[-1]["seq"], recs[-1]["ts"], True)],
+        )
+        text = self.run_amail("journal", "verify", "--anchor", recs[1]["hash"]).stdout
+        self.assertIn(f"anchor {recs[1]['hash']}: seq 2 at {recs[1]['ts']}", text)
+
+        # An anchor the chain does not hold fails with exit 1 and is named.
+        missing = "0" * 64
+        code, report = self.verify("--anchor", recs[0]["hash"], "--anchor", missing)
+        self.assertEqual((code, report["ok"]), (1, False))
+        self.assertIn(missing, report["first_error"]["problem"])
+        self.assertIn(f"anchor {missing}: NOT FOUND", self.run_amail("journal", "verify", "--anchor", missing, expect_ok=False).stdout)
+        bad = self.run_amail("journal", "verify", "--anchor", "not-a-hash", expect_ok=False)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("64-hex-digit", bad.stderr)
+
+        # A full rewrite: a new, internally consistent chain verifies, and only the anchor catches it.
+        month = self.jdir / f"{recs[0]['ts'][:7]}.jsonl"
+        rewritten, prev = [], ""
+        for raw in month.read_text(encoding="utf-8").splitlines():
+            rec = json.loads(raw)
+            rec["subject"] = "Rewritten"
+            rec["prev"] = prev
+            rec.pop("hash")
+            rec["hash"] = amail_journal.record_hash(rec)
+            prev = rec["hash"]
+            rewritten.append(amail_journal.canonical(rec))
+        month.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+        (self.jdir / "HEAD").write_text(json.dumps({"seq": len(rewritten), "hash": prev, "file": month.name}), encoding="utf-8")
+        self.assertEqual(self.verify()[0], 0)
+        code, report = self.verify("--anchor", recs[-1]["hash"])
+        self.assertEqual(code, 1)
+        self.assertIn(recs[-1]["hash"], report["first_error"]["problem"])
+
     def test_identical_text_is_stored_once(self) -> None:
         self.run_amail("init")
         msg = self.send("codex/a", "claude/a", "Same text")
@@ -365,9 +413,14 @@ class TestJournalIntegrity(JournalTestBase):
         self.assertTrue(entry["error"])
         status = json.loads(self.run_amail("journal", "status", "--json").stdout)
         self.assertEqual(status["gaps"], 1)
+        # Intact chain with a logged gap: exit 2, and the gap is listed.
         code, report = self.verify()
-        self.assertEqual((code, report["gaps"]), (0, 1))
-        self.assertIn("gaps: 1", self.run_amail("journal", "verify").stdout)
+        self.assertEqual((code, report["ok"], report["gaps"], report["exit_code"]), (2, True, 1, 2))
+        self.assertEqual(report["gap_entries"][0]["message_id"], msg["id"])
+        text = self.run_amail("journal", "verify", expect_ok=False)
+        self.assertEqual(text.returncode, 2)
+        self.assertIn("gaps: 1", text.stdout)
+        self.assertIn(msg["id"], text.stdout)
 
         # A relative journal.path is refused by config set.
         bad = self.run_amail("config", "set", "journal.path", "relative/dir", expect_ok=False)
@@ -384,7 +437,7 @@ class TestJournalIntegrity(JournalTestBase):
             finally:
                 os.chmod(self.jdir, 0o700)
             self.assertEqual(json.loads(self.run_amail("journal", "status", "--json").stdout)["gaps"], 2)
-            self.assertEqual(self.verify()[0], 0)
+            self.assertEqual(self.verify()[0], 2)
 
     def test_import_backfills_existing_mail_once(self) -> None:
         self.run_amail("init")
@@ -430,10 +483,15 @@ class TestJournalExport(JournalTestBase):
         self.assertTrue(manifest["node"])
         code, report = self.verify("--archive", str(out))
         self.assertEqual(code, 0, report)
+        head = json.loads(self.run_amail("journal", "status", "--json").stdout)["head_hash"]
+        code, report = self.verify("--archive", str(out), "--anchor", head)
+        self.assertEqual((code, report["anchors"][0]["seq"]), (0, 3))
+        code, report = self.verify("--archive", str(out), "--anchor", "f" * 64)
+        self.assertEqual(code, 1)
 
         # The module verifies an export without bin/amail.
         standalone = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "bin" / "amail_journal.py"), "verify-archive", str(out)],
+            [sys.executable, str(REPO_ROOT / "bin" / "amail_journal.py"), "verify-archive", str(out), "--anchor", head],
             capture_output=True, check=False,
         )
         self.assertEqual(standalone.returncode, 0, standalone.stderr)
@@ -553,6 +611,10 @@ class TestJournalMCP(JournalTestBase):
             self.assertEqual((status["enabled"], status["records"]), (True, 1))
             verified = json.loads(tool({"operation": "verify"})["content"][0]["text"])
             self.assertTrue(verified["ok"])
+            self.assertEqual(verified["exit_code"], 0)
+            anchored = json.loads(tool({"operation": "verify", "anchors": [status["head_hash"], "e" * 64]})["content"][0]["text"])
+            self.assertEqual((anchored["ok"], anchored["exit_code"]), (False, 1))
+            self.assertEqual([a["found"] for a in anchored["anchors"]], [True, False])
             listed = json.loads(tool({"operation": "list", "message": msg["id"]})["content"][0]["text"])
             self.assertEqual([r["event"] for r in listed["records"]], ["sent"])
             self.assertTrue(tool({"operation": "export"}).get("isError"))
