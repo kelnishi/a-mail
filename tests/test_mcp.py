@@ -1236,7 +1236,8 @@ sys.exit(1)
         self.assertTrue({"amail_wait", "amail_invocation"} <= names)
         for tool in listed:
             self.assertIn("annotations", tool, tool["name"])
-            self.assertIn("readOnlyHint", tool["annotations"], tool["name"])
+            for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIsInstance(tool["annotations"].get(hint), bool, f"{tool['name']} {hint}")
         by_name = {tool["name"]: tool for tool in listed}
         self.assertTrue(by_name["amail_wait"]["annotations"]["readOnlyHint"])
         self.assertTrue(by_name["amail_invoke"]["annotations"]["destructiveHint"])
