@@ -9506,6 +9506,17 @@ def _json_cfg_module() -> Any:
     return amail_json_cfg
 
 
+def link_target(link: Path) -> str:
+    """A symlink's target as it was written. Windows returns it with the extended-length prefix
+    (\\\\?\\C:\\...), which never equals the path the link was made from."""
+    target = os.readlink(link)
+    for prefix in ("\\\\?\\UNC\\", "\\\\?\\", "\\??\\"):
+        if target.startswith(prefix):
+            rest = target[len(prefix):]
+            return ("\\\\" + rest) if prefix.endswith("UNC\\") else rest
+    return target
+
+
 def stable_install_path(path: str) -> str:
     """A path that survives an upgrade: a Homebrew Cellar version folder becomes its opt link
     (<prefix>/Cellar/a-mail/0.13.0/libexec/... -> <prefix>/opt/a-mail/libexec/...), when that link
@@ -9790,7 +9801,7 @@ class _Setup:
         src = self.skill_copy
         marker = dst.parent / f".{dst.name}.a-mail-copy"
         if dst.is_symlink():
-            if os.readlink(dst) == str(src):
+            if link_target(dst) == str(src):
                 print(f"  [ok] symlink already points to {src} -> {dst}")
                 return
         elif dst.exists():

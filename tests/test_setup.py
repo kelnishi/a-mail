@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -101,6 +102,21 @@ class LauncherTextTests(unittest.TestCase):
         self.assertEqual(text, '@"C:\\Python312\\python.exe" "C:\\src\\a-mail\\bin\\amail" %*\r\n')
 
 
+class LinkTargetTests(unittest.TestCase):
+    # Windows reports a symlink's target with the extended-length prefix; setup compares the target
+    # with the path it links to, so a second run would relink every skill without stripping it.
+    def test_windows_prefixes_are_stripped(self) -> None:
+        cases = {
+            "\\\\?\\C:\\Users\\u\\.a-mail\\share\\SKILL.md": "C:\\Users\\u\\.a-mail\\share\\SKILL.md",
+            "\\??\\C:\\x\\SKILL.md": "C:\\x\\SKILL.md",
+            "\\\\?\\UNC\\server\\share\\SKILL.md": "\\\\server\\share\\SKILL.md",
+            "/Users/u/.a-mail/share/SKILL.md": "/Users/u/.a-mail/share/SKILL.md",
+        }
+        for raw, expected in cases.items():
+            with mock.patch.object(amail.os, "readlink", return_value=raw):
+                self.assertEqual(amail.link_target(Path("ignored")), expected, raw)
+
+
 class SetupRunTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -166,7 +182,7 @@ class SetupRunTests(unittest.TestCase):
     def assert_links_to_copy(self, link: Path) -> None:
         copy = self.home / "share" / "SKILL.md"
         if link.is_symlink():
-            self.assertEqual(Path(os.readlink(link)), copy)
+            self.assertEqual(Path(amail.link_target(link)), copy)
         else:  # Windows without Developer Mode: a managed copy
             self.assertEqual(link.read_bytes(), copy.read_bytes())
 
