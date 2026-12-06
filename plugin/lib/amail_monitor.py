@@ -987,11 +987,13 @@ def render_sections(snap: Dict[str, Any]) -> Dict[str, str]:
         snap["processing"], "picked_up_ms", view + [("poke", "Poke")], can)
     out["s-outbox"] = _h2("Outbox", c["outbox"], "Mail for another node, waiting for a transport") + _msg_table(
         snap["outbox"], "created_ms", view + [("poke", "Poke"), ("archive", "Archive"), ("delete", "Delete")], can)
+    # Built outside the f-string: Python before 3.12 refuses a backslash inside an f-string expression.
+    worker_gone = ' <span class="am-tag am-warnt">worker gone</span>'
     out["s-runs"] = _h2("Subagent runs", c["runs"], "Runs pending or running") + _table(
         ["Age", "Message", "Harness", "Mode", "Status"],
         [f"<tr data-id=\"{_e(r['id'])}\">{_age_cell(r.get('started_ms'))}<td class=\"am-id\">{_e(r['id'])}</td>"
          f"<td>{_e(r.get('harness'))}</td><td>{_e(r.get('mode'))}</td>"
-         f"<td>{_e(r.get('status'))}{'' if r.get('worker_alive') is not False else ' <span class=\"am-tag am-warnt\">worker gone</span>'}</td></tr>"
+         f"<td>{_e(r.get('status'))}{'' if r.get('worker_alive') is not False else worker_gone}</td></tr>"
          for r in snap["runs"]],
     )
     out["s-waits"] = _h2("Waits", c["waits"], "Sessions blocked in amail wait, and the message each waits on") + _table(
