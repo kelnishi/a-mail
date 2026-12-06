@@ -1713,7 +1713,10 @@ def amail_reply(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
     reply_res = core._send_core(home, send_ns)
     archived_res = None
     if not bool(arguments.get("keep_open", False)) and not parent_state.startswith("archive"):
-        archived_res = core._move_core(home, parent_id, "archive", status="completed")
+        archived_res = core._move_core(
+            home, parent_id, "archive", status="completed",
+            journal_actor=reply_res["from"], journal_extra={"reply_id": reply_res["id"]},
+        )
     return {"reply": reply_res, "archived": archived_res}
 
 

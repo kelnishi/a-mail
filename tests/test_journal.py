@@ -556,6 +556,12 @@ class TestJournalMCP(JournalTestBase):
             listed = json.loads(tool({"operation": "list", "message": msg["id"]})["content"][0]["text"])
             self.assertEqual([r["event"] for r in listed["records"]], ["sent"])
             self.assertTrue(tool({"operation": "export"}).get("isError"))
+
+            # An MCP reply journals its archive with the reply's id, as the CLI does.
+            replied = rpc("tools/call", {"name": "amail_reply", "arguments": {"target": msg["id"], "from": "claude/a", "body": "ok"}})
+            reply_id = json.loads(replied["result"]["content"][0]["text"])["reply"]["id"]
+            archived = self.one("archived", msg["id"])
+            self.assertEqual((archived["extra"]["reply_id"], archived["actor"]), (reply_id, "claude/a"))
         finally:
             if proc.stdin:
                 proc.stdin.close()
