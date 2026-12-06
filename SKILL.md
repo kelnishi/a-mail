@@ -76,7 +76,7 @@ Inspect what follows `/a-mail` (or the user's request) and route immediately:
 | :--- | :--- |
 | `/a-mail` *(no arguments, or "check mail", "did Opus reply?")* | Run **Workflow 2: Check Inbox & Gate** (`amail_check` or `amail check <self>`). |
 | `/a-mail <recipient> <message / task>` *(e.g. `/a-mail Opus review this`, `/a-mail t3.agy check tests`, `/a-mail codex@gpu-box run benchmarks`)* | Run **Workflow 1: Compose & Send** with `--to <recipient>`, drafting the brief from `<message / task>` + current conversation context. |
-| Natural-language delegation to another model/harness/UI *(e.g. "Have Neon review this document", "Ask Opus to do it", "Send this to t3.claude", "Get a second opinion from Codex")* | Treat identically to `/a-mail <recipient> <task>` and run **Workflow 1** immediately (passing the model/harness/UI alias such as `Neon`, `Opus`, `t3.claude`, `codex` as `--to`). |
+| Natural-language delegation to another model/harness/UI *(e.g. "Have Neon review this document", "Ask Opus to do it", "Send this to t3.claude", "Get a second opinion from Codex")* | If your harness's own session messaging reaches that session, use it instead (guardrail 8, **Native Messaging First**). Otherwise treat it identically to `/a-mail <recipient> <task>` and run **Workflow 1** immediately (passing the model/harness/UI alias such as `Neon`, `Opus`, `t3.claude`, `codex` as `--to`). |
 | `/a-mail send` *(no recipient given)* | Call `amail_agents` (or read `~/.a-mail/config.json`), show valid addresses (using an interactive multiple-choice picker if available), and then run **Workflow 1**. |
 | `/a-mail reply <thread_name\|id> <message>` | Run **Workflow 3** (`amail_reply` or `amail reply`). |
 | `/a-mail reject <thread_name\|id> [reason]` | Run **Workflow 3** (`amail_reject` or `amail reject`). |
@@ -238,6 +238,18 @@ Every session has a symmetric **`<ui>.<harness>/<scope>`** address so installed 
        without replying.
      - `no`: FYI, handoff whose deliverable goes to a PR/commit, or final reply
        closing the thread — **do not reply back**.
+8. **Native Messaging First (a-mail Is the Fallback)**:
+   - When your harness can message the recipient session itself (Claude
+     Code's session messaging between Claude sessions, for example), use
+     that, not a-mail. Native messages arrive directly, under the harness's
+     own identity and permission checks, and nobody has to carry them.
+   - a-mail covers what native messaging cannot reach: a chat app talking to
+     a coding session, sessions in different harnesses (Claude Code to Codex
+     or Antigravity), and platforms or machines outside a harness's own
+     messaging.
+   - When the user names a session, check the harness's own list of sessions
+     before composing an a-mail; a session on that list is a native
+     recipient.
 
 ---
 
@@ -247,6 +259,8 @@ Use this workflow when the user asks to send a task, handoff, or question to
 another agent.
 
 1. **Check whether an a-mail is warranted**:
+   - Ask: *"Can my harness's own session messaging reach the recipient?"* If
+     so, **send it that way instead** (guardrail 8).
    - Ask: *"Is this content already available to the recipient elsewhere (PR,
      commit, issue), or is it just an acknowledgement / 'ready for review'
      ping?"* If so, **do not send an a-mail** — report to the user in chat
