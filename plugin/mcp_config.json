@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "a-mail": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/lib/amail",
+        "mcp"
+      ],
+      "env": {
+        "AMAIL_DEFAULT_AGENT": "antigravity"
+      }
+    }
+  }
+}

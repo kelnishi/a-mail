@@ -1,0 +1,15 @@
+{
+  "name": "a-mail",
+  "description": "The a-mail plugin: a local mailbox for handing work between AI coding sessions.",
+  "owner": {
+    "name": "Kelvin Nishikawa",
+    "url": "https://github.com/kelnishi"
+  },
+  "plugins": [
+    {
+      "name": "a-mail",
+      "source": "./plugin",
+      "description": "Hand work between Claude Code, Codex and Antigravity sessions through a local mailbox. Every request waits for your approval, and nothing leaves your machine."
+    }
+  ]
+}

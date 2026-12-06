@@ -43,6 +43,11 @@ harnesses through a shared local bus at `~/.a-mail/`.
 - **Fallback (CLI)**: Otherwise use `~/.a-mail/bin/amail ...` via shell
   commands. For `/a-mail send` without MCP, you can read `~/.a-mail/config.json`
   with your file-reading tool to list known agents without shelling out.
+- **Installed as a plugin**: when this skill came with the a-mail plugin and
+  `~/.a-mail/bin/amail` does not exist, the CLI is the plugin's own copy: run
+  `python3 <plugin folder>/lib/amail ...` wherever this skill says
+  `~/.a-mail/bin/amail ...`. The plugin folder is two levels above this
+  `SKILL.md` (`<plugin folder>/skills/a-mail/SKILL.md`).
 
 All safety guardrails (untrusted-body boundary, mandatory human approval gate,
 no secrets, honest Coda reporting, passive watchers / opt-in subagents) apply identically

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1228,6 +1229,14 @@ sys.exit(1)
         bad = self.rpc("tools/call", {"name": "amail_post", "arguments": dict(args, params={"subject": "codex Hi", "message_id": "m-2"})})
         self.assertTrue(bad["result"].get("isError"))
         self.assertIn("rejected:", bad["result"]["content"][0]["text"])
+
+    def test_mcp_server_info_reports_the_amail_version(self) -> None:
+        info = self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})[
+            "result"
+        ]["serverInfo"]
+        source = (Path(__file__).resolve().parent.parent / "bin" / "amail").read_text(encoding="utf-8")
+        version = re.search(r'^VERSION = "([^"]+)"', source, re.M).group(1)
+        self.assertEqual(info, {"name": "a-mail", "version": version})
 
     def test_mcp_wait_is_bounded_and_tools_are_annotated(self) -> None:
         self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t3code"}})

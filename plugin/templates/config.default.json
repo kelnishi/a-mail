@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "node": null,
+  "agents": {
+    "antigravity": {
+      "display_name": "Antigravity",
+      "skill_dir": "~/.gemini/config/skills/a-mail"
+    },
+    "claude": {
+      "display_name": "Claude Code",
+      "skill_dir": "~/.claude/skills/a-mail"
+    },
+    "codex": {
+      "display_name": "Codex",
+      "skill_dir": "~/.codex/skills/a-mail"
+    }
+  },
+  "notifications": {
+    "enabled": true,
+    "backend": "auto",
+    "sound": "default",
+    "max_subject_length": 80
+  },
+  "coda": {
+    "enabled": true,
+    "always_append": true
+  },
+  "routing": {
+    "inherit_scope": true,
+    "inherit_ui": false,
+    "receive_unqualified_ui": true,
+    "hint_unqualified_inbox": true,
+    "confirm_local_send": false
+  },
+  "subagent": {
+    "enabled": false,
+    "allow_antigravity": true,
+    "allow_claude": true,
+    "allow_codex": true,
+    "timeout": 300,
+    "agy_bin": "agy",
+    "agy_model": "",
+    "claude_bin": "claude",
+    "claude_model": "",
+    "codex_bin": "codex",
+    "codex_model": ""
+  }
+}

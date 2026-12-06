@@ -1,0 +1,11 @@
+{
+  "a-mail-inbox": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./lib/amail hook-check antigravity --format antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

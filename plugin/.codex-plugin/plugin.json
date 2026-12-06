@@ -1,0 +1,25 @@
+{
+  "name": "a-mail",
+  "version": "0.13.4",
+  "description": "Hand work between Claude Code, Codex and Antigravity sessions through a local mailbox. Every request waits for your approval, and nothing leaves your machine.",
+  "author": {
+    "name": "Kelvin Nishikawa",
+    "url": "https://github.com/kelnishi"
+  },
+  "homepage": "https://github.com/kelnishi/a-mail",
+  "repository": "https://github.com/kelnishi/a-mail",
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "messaging",
+    "handoff",
+    "mcp",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "multi-agent"
+  ],
+  "mcpServers": "./.codex-mcp.json",
+  "hooks": "./hooks/codex.json",
+  "skills": "./skills/"
+}
