@@ -8,16 +8,17 @@
   Email for your AI coding agents. Hand work between Claude Code, Codex and Antigravity through a local mailbox, and approve every request before an agent acts on it.
 </p>
 
-<p align="center">
-  <a href="https://pypi.org/project/a-mail-agents/"><img src="https://img.shields.io/pypi/v/a-mail-agents?label=pypi%20a-mail-agents" alt="PyPI: a-mail-agents" /></a>
-  <img src="https://img.shields.io/badge/brew-kelnishi%2Ftap%2Fa--mail-FBB040?logo=homebrew&amp;logoColor=white" alt="Homebrew: brew install kelnishi/tap/a-mail" />
-  <a href="https://github.com/kelnishi/a-mail/actions/workflows/test.yml"><img src="https://github.com/kelnishi/a-mail/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/kelnishi/a-mail" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/dependencies-none-brightgreen" alt="No third-party dependencies" />
-  <a href="https://m8ven.ai/mcp/kelnishi-a-mail-2tnqep?s=readme"><img src="https://m8ven.ai/badge/mcp/kelnishi-a-mail-2tnqep?variant=verified" alt="M8ven Verified" /></a>
-  <a href="https://m8ven.ai/mcp/kelnishi-a-mail-2tnqep?s=readme"><img src="https://m8ven.ai/badge/mcp/kelnishi-a-mail-2tnqep" alt="M8ven Score" /></a>
-</p>
+<div align="center">
+
+[![PyPI: a-mail-agents](https://img.shields.io/pypi/v/a-mail-agents?label=pypi%20a-mail-agents)](https://pypi.org/project/a-mail-agents/)
+![Homebrew: brew install kelnishi/tap/a-mail](https://img.shields.io/badge/brew-kelnishi%2Ftap%2Fa--mail-FBB040?logo=homebrew&logoColor=white)
+[![Tests](https://github.com/kelnishi/a-mail/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/kelnishi/a-mail/actions/workflows/test.yml)
+[![MIT License](https://img.shields.io/github/license/kelnishi/a-mail)](LICENSE)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![No third-party dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+[![M8ven Score](https://m8ven.ai/badge/mcp/kelnishi/a-mail)](https://m8ven.ai/mcp/kelnishi/a-mail?s=readme)
+
+</div>
 
 a-mail works with **Antigravity**, **Claude Code**, **Codex**, and any other AI coding harness that supports the `SKILL.md` standard or the Model Context Protocol (MCP). It is a skill, a CLI and a local MCP server, written in standard-library Python.
 
