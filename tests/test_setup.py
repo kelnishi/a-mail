@@ -19,6 +19,7 @@ from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_DIR = REPO_ROOT / "skills" / "a-mail"
 AMAIL_BIN = REPO_ROOT / "bin" / "amail"
 
 _loader = importlib.machinery.SourceFileLoader("amail_setup_under_test", str(AMAIL_BIN))
@@ -230,7 +231,7 @@ class SetupRunTests(unittest.TestCase):
         self.assertIn("mcp_servers.a-mail", codex_toml.read_text(encoding="utf-8"))
 
     def test_setup_places_the_reference_files_beside_each_skill(self) -> None:
-        names = sorted(p.name for p in (REPO_ROOT / "references").glob("*.md"))
+        names = sorted(p.name for p in (SKILL_DIR / "references").glob("*.md"))
         self.assertTrue(names)
         shared = self.home / "share" / "references"
         stale = shared / "retired.md"
@@ -241,11 +242,11 @@ class SetupRunTests(unittest.TestCase):
         for link in self.skill_links():
             for name in names:
                 ref = link.parent / "references" / name
-                self.assertEqual(ref.read_bytes(), (REPO_ROOT / "references" / name).read_bytes(), ref)
+                self.assertEqual(ref.read_bytes(), (SKILL_DIR / "references" / name).read_bytes(), ref)
                 if ref.is_symlink():
                     self.assertEqual(Path(amail.link_target(ref)), shared / name)
         # SKILL.md names each file it points to, and each one ships.
-        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
         for name in names:
             self.assertIn(f"references/{name}", skill)
         for cited in re.findall(r"references/([a-z-]+\.md)", skill):
@@ -254,7 +255,7 @@ class SetupRunTests(unittest.TestCase):
     def test_setup_writes_stable_paths_and_records_the_install(self) -> None:
         self.setup()
         copy = self.home / "share" / "SKILL.md"
-        self.assertEqual(copy.read_bytes(), (REPO_ROOT / "SKILL.md").read_bytes())
+        self.assertEqual(copy.read_bytes(), (SKILL_DIR / "SKILL.md").read_bytes())
         for link in self.skill_links():
             self.assert_links_to_copy(link)
         notifier = self.home / "bin" / "amail-notify.sh"
@@ -262,7 +263,7 @@ class SetupRunTests(unittest.TestCase):
         # This run is from a checkout: outside Windows, the home's skill and notifier are links into
         # it, so a pull updates them with the CLI.
         if os.name != "nt":
-            self.assertEqual(Path(os.readlink(copy)), REPO_ROOT / "SKILL.md")
+            self.assertEqual(Path(os.readlink(copy)), SKILL_DIR / "SKILL.md")
             self.assertEqual(Path(os.readlink(notifier)), (REPO_ROOT / "bin" / "amail-notify.sh").resolve())
 
         cli = os.path.realpath(AMAIL_BIN)

@@ -23,10 +23,10 @@ Please keep these invariants in mind when proposing changes:
 | `bin/amail` | Deterministic Python 3.9+ CLI helper (`check`, `reply`, `reject`, `send`, `list`, `read`, `move`, `receive`, `node`, `agents`, `count`, `hook-check`, `mcp`, `setup`, `uninstall`) |
 | `bin/amail_mcp.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server with session self-identification |
 | `bin/amail-notify.sh` | Passive macOS frontmatter-parsing notifier (`launchd` `WatchPaths` / `fswatch`) |
-| `SKILL.md` | Canonical universal skill symlinked into AI coding harnesses |
+| `skills/a-mail/` | The canonical skill, `SKILL.md` with its `references/`, which setup links into AI coding harnesses. It has a folder of its own so that `npx skills add kelnishi/a-mail` installs the skill and nothing else; `plugin/skills/a-mail/` is a copy that `packaging/build_plugin.py` writes |
 | `install.sh` / `uninstall.sh` | Development install from a checkout: each finds Python 3.9+ and runs `amail setup` / `amail uninstall` from `bin/amail` |
 | `templates/` | Default `config.json` and `launchd` `.plist` templates |
-| `pyproject.toml`, `pkg/amail/` | The `a-mail-agents` Python package (command `amail`). A wheel maps `bin/amail` to `amail/cli.py` and puts `SKILL.md`, `relays/`, `templates/` and `transports/` beside it, so the repository keeps one layout for checkouts and packages |
+| `pyproject.toml`, `pkg/amail/` | The `a-mail-agents` Python package (command `amail`). A wheel maps `bin/amail` to `amail/cli.py` and puts `skills/`, `relays/`, `templates/` and `transports/` beside it, so the repository keeps one layout for checkouts and packages |
 | `packaging/homebrew-tap/` | The Homebrew tap's formula, its daily update workflow and the script it runs; the source of `kelnishi/homebrew-tap` |
 | `tests/` | Unit and integration test suites (`test_amail.py`, `test_mcp.py`, `test_notify.sh`), and `check_package.py`, which checks an installed wheel |
 
@@ -63,7 +63,7 @@ To test your changes against your local installation, run:
 
 - Keep PRs focused on a single feature, bug fix, or platform improvement.
 - Add or update tests in `tests/test_amail.py`, `tests/test_mcp.py`, or `tests/test_notify.sh`.
-- Update `SKILL.md` and `README.md` if you add or change CLI flags, MCP tools, or address formats.
+- Update `skills/a-mail/SKILL.md` and `README.md` if you add or change CLI flags, MCP tools, or address formats.
 - Verify no personal paths, tokens, or `.env` values appear in your diff.
 - Ensure all test suites pass cleanly before opening a PR.
 

@@ -26,17 +26,17 @@ def fail(message: str) -> None:
 
 
 def run(cmd: list, env: dict, stdin: str = "") -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, timeout=60)
+    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
     if proc.returncode != 0:
         fail(f"{' '.join(map(str, cmd))} exited {proc.returncode}: {proc.stderr.strip()[-400:]}")
     return proc
 
 
 def shipped_tree(checkout: Path) -> list:
-    """Every file under references/, relays/, templates/ and transports/ that the wheel maps into the package:
+    """Every file under skills/, relays/, templates/ and transports/ that the wheel maps into the package:
     the tracked ones when git can list them, else every file but bytecode."""
-    dirs = ["references", "relays", "templates", "transports"]
-    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z", *dirs], capture_output=True, text=True)
+    dirs = ["skills", "relays", "templates", "transports"]
+    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z", *dirs], capture_output=True, text=True, encoding="utf-8")
     if listed.returncode == 0 and listed.stdout:
         return sorted(p for p in listed.stdout.split("\0") if p)
     found = []
@@ -55,7 +55,7 @@ def main() -> None:
     if package_dir == checkout / "pkg" / "amail" or not (package_dir / "cli.py").is_file():
         fail(f"imported amail from the checkout ({package_dir}), not from an installed package")
 
-    for rel in ["SKILL.md", "amail_mcp.py", "amail_json_cfg.py", "amail-notify.sh"] + shipped_tree(checkout):
+    for rel in ["amail_mcp.py", "amail_json_cfg.py", "amail-notify.sh"] + shipped_tree(checkout):
         if not (package_dir / rel).is_file():
             fail(f"the package has no {rel}")
     if cli.ASSET_ROOT != package_dir:

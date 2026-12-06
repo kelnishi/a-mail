@@ -133,7 +133,7 @@ AMAIL_HOME="$FAKE_HOME/.a-mail" "$FAKE_HOME/.a-mail/bin/amail" count >/dev/null
 # home, and each harness links to the home's skill copy.
 [[ -x "$FAKE_HOME/.a-mail/bin/amail-notify.sh" && "$(readlink "$FAKE_HOME/.a-mail/bin/amail-notify.sh")" == "$NOTIFY_BIN" ]] \
   || fail "Expected the notifier at $FAKE_HOME/.a-mail/bin/amail-notify.sh to link to the checkout's $NOTIFY_BIN"
-cmp -s "$REPO_ROOT/SKILL.md" "$FAKE_HOME/.a-mail/share/SKILL.md" || fail "Expected the skill copied to .a-mail/share/SKILL.md"
+cmp -s "$REPO_ROOT/skills/a-mail/SKILL.md" "$FAKE_HOME/.a-mail/share/SKILL.md" || fail "Expected the skill copied to .a-mail/share/SKILL.md"
 for link in \
   "$FAKE_HOME/.gemini/config/skills/a-mail/SKILL.md" \
   "$FAKE_HOME/.claude/skills/a-mail/SKILL.md" \

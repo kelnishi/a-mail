@@ -44,7 +44,7 @@ class PluginBundleTests(unittest.TestCase):
     def test_the_skill_body_fits_antigravitys_limit(self) -> None:
         # Antigravity loads only the first 24,000 bytes of a skill's body (after the frontmatter), and
         # `agy plugin validate --strict` fails past it. Detail belongs in references/.
-        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        text = (REPO_ROOT / "skills" / "a-mail" / "SKILL.md").read_text(encoding="utf-8")
         body = text.split("\n---\n", 1)[1]
         self.assertLessEqual(len(body.encode("utf-8")), 24000)
 
