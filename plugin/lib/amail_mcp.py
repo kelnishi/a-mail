@@ -929,6 +929,29 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "required": ["via", "body"],
         },
     },
+    {
+        "name": "amail_journal",
+        "description": (
+            "Read the bus's journal, the hash-chained record of every message event (docs/JOURNAL.md). "
+            "operation 'status': on or off, path, record count, head seq and hash, size, logged gaps. "
+            "'verify': recompute every hash and the chain and check every message object; ok=false names "
+            "the first bad record. 'list': records oldest first, filtered by message, thread, since, until "
+            "and event, at most 'limit' (default 100, the most recent). Export and import are CLI only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["status", "verify", "list"], "description": "What to read."},
+                "message": {"type": "string", "description": "list: only records of this message id."},
+                "thread": {"type": "string", "description": "list: only records of this thread id."},
+                "since": {"type": "string", "description": "list: only records at or after this ISO-8601 time."},
+                "until": {"type": "string", "description": "list: only records at or before this ISO-8601 time."},
+                "event": {"type": "string", "description": "list: only this event kind (sent, delivered, archived, ...)."},
+                "limit": {"type": "integer", "description": "list: at most this many records, the most recent (default 100)."},
+            },
+            "required": ["operation"],
+        },
+    },
 ]
 
 
@@ -1024,6 +1047,13 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     },
     "amail_relays": {
         "title": "List relays",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "amail_journal": {
+        "title": "Read the journal",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,
@@ -1764,6 +1794,26 @@ def amail_post(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessio
         raise core.AmailError(f"rejected: {exc}") from exc
 
 
+def amail_journal(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
+    operation = _str_or_none(arguments.get("operation"))
+    if operation == "status":
+        return core.journal_status_core(home)
+    if operation == "verify":
+        return core.journal_verify_core(home)
+    if operation == "list":
+        limit = _int_or_none(core, arguments.get("limit"), "limit")
+        return core.journal_list_core(
+            home,
+            message=_str_or_none(arguments.get("message")),
+            thread=_str_or_none(arguments.get("thread")),
+            since=_str_or_none(arguments.get("since")),
+            until=_str_or_none(arguments.get("until")),
+            event=_str_or_none(arguments.get("event")),
+            limit=100 if limit is None else limit,
+        )
+    raise core.AmailError("operation must be one of: status, verify, list.")
+
+
 # Each MCP tool's handler is the function of the same name.
 TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_whoami": amail_whoami,
@@ -1786,6 +1836,7 @@ TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_reject": amail_reject,
     "amail_relays": amail_relays,
     "amail_post": amail_post,
+    "amail_journal": amail_journal,
 }
 
 
@@ -1824,7 +1875,8 @@ SERVER_STALE_NOTICE = (
 def _code_stamp(core: Any) -> Tuple[Optional[float], ...]:
     """Modification times of the files this server runs, to notice an update while it runs."""
     stamps: List[Optional[float]] = []
-    for path in (getattr(core, "AMAIL_SCRIPT_PATH", None), __file__):
+    journal_module = os.path.join(os.path.dirname(os.path.realpath(__file__)), "amail_journal.py")
+    for path in (getattr(core, "AMAIL_SCRIPT_PATH", None), __file__, journal_module):
         try:
             stamps.append(os.stat(os.path.realpath(str(path))).st_mtime)
         except (OSError, TypeError):

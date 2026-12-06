@@ -2,6 +2,16 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.15.0] - 2026-12-06
+
+### Added
+
+- The journal ([docs/JOURNAL.md](docs/JOURNAL.md)): every message event — `sent`, `delivered`, `picked_up`, `claimed`, `released`, `archived`, `retracted`, `endorsement_minted`/`extended`/`revoked`, `invoke_started`/`finished` — is appended to a hash-chained log in `<a-mail home>/journal/`, one `YYYY-MM.jsonl` file per month, with each distinct message text stored once under `journal/objects/`. A message file on the bus keeps only its latest state, and cleaning up the archive deletes it; the journal keeps what happened for forensics and compliance. It is on by default and keeps full bodies (`journal.enabled`, `journal.path` in `config.json`). Spend codes, mint PINs and lease tokens never enter it.
+- A journal write that fails never fails the bus: the event is logged to `state/journal-errors.log`, and `status` and `verify` report it as a gap.
+- `amail journal status | verify | list | export | import`. `verify` recomputes every hash and the chain across month files and checks every object, exiting 1 with the first bad seq. `export` writes a zip with a manifest that `verify --archive` (or `bin/amail_journal.py verify-archive` on its own) checks offline. `import` backfills mail already on the bus as unwitnessed records.
+- MCP `amail_journal` (read-only): `operation` = `status`, `verify` or `list`.
+- `bin/amail_journal.py`, standard library only, holds the chain's reader and writer.
+
 ## [0.14.4] - 2026-12-06
 
 ### Fixed

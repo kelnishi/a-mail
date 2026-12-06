@@ -98,7 +98,7 @@ class TestAmailMCP(unittest.TestCase):
     def test_server_reports_when_its_code_changes_on_disk(self) -> None:
         copy_bin = Path(self._tmpdir.name) / "bin"
         copy_bin.mkdir()
-        for name in ("amail", "amail_mcp.py"):
+        for name in ("amail", "amail_mcp.py", "amail_journal.py"):
             shutil.copy2(AMAIL_BIN.parent / name, copy_bin / name)
         env = dict(self.env, AMAIL_AGENT="cli.claude/a-mail")
         proc = subprocess.Popen(

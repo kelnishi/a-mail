@@ -34,6 +34,11 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier and setup instructions |
 | `~/.a-mail/bin/amail relays package <relay> [--json]` | Build a relay's chat skill (ZIP and `SKILL.md`) under `~/.a-mail/chat-skills/` (Workflow 5) |
 | `~/.a-mail/bin/amail post --via <relay> --request <json-file>` | File one relay message as gateway mail (Workflow 2, step 0; MCP `amail_post`). The JSON file holds `params`, `body` and `attachments`, so source text never reaches the shell |
+| `~/.a-mail/bin/amail journal status [--json]` | The journal (docs/JOURNAL.md): on or off, its path, record count, head seq and hash, size on disk, and logged gaps (MCP `amail_journal` with `operation: status`) |
+| `~/.a-mail/bin/amail journal verify [--archive <file.zip>] [--json]` | Recompute every record's hash and the chain across month files, and check every message object; exit 1 naming the first bad seq and file. `--archive` checks an export offline (MCP `operation: verify`) |
+| `~/.a-mail/bin/amail journal list [--message <id>] [--thread <id>] [--since <ISO>] [--until <ISO>] [--event <kind>] [--limit N] [--json]` | Journal records, oldest first (MCP `operation: list`) |
+| `~/.a-mail/bin/amail journal export --out <file.zip> [--since <ISO>] [--until <ISO>] [--json]` | Zip the month files covering the range, their message objects and a manifest, for safekeeping off this machine (CLI only) |
+| `~/.a-mail/bin/amail journal import [--json]` | Backfill the journal from the mail already in inbox, processing, archive and outbox, as unwitnessed `imported` records; skips journaled ids (CLI only) |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |

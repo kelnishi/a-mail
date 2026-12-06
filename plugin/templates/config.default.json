@@ -25,6 +25,10 @@
     "enabled": true,
     "always_append": true
   },
+  "journal": {
+    "enabled": true,
+    "path": ""
+  },
   "routing": {
     "inherit_scope": true,
     "inherit_ui": false,
