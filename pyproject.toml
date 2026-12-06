@@ -1,4 +1,4 @@
-# The `a-mail` package for PyPI. A wheel maps the repository's files into one `amail` package
+# The `a-mail-agents` package for PyPI (PyPI refuses `a-mail`, too close to the existing `AMail`). A wheel maps the repository's files into one `amail` package
 # (see force-include below), so a checkout keeps its own layout and runs unchanged.
 
 [build-system]
@@ -6,7 +6,7 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "a-mail"
+name = "a-mail-agents"
 dynamic = ["version"]
 description = "A local message bus that lets AI coding sessions (Claude Code, Codex, Antigravity) hand work to each other."
 readme = "README.md"
@@ -38,13 +38,16 @@ amail = "amail.cli:main"
 # VERSION in bin/amail is the one place the version is written.
 [tool.hatch.version]
 path = "bin/amail"
-pattern = 'VERSION = "(?P<version>[^"]+)"'
+pattern = '(?m)^VERSION = "(?P<version>[^"]+)"'
 
 [tool.hatch.build]
 exclude = ["__pycache__", "*.pyc"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["pkg/amail"]
+# An editable install (`pip install -e .`, `uv sync`) otherwise puts pkg/ on sys.path, where amail/
+# has no cli.py. With this, it installs copies, so a checkout runs bin/amail for live edits.
+dev-mode-exact = true
 
 [tool.hatch.build.targets.wheel.force-include]
 "bin/amail" = "amail/cli.py"

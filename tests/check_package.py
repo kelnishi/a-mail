@@ -1,9 +1,10 @@
-"""Check an installed `a-mail` package, not the checkout it was built from.
+"""Check an installed `a-mail-agents` package, not the checkout it was built from.
 
 CI builds the sdist and the wheel, installs the wheel into a fresh environment, and runs this file
-with that environment's Python from outside the checkout. It fails if the wheel is missing a file
-that a checkout has, or if the `amail` command, `python -m amail`, the MCP server or a relay cannot
-find what they need.
+with that environment's Python from outside the checkout. It fails if the package lacks a file that
+the checkout's tracked relays/, templates/ and transports/ hold (or one of the scripts beside the
+CLI), or if the `amail` command, `python -m amail`, the MCP server or a relay cannot find what they
+need.
 
     python tests/check_package.py   # with the environment's python, from any directory
 """
@@ -31,26 +32,32 @@ def run(cmd: list, env: dict, stdin: str = "") -> subprocess.CompletedProcess:
     return proc
 
 
+def shipped_tree(checkout: Path) -> list:
+    """Every file under relays/, templates/ and transports/ that the wheel maps into the package:
+    the tracked ones when git can list them, else every file but bytecode."""
+    dirs = ["relays", "templates", "transports"]
+    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z", *dirs], capture_output=True, text=True)
+    if listed.returncode == 0 and listed.stdout:
+        return sorted(p for p in listed.stdout.split("\0") if p)
+    found = []
+    for d in dirs:
+        for p in (checkout / d).rglob("*"):
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc":
+                found.append(p.relative_to(checkout).as_posix())
+    return sorted(found)
+
+
 def main() -> None:
     import amail.cli as cli  # the installed package
 
     package_dir = Path(cli.__file__).resolve().parent
     checkout = Path(__file__).resolve().parent.parent
-    if checkout in package_dir.parents:
+    if package_dir == checkout / "pkg" / "amail" or not (package_dir / "cli.py").is_file():
         fail(f"imported amail from the checkout ({package_dir}), not from an installed package")
 
-    for rel in (
-        "SKILL.md",
-        "amail_mcp.py",
-        "amail_json_cfg.py",
-        "amail-notify.sh",
-        "relays/gmail/relay.json",
-        "relays/gmail/a-mail-relay/SKILL.md",
-        "templates/config.default.json",
-        "transports/ssh/amail-ssh-transport",
-    ):
+    for rel in ["SKILL.md", "amail_mcp.py", "amail_json_cfg.py", "amail-notify.sh"] + shipped_tree(checkout):
         if not (package_dir / rel).is_file():
-            fail(f"the wheel has no {rel}")
+            fail(f"the package has no {rel}")
     if cli.ASSET_ROOT != package_dir:
         fail(f"ASSET_ROOT is {cli.ASSET_ROOT}, expected the package folder {package_dir}")
 

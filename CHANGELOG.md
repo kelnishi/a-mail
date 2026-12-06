@@ -6,7 +6,7 @@ All notable changes to **a-mail** are documented in this file.
 
 ### Added
 
-- a-mail builds as a Python package, `a-mail`, whose `amail` command runs without a checkout. `pyproject.toml` maps the repository's files into one `amail` package: `bin/amail` becomes `amail/cli.py`, and the skill, relays, templates and transports sit beside it. A checkout keeps its layout and runs unchanged. The package isn't published yet.
+- a-mail builds as a Python package, `a-mail-agents` (PyPI refuses `a-mail` as too close to the existing `AMail`), whose `amail` command runs without a checkout. `pyproject.toml` maps the repository's files into one `amail` package: `bin/amail` becomes `amail/cli.py`, and the skill, relays, templates and transports sit beside it. A checkout keeps its layout and runs unchanged. The package isn't published yet.
 - CI's `package` job builds the sdist and the wheel, installs the wheel into a fresh environment on Linux, macOS and Windows (Python 3.14; 3.9 on macOS and Windows), and runs `tests/check_package.py` against it outside the checkout.
 
 ### Fixed

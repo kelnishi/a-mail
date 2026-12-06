@@ -26,7 +26,7 @@ Please keep these invariants in mind when proposing changes:
 | `SKILL.md` | Canonical universal skill symlinked into AI coding harnesses |
 | `install.sh` / `uninstall.sh` | Idempotent setup and cleanup scripts |
 | `templates/` | Default `config.json` and `launchd` `.plist` templates |
-| `pyproject.toml`, `pkg/amail/` | The `a-mail` Python package. A wheel maps `bin/amail` to `amail/cli.py` and puts `SKILL.md`, `relays/`, `templates/` and `transports/` beside it, so the repository keeps one layout for checkouts and packages |
+| `pyproject.toml`, `pkg/amail/` | The `a-mail-agents` Python package (command `amail`). A wheel maps `bin/amail` to `amail/cli.py` and puts `SKILL.md`, `relays/`, `templates/` and `transports/` beside it, so the repository keeps one layout for checkouts and packages |
 | `tests/` | Unit and integration test suites (`test_amail.py`, `test_mcp.py`, `test_notify.sh`), and `check_package.py`, which checks an installed wheel |
 
 ---
