@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the release tooling that runs outside this repository's test job: the Homebrew tap's
-formula updater (packaging/homebrew-tap/) and the release workflow's CHANGELOG extraction. Neither
-touches the network."""
+formula updater (packaging/homebrew-tap/), the release workflow's CHANGELOG extraction, and the
+README that PyPI shows as the project page. None touches the network."""
 
 from __future__ import annotations
 
@@ -115,6 +115,32 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertEqual(notes.strip(), body.strip())
         self.assertNotIn("## [", notes)
 
+
+
+class PyPIReadmeTests(unittest.TestCase):
+    """PyPI renders README.md with no repository behind it, so a relative image or link there is a
+    broken image or a 404. Images load from raw.githubusercontent.com through PyPI's and GitHub's
+    image proxies, and documents open on github.com."""
+
+    RAW = "https://raw.githubusercontent.com/kelnishi/a-mail/main/"
+    BLOB = "https://github.com/kelnishi/a-mail/blob/main/"
+
+    def targets(self) -> list:
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        found = re.findall(r'\b(?:src|href)="([^"]+)"', text)
+        found += re.findall(r"\]\(([^)\s]+)\)", text)
+        return found
+
+    def test_every_image_and_link_is_absolute(self) -> None:
+        relative = [u for u in self.targets() if not re.match(r"https?://|#|mailto:", u)]
+        self.assertEqual(relative, [], "README.md links that PyPI cannot resolve")
+
+    def test_every_link_into_this_repository_names_a_file_that_exists(self) -> None:
+        for url in self.targets():
+            for base in (self.RAW, self.BLOB):
+                if url.startswith(base):
+                    path = url[len(base):].split("#", 1)[0].split("?", 1)[0]
+                    self.assertTrue((REPO_ROOT / path).exists(), url)
 
 if __name__ == "__main__":
     unittest.main()
