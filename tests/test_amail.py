@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -36,6 +37,20 @@ class TestAmailCLI(unittest.TestCase):
         self.env["TMPDIR"] = "/tmp"
 
     def tearDown(self) -> None:
+        # A background invocation's worker records its final status a moment before it exits, and
+        # Windows refuses to delete its log while the worker still holds it open, so the folder is
+        # removed with retries before the TemporaryDirectory is closed.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                shutil.rmtree(self._tmpdir.name)
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
         self._tmpdir.cleanup()
 
     def run_amail(
