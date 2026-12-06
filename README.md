@@ -130,6 +130,7 @@ a-mail moves files between agents that you drive:
 - See [CONTRIBUTING.md](https://github.com/kelnishi/a-mail/blob/main/CONTRIBUTING.md) for design invariants, the dev workflow, tests and PR guidelines.
 - See [docs/SUBAGENT-POLICY.md](https://github.com/kelnishi/a-mail/blob/main/docs/SUBAGENT-POLICY.md) for the opt-in subagent policy (`agy -p`, `claude -p`, `codex exec`), safety guardrails, and ToS citations.
 - See [SECURITY.md](https://github.com/kelnishi/a-mail/blob/main/SECURITY.md) for the security model and private vulnerability reporting.
+- See the [Privacy Policy](https://github.com/kelnishi/a-mail/blob/main/docs/PRIVACY.md) for what a-mail stores and what leaves your machine.
 - Licensed under the [MIT License](https://github.com/kelnishi/a-mail/blob/main/LICENSE).
 
 ---
