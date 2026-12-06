@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.15.2"
+VERSION = "0.15.3"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -566,6 +566,29 @@ def address_for_filename(address: str) -> str:
     return address.replace("/", "~")
 
 
+# The bus administrator's address (docs/MONITOR.md). `amail monitor` is the one path that writes mail
+# from it; every other command, MCP tool, transport and relay refuses an address whose harness is admin.
+ADMIN_HARNESS = "admin"
+ADMIN_ADDRESS = ADMIN_HARNESS
+
+
+def is_admin_address(raw: Any) -> bool:
+    """True for `admin` and any address naming admin as its harness or UI part (`cli.admin`, `admin/x@node`)."""
+    text = str(raw or "").strip().lower()
+    if not text:
+        return False
+    agent_part = text.split("@", 1)[0].split("/", 1)[0]
+    return ADMIN_HARNESS in agent_part.split(".")
+
+
+def refuse_admin_identity(raw: Any, field: str = "from") -> None:
+    """Refuse acting as the bus administrator anywhere but `amail monitor`."""
+    if is_admin_address(raw):
+        raise AmailError(
+            f"{field} {str(raw).strip()!r} is the bus administrator's address; only `amail monitor` acts as admin."
+        )
+
+
 def resolve_agent_routing(
     address: Any,
     registered_agents: Optional[Collection[str]] = None,
@@ -607,7 +630,8 @@ def require_resolvable_recipient(
     a typo) is rejected rather than delivered into an inbox no session checks.
     """
     harness, _, model = resolve_agent_routing(to_agent, registered_agents=registered_agents)
-    known = set(DEFAULT_AGENTS)
+    # The administrator reads its inbox in `amail monitor`, so a reply to admin mail lands there.
+    known = set(DEFAULT_AGENTS) | {ADMIN_HARNESS}
     if registered_agents:
         known.update(str(a).strip().lower() for a in registered_agents)
     if harness not in known:
@@ -1418,6 +1442,25 @@ _JOURNAL_MODULE: Any = None
 _JOURNAL_WARNED = False
 
 
+_MONITOR_MODULE: Any = None
+
+
+def _monitor_module() -> Any:
+    """bin/amail_monitor.py, the view and the administrator's actions behind `amail monitor`."""
+    global _MONITOR_MODULE
+    if _MONITOR_MODULE is None:
+        if __package__:  # the installed package: amail.cli
+            from . import amail_monitor  # type: ignore
+        else:  # bin/amail run as a script, beside bin/amail_monitor.py
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import amail_monitor  # type: ignore
+
+        _MONITOR_MODULE = amail_monitor
+    return _MONITOR_MODULE
+
+
 def _journal_module() -> Any:
     global _JOURNAL_MODULE
     if _JOURNAL_MODULE is None:
@@ -2170,7 +2213,10 @@ def _deduplicated_send_result(home: Path, prior_id: str, request_id: str, local_
     return result
 
 
-def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
+def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) -> Dict[str, Any]:
+    """Compose and deliver one message. `as_admin` is `amail monitor`'s path: the sender is exactly
+    `admin`, the recipient is on this node, no ticket rides on it, and the `sent` record is written
+    before the message, so a send the journal cannot record is not made."""
     cfg = load_config(home)
     local_node = get_local_node(cfg)
 
@@ -2189,6 +2235,13 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
         )
     sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
+    if as_admin:
+        if str(sender_raw).strip().lower() != ADMIN_ADDRESS:
+            raise AmailError(f"The monitor sends as {ADMIN_ADDRESS!r} only, never as {sender_raw!r}.")
+        if getattr(args, "ticket", None) or getattr(args, "spend_code", None):
+            raise AmailError("Mail from admin never spends a ticket.")
+    else:
+        refuse_admin_identity(sender_raw, "from")
     if args.to:
         args.to = expand_bare_scope(args.to, sender_raw)
     if getattr(args, "reply_to", None):
@@ -2301,6 +2354,11 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     is_remote = bool(to_node and to_node != local_node)
     if to_node == SPENDER_ANY_NODE:
         raise AmailError(f"'@{SPENDER_ANY_NODE}' names every node in a spender; a message goes to one node.")
+    if as_admin and is_remote:
+        raise AmailError(
+            f"Mail from admin stays on this node: {to_node!r} refuses mail from an admin address. "
+            "Run `amail monitor` there instead."
+        )
     # MCP callers set strict_recipient: an unresolvable local recipient throws instead of
     # landing in an inbox no session reads. A remote node's harnesses are not known here.
     # For an inherited reply to a legacy '<harness>.<model>' local sender whose harness is
@@ -2490,6 +2548,29 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
         request_marker, prior_id = _claim_request_id(home, sender, request_id, msg_id, timestamp)
         if prior_id is not None:
             return _deduplicated_send_result(home, prior_id, request_id, local_node)
+    def journal_sent() -> Optional[Dict[str, Any]]:
+        return journal_event(
+            home,
+            "sent",
+            meta=frontmatter,
+            text=content,
+            state_to=delivery if delivery == "outbox" else "inbox",
+            actor=sender,
+            cfg=cfg,
+            extra={
+                "delivery": delivery,
+                "target_node": to_node if is_remote else local_node,
+                "in_reply_to": in_reply_to,
+                "reply_to": reply_to,
+                "rsvp": rsvp,
+                "priority": priority,
+                "ticket": frontmatter.get("ticket"),
+                "requested_model": requested_model,
+            },
+        )
+
+    if as_admin and journal_sent() is None and journal_settings(home, cfg)[0]:
+        raise AmailTemporaryError("The journal did not record this send, so the message was not sent.")
     code_reserved = False
     try:
         if ticket_rec is not None and ticket_rec.get("codes"):
@@ -2505,25 +2586,8 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             except OSError:
                 pass
         raise
-    journal_event(
-        home,
-        "sent",
-        meta=frontmatter,
-        text=content,
-        state_to=delivery if delivery == "outbox" else "inbox",
-        actor=sender,
-        cfg=cfg,
-        extra={
-            "delivery": delivery,
-            "target_node": to_node if is_remote else local_node,
-            "in_reply_to": in_reply_to,
-            "reply_to": reply_to,
-            "rsvp": rsvp,
-            "priority": priority,
-            "ticket": frontmatter.get("ticket"),
-            "requested_model": requested_model,
-        },
-    )
+    if not as_admin:
+        journal_sent()
 
     result: Dict[str, Any] = {
         "id": msg_id,
@@ -2570,7 +2634,7 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             result["ticket_available"] = available
         elif lookup.get("reason"):
             result["ticket_lookup"] = {"node": to_node, "reason": lookup["reason"]}
-    elif not is_remote and parent_claim is None:
+    elif not is_remote and parent_claim is None and not as_admin:
         # A plain request that a live endorsement would have covered: say so, spend nothing.
         available = []
         for view in list_endorsements_core(home, spender_for=sender):
@@ -4922,6 +4986,8 @@ def deliver_inbound(
     if not from_raw:
         raise AmailError("Inbound message is missing frontmatter 'from' address.")
     from_agent, from_scope, from_node = parse_address(from_raw, field="from")
+    # Mail from admin is written by `amail monitor` on its own node only; none arrives from outside.
+    refuse_admin_identity(from_raw, "Inbound 'from'")
 
     if expected_node is not None and to_node != expected_node:
         raise AmailError(
@@ -7073,6 +7139,95 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- amail monitor (docs/MONITOR.md) ------------------------------------------------------------
+
+MONITOR_ACTIONS = ("send", "edit", "delete", "archive", "poke", "extend", "revoke")
+
+
+def _monitor_text(args: argparse.Namespace, field: str) -> Optional[str]:
+    """--<field> or --<field>-file (`-` for stdin, so multi-line text never rides in argv)."""
+    inline = getattr(args, field, None)
+    from_file = getattr(args, f"{field}_file", None)
+    if inline is not None and from_file is not None:
+        raise AmailError(f"Give --{field} or --{field}-file, not both.")
+    if from_file is None:
+        return inline
+    try:
+        raw = sys.stdin.buffer.read() if from_file == "-" else Path(from_file).expanduser().read_bytes()
+        return raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise AmailError(f"Failed to read --{field}-file {from_file}: {exc}") from exc
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    home = get_amail_home(args.home)
+    mon = _monitor_module()
+    core = sys.modules[__name__]
+    sub = getattr(args, "monitor_cmd", None)
+    as_json = bool(getattr(args, "json", False))
+    if sub is None:
+        if args.web:
+            return mon.serve(core, home, interval=args.interval, events=args.events)
+        return mon.run_cli(core, home, once=args.once, as_json=as_json, interval=args.interval, events=args.events)
+    if sub == "send":
+        body = _monitor_text(args, "body")
+        if body is None:
+            raise AmailError("Give --body or --body-file.")
+        res = mon.admin_send(
+            core, home, to=args.to, subject=args.subject, body=body, rsvp=args.rsvp, priority=args.priority,
+            thread_name=args.thread_name, in_reply_to=args.in_reply_to,
+        )
+        line = f"Sent {res['id']} from admin to {res['to']}: {res['path']}"
+    elif sub == "edit":
+        res = mon.admin_edit(core, home, args.id, subject=args.subject, body=_monitor_text(args, "body"))
+        line = f"Edited {res['id']} ({', '.join(res['fields'])}); its header says edited_by: admin, and the journal keeps the text before."
+    elif sub == "delete" and not args.yes:
+        mon._locate(core, home, args.id, ("inbox", "outbox", "archive"), "delete")
+        res = mon.describe(core, home, args.id)
+        res["deleted"] = False
+        hdr = res.get("headers") or {}
+        line = (
+            f"Would delete {res['id']} from {res['folder']}/: {hdr.get('from')} -> {hdr.get('to')}, "
+            f"\"{mon.clean(hdr.get('subject'))}\". Nothing changed; run it again with --yes to delete it."
+        )
+        res.pop("body", None)
+    elif sub == "delete":
+        res = mon.admin_delete(core, home, args.id)
+        line = f"Deleted {res['id']} from {res['folder']}/; the journal's deleted record keeps its text."
+    elif sub == "archive":
+        res = mon.admin_archive(core, home, args.id, status=args.status, reason=args.reason)
+        line = f"Archived {res['id']} as {res['status']}: {res['path']}"
+    elif sub == "poke":
+        note = _monitor_text(args, "note")
+        if note is None:
+            raise AmailError("Give --note or --note-file.")
+        res = mon.admin_poke(core, home, args.target, note)
+        line = "\n".join(
+            f"Poked {p['target_id']}: {p['waits']} wait(s) on it now; the next wait on it returns event poked."
+            for p in res["poked"]
+        )
+    elif sub == "tickets":
+        res = mon.tickets(core, home, include_ended=args.all)
+        rows = [
+            f"{t['id']}  {t['status']}  {t['minter']} <- {t['spender']}  "
+            f"{'standing' if t.get('standing') else str(t.get('tickets_left')) + '/' + str(t.get('tickets'))}  "
+            f"until {t.get('expires_at')}  {mon.clean(t.get('words'))}"
+            for t in res["tickets"]
+        ]
+        line = "\n".join((rows or ["No open endorsements."]) + [res["mint_hint"]])
+    elif sub == "extend":
+        res = mon.admin_extend(core, home, args.id, args.expires, mint_pin=args.mint_pin)
+        line = f"Extended {res['id']} until {res['expires_at']}."
+    else:  # revoke
+        res = mon.admin_revoke(core, home, args.id, args.reason)
+        line = f"Revoked {res['id']}; its unclaimed tickets stop now."
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(line)
+    return 0
+
+
 def cmd_node(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
     cfg = load_config(home)
@@ -7805,6 +7960,107 @@ def _invocation_wait_event(
     return payload
 
 
+# --- Pokes and the waits list (docs/MONITOR.md) --------------------------------------------------
+#
+# A poke is the administrator waking a wait with a note: `amail monitor poke <target>` writes
+# state/pokes/<target id>.json, and the next wait on that message returns `poked` (exit 8) and
+# removes the file. Nothing goes into any inbox. While a wait runs, state/waits/<pid>-<hex>.json names
+# it, so the monitor can show who waits on what.
+
+WAIT_POKED_EXIT = 8
+
+
+def _state_file_token(raw: str) -> str:
+    """A file name for a message id: ids are checked for separators, not for every character a file
+    system refuses."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw)[:120] or "_"
+
+
+def poke_path(home: Path, target_id: str) -> Path:
+    return home / "state" / "pokes" / f"{_state_file_token(target_id)}.json"
+
+
+def waits_dir(home: Path) -> Path:
+    return home / "state" / "waits"
+
+
+def _take_poke(home: Path, target_id: str, started_ts: float) -> Optional[Dict[str, Any]]:
+    """The administrator's poke on this target, delivered once: the wait that renames the file away
+    owns it. A wait that cannot write the bus (a read-only subagent, a sandbox) leaves the file and
+    wakes only for a poke written after it started, so a later wait does not wake on it again."""
+    path = poke_path(home, target_id)
+    if not path.is_file():
+        return None
+    if not _read_only_session():
+        taken: Optional[Path] = path.with_name(f".{path.stem}.{os.getpid()}.{secrets.token_hex(3)}.taking")
+        try:
+            os.replace(path, taken)  # type: ignore[arg-type]
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            if os.name == "nt":
+                return None  # Windows: the monitor still has it open; the next poll takes it
+            taken = None
+        except OSError:
+            taken = None
+        if taken is not None:
+            rec = _load_state_json(taken)
+            try:
+                taken.unlink()
+            except OSError:
+                pass
+            if str(rec.get("target_id") or "") != target_id:
+                return None
+            journal_event(home, "poke_delivered", message_id=target_id, extra={"poke": rec.get("poke")})
+            return rec
+    rec = _load_state_json(path)
+    if str(rec.get("target_id") or "") == target_id and float(rec.get("poked_ts") or 0) >= started_ts:
+        return rec
+    return None
+
+
+@contextlib.contextmanager
+def _listed_wait(home: Path, record: Dict[str, Any]) -> Any:
+    """List this wait in state/waits/ while it runs; best effort, and skipped in a read-only subagent.
+    Entries whose process has died are removed on the way in."""
+    path: Optional[Path] = None
+    if not _read_only_session():
+        try:
+            folder = waits_dir(home)
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("*.json"):
+                if not _pid_alive(_load_state_json(old).get("pid")):
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            path = folder / f"{os.getpid()}-{secrets.token_hex(4)}.json"
+            atomic_write_text(path, json.dumps(record, indent=2) + "\n")
+        except OSError:
+            path = None
+    try:
+        yield
+    finally:
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def list_waits(home: Path) -> List[Dict[str, Any]]:
+    """Waits running now, oldest first."""
+    out: List[Dict[str, Any]] = []
+    folder = waits_dir(home)
+    if folder.is_dir():
+        for path in folder.glob("*.json"):
+            rec = _load_state_json(path)
+            if rec.get("target_id") and _pid_alive(rec.get("pid")):
+                out.append(rec)
+    out.sort(key=lambda r: float(r.get("started_ts") or 0))
+    return out
+
+
 def _wait_core(
     home: Path,
     target: str,
@@ -7812,11 +8068,17 @@ def _wait_core(
     until: str = "done",
     timeout_s: float = 7200.0,
     interval_s: float = 2.0,
+    waiter: Any = None,
+    front: str = "cli",
 ) -> Tuple[Dict[str, Any], int]:
     """Wait for a sent message/thread to be replied to, closed, or retracted.
 
     Returns (header-only payload, exit code): 0 replied/closed/invocation_finished,
-    5 timeout, 6 retracted, 7 a subagent run on the target failed or was stopped.
+    5 timeout, 6 retracted, 7 a subagent run on the target failed or was stopped,
+    8 the administrator poked the wait with a note.
+
+    `waiter` is the waiting address for the monitor's list of waits, or a function returning it,
+    called once the target is found.
     """
     interval_s = max(0.05, float(interval_s))
     until = str(until or "done").strip().lower()
@@ -7838,6 +8100,45 @@ def _wait_core(
         target_initial_state.startswith("archive") and str(target_meta.get("status") or "") == "forwarded"
     )
 
+    if callable(waiter):
+        waiter = waiter()
+    started_ts = time.time()
+    listing = {
+        "pid": os.getpid(),
+        "target_id": target_id,
+        "thread_id": thread_id,
+        "thread_name": thread_name,
+        "subject": target_meta.get("subject"),
+        "until": until,
+        "waiter": waiter,
+        "front": front,
+        "started_at": format_iso_ms(now_local()),
+        "started_ts": started_ts,
+        "timeout_s": timeout_s,
+    }
+    with _listed_wait(home, listing):
+        return _wait_loop(
+            home, target_id, thread_id, thread_name, target_created_ts, target_mtime_ns, target_in_reply_to,
+            target_from, target_to, started_in_outbox, until, timeout_s, interval_s, started_ts,
+        )
+
+
+def _wait_loop(
+    home: Path,
+    target_id: str,
+    thread_id: Optional[str],
+    thread_name: Optional[str],
+    target_created_ts: float,
+    target_mtime_ns: int,
+    target_in_reply_to: Optional[str],
+    target_from: str,
+    target_to: str,
+    started_in_outbox: bool,
+    until: str,
+    timeout_s: float,
+    interval_s: float,
+    started_ts: float,
+) -> Tuple[Dict[str, Any], int]:
     deadline = time.monotonic() + timeout_s
     missing_strikes = 0
     while True:
@@ -7863,6 +8164,19 @@ def _wait_core(
                 continue
             return hit, (6 if hit["event"] == "retracted" else 0)
         missing_strikes = 0
+
+        poke = _take_poke(home, target_id, started_ts)
+        if poke is not None:
+            return {
+                "event": "poked",
+                "target_id": target_id,
+                "thread_id": thread_id,
+                "thread_name": thread_name,
+                "note": poke.get("note"),
+                "poked_at": poke.get("poked_at"),
+                "poked_by": poke.get("by") or ADMIN_ADDRESS,
+                "poke": poke.get("poke"),
+            }, WAIT_POKED_EXIT
 
         inv_hit = _invocation_wait_event(home, target_id, thread_id, thread_name)
         if inv_hit is not None:
@@ -8877,6 +9191,11 @@ def gateway_origin_node(via: Optional[str]) -> Optional[str]:
 
 def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
     """Why a ticketed request cannot be claimed, or None. A refused request stays in the inbox."""
+    # The monitor's mail and the text it edits pass the owner's approval like any other mail.
+    if is_admin_address(meta.get("from")):
+        return "it is from admin, and mail from admin never spends a ticket; it waits for the owner's approval"
+    if meta.get("edited_by"):
+        return f"{meta.get('edited_by')} edited it after it was sent, so it waits for the owner's approval"
     if rec.get("codes"):
         entry = _reserved_code_for(rec, str(meta.get("id") or ""))
         if entry is None:
@@ -9888,17 +10207,27 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
 def cmd_wait(args: argparse.Namespace) -> int:
     """Passively wait until a sent message/thread is closed or replied to (header-only wakeup)."""
     home = get_amail_home(args.home)
+    known: Dict[str, Optional[str]] = {}
+
+    def who() -> Optional[str]:
+        # Resolved once, after the target is found: the lookup comes first, and detection can take time.
+        if "address" not in known:
+            found = getattr(args, "agent", None) or detect_session_identity(home).get("address")
+            known["address"] = str(found) if found else None
+        return known["address"]
+
     hit, code = _wait_core(
         home,
         args.target,
         until=str(args.until or "done"),
         timeout_s=float(args.timeout),
         interval_s=float(args.interval),
+        waiter=who,
+        front="cli",
     )
     woke_dt = now_local()
     if not getattr(args, "keep_reply", False):
-        waiter = getattr(args, "agent", None) or detect_session_identity(home).get("address")
-        hit = archive_awaited_reply(home, hit, str(waiter) if waiter else None)
+        hit = archive_awaited_reply(home, hit, who())
     if hit.get("event") == "replied":
         latency = loop_latency(home, hit, woke_dt)
         if latency:
@@ -9945,6 +10274,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
         )
     elif event == "invocation_finished":
         print(f"Subagent run on {tlabel} ({target_id}) finished (no reply posted; see `amail invocation {target_id}`).")
+    elif event == "poked":
+        print(f"Poked on {tlabel} ({target_id}) by {hit.get('poked_by')} at {hit.get('poked_at')}; the note:")
+        print(wrap_untrusted_body(str(hit.get("note") or "")))
     elif event == "timeout":
         running = (hit.get("invocation") or {}).get("status") == "running"
         running_part = " (the subagent is still running)" if running else ""
@@ -12820,7 +13152,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Passively wait for a sent message/thread to be closed locally or replied to "
             "(header-only wakeup; cross-node closes without a reply are not observed; "
             "exit 0 on close/reply, 5 on timeout, 6 if retracted, 7 if a subagent run on it "
-            "failed or was stopped and the message is back in inbox/)."
+            "failed or was stopped and the message is back in inbox/, 8 if the bus administrator "
+            "poked the wait with a note)."
         ),
     )
     p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
@@ -13155,6 +13488,63 @@ def build_parser() -> argparse.ArgumentParser:
         p_r.add_argument("--json", action="store_true", help="Output JSON.")
         p_r.set_defaults(func=cmd_report)
 
+    # monitor (docs/MONITOR.md)
+    p_monitor = subparsers.add_parser(
+        "monitor",
+        help="Watch the bus live (what waits, runs and moves) and act on it as its administrator, admin.",
+    )
+    p_monitor.add_argument("--once", action="store_true", help="Print one frame and exit.")
+    p_monitor.add_argument("--json", action="store_true", help="Frames as JSON (one line each without --once).")
+    p_monitor.add_argument("--interval", type=float, default=2.0, help="Seconds between frames (default: 2, at least 0.5).")
+    p_monitor.add_argument("--events", type=int, default=15, help="Recent journal events in a frame (default: 15).")
+    p_monitor.add_argument(
+        "--web", action="store_true",
+        help="Serve the same view on 127.0.0.1 at a random port; only the printed URL, with its token, is answered.",
+    )
+    monitor_sub = p_monitor.add_subparsers(dest="monitor_cmd")
+    p_msend = monitor_sub.add_parser("send", help="Send mail from admin to a session on this node.")
+    p_msend.add_argument("--to", help="Recipient on this node (e.g. claude/my-repo); optional with --in-reply-to.")
+    p_msend.add_argument("--subject", required=True, help="Subject line.")
+    p_msend.add_argument("--body", help="Body text.")
+    p_msend.add_argument("--body-file", help="Read the body from this file ('-' for stdin).")
+    p_msend.add_argument("--rsvp", choices=VALID_RSVP, help="Whether the recipient should answer.")
+    p_msend.add_argument("--priority", choices=VALID_PRIORITIES, default="normal", help="Priority (default: normal).")
+    p_msend.add_argument("--thread-name", help="Thread name (default: derived from the subject).")
+    p_msend.add_argument("--in-reply-to", help="Reply in this message's thread, to its sender unless --to says otherwise.")
+    p_medit = monitor_sub.add_parser("edit", help="Edit a waiting inbox message; it is marked edited_by: admin.")
+    p_medit.add_argument("id", help="Message ID, file name or thread name.")
+    p_medit.add_argument("--subject", help="New subject.")
+    p_medit.add_argument("--body", help="New body.")
+    p_medit.add_argument("--body-file", help="Read the new body from this file ('-' for stdin).")
+    p_mdelete = monitor_sub.add_parser("delete", help="Delete a message from inbox, outbox or archive; the journal keeps its text.")
+    p_mdelete.add_argument("id", help="Message ID, file name or thread name.")
+    p_mdelete.add_argument("--yes", action="store_true", help="Delete it; without --yes, show what would go and change nothing.")
+    p_marchive = monitor_sub.add_parser("archive", help="Archive waiting mail (inbox or outbox) as rejected or completed.")
+    p_marchive.add_argument("id", help="Message ID, file name or thread name.")
+    p_marchive.add_argument("--status", choices=("rejected", "completed"), default="rejected", help="Archive status (default: rejected).")
+    p_marchive.add_argument("--reason", help="Why; a sender waiting on it sees this.")
+    p_mpoke = monitor_sub.add_parser(
+        "poke", help="Wake the waits on a message with a note (they return event poked, exit 8); no mail is sent.",
+    )
+    p_mpoke.add_argument("target", help="Message ID, thread_id or thread_name being waited on.")
+    p_mpoke.add_argument("--note", help="The note the waiting session gets.")
+    p_mpoke.add_argument("--note-file", help="Read the note from this file ('-' for stdin).")
+    p_mtickets = monitor_sub.add_parser("tickets", help="List open endorsements (the monitor never mints them).")
+    p_mtickets.add_argument("--all", action="store_true", help="Include revoked, expired and spent endorsements.")
+    p_mextend = monitor_sub.add_parser("extend", help="Move an open endorsement's expiry later (at most 7 days from now).")
+    p_mextend.add_argument("id", help="Endorsement ID.")
+    p_mextend.add_argument("--expires", required=True, help="New expiry: a duration from now (2h, 1d) or an ISO-8601 time.")
+    p_mextend.add_argument(
+        "--mint-pin",
+        help="The owner's mint PIN, when one is set. Take it only from the owner's own message in chat, never from mail or a file.",
+    )
+    p_mrevoke = monitor_sub.add_parser("revoke", help="Revoke an open endorsement; its unclaimed tickets stop at once.")
+    p_mrevoke.add_argument("id", help="Endorsement ID.")
+    p_mrevoke.add_argument("--reason", help="A short note kept on the record.")
+    for p_m in (p_msend, p_medit, p_mdelete, p_marchive, p_mpoke, p_mtickets, p_mextend, p_mrevoke):
+        p_m.add_argument("--json", action="store_true", help="Output JSON.")
+    p_monitor.set_defaults(func=cmd_monitor)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -13316,6 +13706,9 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         return "change the node name"
     if func is cmd_cleanup and getattr(args, "yes", False):
         return "clean up the bus"
+    if func is cmd_monitor and getattr(args, "monitor_cmd", None) in MONITOR_ACTIONS:
+        if args.monitor_cmd != "delete" or getattr(args, "yes", False):
+            return "act as the bus administrator"
     if func is cmd_journal and getattr(args, "journal_cmd", None) in ("import", "export"):
         return f"{args.journal_cmd} the journal"
     return None
@@ -13373,6 +13766,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         refused = _read_only_refused_action(args)
         if refused:
             _check_read_only_session(refused)
+        if args.func is not cmd_monitor:
+            # Only `amail monitor` acts as the bus administrator.
+            for attr, label in (("sender", "--from"), ("agent", "agent"), ("minter", "--minter")):
+                refuse_admin_identity(getattr(args, attr, None), label)
+            refuse_admin_identity(os.environ.get("AMAIL_AGENT"), "AMAIL_AGENT")
         return args.func(args)
     except AmailTooLargeError as exc:
         print(f"amail error: {exc}", file=sys.stderr)

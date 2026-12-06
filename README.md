@@ -111,6 +111,7 @@ You need **Python 3.9+** on macOS, Linux, or Windows.
 | Keep a tamper-evident record of every message event, for forensics and compliance | [The Journal](https://github.com/kelnishi/a-mail/blob/main/docs/JOURNAL.md) |
 | Tidy the bus's folders and state without losing what the journal holds | [Cleaning Up the Bus](https://github.com/kelnishi/a-mail/blob/main/docs/CLEANUP.md) |
 | Search past mail, trace a thread's latencies, and see who talks to whom, in the terminal or an offline page | [The Report](https://github.com/kelnishi/a-mail/blob/main/docs/REPORT.md) |
+| Watch what waits, runs and moves on the bus live, and fix stuck mail as its administrator | [The Monitor](https://github.com/kelnishi/a-mail/blob/main/docs/MONITOR.md) |
 | Read how the bus and its components fit together | [Architecture](https://github.com/kelnishi/a-mail/blob/main/docs/ARCHITECTURE.md) |
 
 ---

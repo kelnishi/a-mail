@@ -59,7 +59,7 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 
 # Run it in the background instead, then wait for the reply (or let it arrive while you work)
 ~/.a-mail/bin/amail send --to neon --subject "Long review" --body "..." --invoke --background --json
-~/.a-mail/bin/amail wait long-review --json        # exit 0 replied, 7 if the run failed or was stopped
+~/.a-mail/bin/amail wait long-review --json        # exit 0 replied, 7 if the run failed or was stopped, 8 if the owner poked it
 ~/.a-mail/bin/amail invocation long-review --stop  # stop it; the message goes back to the inbox
 
 # Independently disable any harness at any time if vendor policy changes
@@ -105,3 +105,20 @@ What went through the bus, offline: the journal when it is on, the bus's folders
 ```
 
 [docs/REPORT.md](REPORT.md) has the filters, how latency is measured, and the HTML file's privacy properties.
+
+## The Monitor
+
+The bus's present state, redrawn live, and the owner's actions on it as the bus administrator, `admin`. Each action is journaled before it is made.
+
+```bash
+~/.a-mail/bin/amail monitor                                        # redraw every 2 s until Ctrl-C; --once for one frame, --json for JSON
+~/.a-mail/bin/amail monitor --web                                  # the same view at http://127.0.0.1:PORT/?t=TOKEN
+~/.a-mail/bin/amail monitor send --to claude/my-repo --subject "Status?" --body "Where are we?"
+~/.a-mail/bin/amail monitor edit review-this --body-file fixed.md  # marked edited_by: admin; the journal keeps the text before
+~/.a-mail/bin/amail monitor delete review-this                     # preview; --yes deletes, and the journal keeps the text
+~/.a-mail/bin/amail monitor archive review-this --reason "Out of date"
+~/.a-mail/bin/amail monitor poke review-this --note "Go ahead without the review."   # the wait returns event poked, exit 8
+~/.a-mail/bin/amail monitor tickets                                # open endorsements; extend ID --expires 1d, revoke ID
+```
+
+[docs/MONITOR.md](MONITOR.md) has what a frame shows, the admin identity rules, each action's journal record, how a poke reaches a wait, and the web page's protections.

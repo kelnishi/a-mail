@@ -27,10 +27,16 @@ A bus operation appends one record per event it causes: a claim appends `picked_
 | `state_pruned` | `cleanup` | — | `table` (`origins.json`, `undeliverable.json`, `invocations`, `requests`, `posting`), `count`, `ids` |
 | `endorsement_pruned` | `cleanup` | — | the endorsement's terms, `ended` (`revoked`, `expired`, `spent`), `ended_at` |
 | `log_trimmed` | `cleanup` | — | `file`, `bytes_before`, `bytes_after` |
+| `edited` | `monitor edit` | `inbox → inbox` | `fields` (`subject`, `body`), `folder`, `before_object` |
+| `deleted` | `monitor delete` | `inbox →`, `outbox →` or `archive →` | `folder`, `file`, `unreadable` |
+| `poked` | `monitor poke` | — | `poke`, `note` |
+| `poke_delivered` | the wait that takes a poke | — | `poke` |
 
 `archived` carries the archive `status` as the bus writes it: `completed` (a reply or a close), `rejected`, `forwarded`, `undeliverable`. A reply's archive is `completed` with the reply's id in `reply_id`. A plain `move … archive` has no status. A retraction is recorded once, as `retracted` with status `retracted`. Unread mail that `cleanup --archive-inbox-older-than` archives is `rejected`, with `cleanup: true` in `extra`.
 
 Cleanup ([CLEANUP.md](CLEANUP.md)) writes each record before the change it describes and makes no change whose record fails. A `pruned` record carries the deleted file's final text as its `object` and its archive status.
+
+The monitor ([MONITOR.md](MONITOR.md)) does the same for every action it takes: `sent`, `edited`, `deleted`, `archived`, `poked`, `endorsement_extended` and `endorsement_revoked`, each with actor `admin`. An `edited` record's `object` is the text after the edit and its `before_object` the text before; a `deleted` record's `object` is the removed file's text.
 
 ## Record format
 
@@ -45,8 +51,8 @@ Each month has one file, `YYYY-MM.jsonl`, with one record per line. Every record
 | `via` | Where the message came from, for mail a transport or relay delivered (`ssh:laptop`, a relay's label) |
 | `state_from`, `state_to` | `inbox`, `processing`, `archive` or `outbox` |
 | `status` | The archive status, when there is one |
-| `object` | SHA-256 of the message file's text at this event, when the event carries one (`sent`, `delivered`, `archived`, `retracted`, `imported`, `pruned`) |
-| `actor` | The address that acted, when a-mail knows it: the sender, the minter, the replying session, `transport:<name>` for a lease-holding transport |
+| `object` | SHA-256 of the message file's text at this event, when the event carries one (`sent`, `delivered`, `archived`, `retracted`, `imported`, `pruned`, `edited`, `deleted`) |
+| `actor` | The address that acted, when a-mail knows it: the sender, the minter, the replying session, `transport:<name>` for a lease-holding transport, `admin` for the monitor |
 | `node` | This machine's node name |
 | `witnessed` | `true` for a live event, `false` for an `imported` one |
 | `extra` | Event-specific fields (table above), without null values |
@@ -81,6 +87,8 @@ Moving the setting does not move existing records: copy the directory to the new
 ## The journal never blocks the bus
 
 A send, receive or move succeeds whether or not its journal record does. When an append fails (a full disk, a journal directory that is not writable, `journal.path` pointing at a file), a-mail writes a line to `state/journal-errors.log` — timestamp, event, message id and error — prints one warning, and carries on. Each such line is a **gap**: an event that happened and is missing from the chain. `amail journal status` reports the number of gaps. `amail journal verify` lists them and exits 2: the chain itself is intact, because a gap is a record that was never written, not one that was altered, but the journal is incomplete.
+
+Cleanup and the monitor's actions are the two exceptions: they remove or rewrite what the bus holds, so when their record fails they make no change at all.
 
 ## Commands
 

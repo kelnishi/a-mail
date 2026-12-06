@@ -327,6 +327,8 @@ def _derive_from_events(m: Dict[str, Any]) -> None:
     for ev in evs:
         if ev.get("state_to"):
             state = str(ev["state_to"]).split("/", 1)[0]
+        elif ev["event"] == "deleted":  # `amail monitor delete`: the file is gone
+            state = "deleted"
     m["state"] = state
 
 

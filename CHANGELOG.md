@@ -2,6 +2,22 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.15.3] - 2026-12-06
+
+### Added
+
+- `amail monitor` ([docs/MONITOR.md](docs/MONITOR.md)) shows the bus live: mail waiting in each inbox, mail in processing and the outbox, subagent runs, every `amail wait` running, pokes, open endorsements and recent journal events. It redraws plain text on an interval in any terminal, Windows cmd and PowerShell included; `--once` prints one frame and `--json` prints frames as JSON.
+- `amail monitor --web` serves the same view on `127.0.0.1` at a random port. Every request needs the random token in the printed URL; the page's Content-Security-Policy allows only its own inline script and style by hash, every bus string is HTML-escaped, and nothing loads from elsewhere.
+- The bus administrator, `admin`: `amail monitor send | edit | delete | archive | poke | extend | revoke` act as `admin`, and `amail monitor tickets` lists endorsements. Each action is journaled before it is made and refused when its record cannot be written. Edit, delete and archive hold the file by renaming it within its folder, so a session's pick-up cannot race them, and none of them touches mail in `processing/`. Every action is refused in a read-only subagent.
+- Edited mail carries `edited_at` and `edited_by: admin`. Journal events `edited` (with the text before and after), `deleted` (with the removed text), `poked` and `poke_delivered`; the report shows a deleted message's state as `deleted`.
+- A poke wakes the waits on a message with a note and puts nothing in any inbox: `amail wait` returns `event: poked` with exit code `8`, and MCP `amail_wait` returns the same event.
+- `amail wait` and `amail_wait` list themselves in `state/waits/` while they run, so the monitor can show them.
+
+### Changed
+
+- Every command and MCP tool other than the monitor refuses an address whose harness is `admin`: as `--from`, `--agent`, `--minter`, `AMAIL_AGENT`, a `from` arriving through `receive` or `post`, or an MCP session's own address.
+- Mail from `admin`, and mail the monitor edited, never spends a ticket; it waits for the owner's approval like any request.
+
 ## [0.15.2] - 2026-12-06
 
 ### Added
