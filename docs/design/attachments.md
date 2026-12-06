@@ -1,6 +1,6 @@
 # Design note: attachments between nodes
 
-**Status:** proposal for review. Nothing here is built. It answers issue #67 and the review on it.
+**Status:** accepted design; nothing here is built. It answers issue #67 and the review on it.
 
 On one machine a message names a file by its path, and the reader opens it. Addressed to another node, the same path names nothing there, so an agent that hands work across machines has to move the files some other way and then say where they went. A transport already carries the message. It can carry the files the message names, if a-mail says which files those are, checks them on arrival, and puts them where the reader will look.
 
@@ -36,7 +36,7 @@ attachments:
     sha256: 9ab0…              # digest of the manifest's exact bytes
 ```
 
-- **Folders.** `send` walks the folder without following links, skips `.git/` and records a manifest: one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. The manifest is written as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder.
+- **Folders.** `send` walks the folder without following links, skips `.git/` (a repository's history and its `config`, which can hold credentials, are not the work being handed over) and records a manifest: one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. The manifest is written as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder.
 - **Links.** A link given to `--attach` and a link inside a folder are both refused. Following them would send whatever they point at, which the sender may never have looked at.
 - **The message limit** stays 64 KiB and covers the frontmatter only. Attachment size is bounded separately (see [Limits](#6-limits)).
 - **Local delivery** moves nothing. The recipient reads the sender's path, as today. The frontmatter also carries sizes and digests, so a reader can tell whether a file changed after it was sent.
@@ -114,7 +114,7 @@ A `reply` that refers to a received file names its `origin_path`, which is the s
 
 An endorsement's words describe work the owner approved. Attached files are input the owner never saw, and with a ticket nobody asks the owner before acting. A request that says "run the tests" with an attached patch would run code the owner never read. `edit` from the monitor has the same problem, and edited mail cannot spend a ticket.
 
-So a message with attachments cannot spend a ticket, unless the endorsement allows them: `amail endorse … --allow-attachments`, set by the owner in the minting session, recorded with the endorsement's words and shown in ticket lookups. A spend that carries attachments without that permission is refused, with a reason that says so, and the message waits for the owner like any other.
+So a message with attachments cannot spend a ticket, unless the endorsement accepts them: `amail endorse … --accept-attachments`, set by the owner in the minting session, recorded with the endorsement's words and shown in ticket lookups. A spend that carries attachments without that permission is refused, with a reason that says so, and the message waits for the owner like any other.
 
 ## 6. Limits
 
@@ -161,7 +161,7 @@ A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, 
    - `receive`'s verification, the move to `attachments/<id>/`, the path rewrite and exit codes `5` and `6`;
    - `list --state outbox --json` rows carrying `attachments`;
    - `check`/`read` and the MCP tools listing attachments;
-   - endorsements' `--allow-attachments` and the spend refusal;
+   - endorsements' `--accept-attachments` and the spend refusal;
    - journal fields, and the cleanup category.
 2. The SSH reference transport's `stage` verbs and chunked carry.
 3. Docs: `docs/RECEIVE-CONTRACT.md` (carrying, `stage`, exit codes `5` and `6`), `docs/ENDORSEMENTS.md`, `docs/CLEANUP.md`, `docs/JOURNAL.md`, `docs/CLI.md`, `docs/POLICY.md` (received files are untrusted data), and a `references/` row. `SKILL.md` gains at most one routing line.
@@ -173,13 +173,7 @@ A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, 
    - link refusal at `send`, and `O_NOFOLLOW` at `stage`;
    - the secret names and `allow_names`;
    - the limits on both sides;
-   - a ticket spend with and without `--allow-attachments`;
+   - a ticket spend with and without `--accept-attachments`;
    - cleanup of each leftover kind.
 
 This adds a CLI verb and a public field, so it is a minor version.
-
-## Open questions for review
-
-1. **The default limit.** 1 GiB per message suits build outputs and fixtures. A user who mostly carries logs may want it lower by default.
-2. **Skipping `.git/`.** It is skipped silently in an attached folder. The alternative is refusing the folder until the agent excludes it, which is louder but makes the agent decide.
-3. **`--allow-attachments` as a separate permission**, or attachments always refused on a spend. The permission is useful for "run the benchmark on this build" and costs one more term in an endorsement.
