@@ -31,20 +31,16 @@ Stop copy-pasting prompts and juggling handoff files between AI coding apps. Sen
 
 ## Getting Started
 
-You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows.
+You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows (run the installer from Git Bash; see [Installing on Windows](#installing-on-windows)).
 
-1. **Install.** Install a-mail (on PyPI as `a-mail-agents`) with one of these, then run `amail setup`, which links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them:
+1. **Install.** From a clone of this repository, preview the changes, then run the installer. It links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them:
 
    ```bash
-   brew install kelnishi/tap/a-mail   # Homebrew (macOS, Linux)
-   pipx install a-mail-agents         # pipx
-   uv tool install a-mail-agents      # uv
-
-   amail setup --dry-run              # preview the changes
-   amail setup
+   ./install.sh --dry-run
+   ./install.sh
    ```
 
-   A clone of this repository is the development install: `./install.sh` runs `amail setup` from the checkout, and on Windows it runs from Git Bash ([Installing on Windows](#installing-on-windows), [Installation Details](#installation-details)).
+   `install.sh` finds Python and runs `amail setup` from the checkout, so a checkout is the development install ([Installation Details](#installation-details)).
 
 2. **Send.** In one app, ask another agent for something:
 
