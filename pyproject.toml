@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 [project]
 name = "a-mail-agents"
 dynamic = ["version"]
-description = "A local message bus that lets AI coding sessions (Claude Code, Codex, Antigravity) hand work to each other."
+description = "Local messaging for AI coding agents: Claude Code, Codex and Antigravity sessions hand work to each other."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
