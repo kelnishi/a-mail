@@ -79,3 +79,15 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ```
 
 [docs/JOURNAL.md](JOURNAL.md) has the record format, the hash chain, and what the chain does not prove.
+
+## Cleaning Up the Bus
+
+```bash
+~/.a-mail/bin/amail cleanup                                   # preview: what would go, what stays and why; changes nothing
+~/.a-mail/bin/amail cleanup --yes                             # orphaned state, ended endorsements, oversized logs
+~/.a-mail/bin/amail cleanup --archive-inbox-older-than 60     # also archive unread inbox mail older than 60 days
+~/.a-mail/bin/amail cleanup --prune-archive-before 2026-06    # also delete archive months the journal holds in full
+~/.a-mail/bin/amail cleanup --no-logs --endorsement-days 7    # skip a category, or change a default
+```
+
+[docs/CLEANUP.md](CLEANUP.md) lists what each category removes and what it always keeps.

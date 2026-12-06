@@ -39,6 +39,8 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail journal list [--message <id>] [--thread <id>] [--since <ISO>] [--until <ISO>] [--event <kind>] [--limit N] [--json]` | Journal records, oldest first (MCP `operation: list`) |
 | `~/.a-mail/bin/amail journal export --out <file.zip> [--since <ISO>] [--until <ISO>] [--json]` | Zip the month files covering the range, their message objects and a manifest, for safekeeping off this machine (CLI only) |
 | `~/.a-mail/bin/amail journal import [--json]` | Backfill the journal from the mail already in inbox, processing, archive and outbox, as unwitnessed `imported` records; skips journaled ids (CLI only) |
+| `~/.a-mail/bin/amail cleanup [--json]` | Preview what cleanup would remove (docs/CLEANUP.md): orphaned `state/` records, ended endorsements, oversized logs, and with `--archive-inbox-older-than DAYS` or `--prune-archive-before YYYY-MM` stale inbox mail and old archive months. Changes nothing |
+| `~/.a-mail/bin/amail cleanup --yes [options]` | Make the changes the preview lists, each journaled first. Deletes files, so the owner runs it; an agent shows the preview and leaves `--yes` to the owner (CLI only; refused in a read-only subagent) |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
