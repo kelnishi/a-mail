@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.3] - 2026-12-05
+
+### Changed
+
+- a-mail is the fallback for messages between sessions. `SKILL.md` gains guardrail 8, **Native Messaging First**: when a harness's own session messaging reaches the recipient (Claude Code's messaging between Claude sessions, for example), the agent uses it; a-mail covers chat apps, other harnesses, and platforms or machines native messaging can't reach. Workflow 1 and the delegation routing check native reach first, and the `amail_send` tool description says so.
+
 ## [0.13.2] - 2026-12-05
 
 ### Added

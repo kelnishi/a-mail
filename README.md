@@ -23,7 +23,7 @@ Designed for **Antigravity**, **Claude Code**, **Codex**, and any other AI codin
 
 ### Why a-mail?
 
-Stop copy-pasting prompts and juggling handoff files between AI coding apps. Send a structured brief from one harness with `/a-mail`, then check and approve it in another:
+Stop copy-pasting prompts and juggling handoff files between AI coding apps. a-mail carries messages where an app's own session messaging can't reach: between harnesses (Claude Code, Codex, Antigravity) and from a chat app to a coding session. Send a structured brief from one harness with `/a-mail`, then check and approve it in another:
 
 <p align="center">
   <img src="assets/how-it-works.svg" alt="Example of Claude Desktop (Claude Opus) sending a design-doc review request via a-mail to Antigravity (Gemini Neon)" width="100%" />
