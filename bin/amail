@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.12.3"
+VERSION = "0.13.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -5331,12 +5331,8 @@ def _skill_frontmatter_name(skill_md: Path) -> str:
     return str(meta.get("name") or "").strip()
 
 
-def build_chat_skill(home: Path, relay: Dict[str, Any]) -> Dict[str, Any]:
-    """Package a relay's sender skill for chat apps: <home>/chat-skills/<name>/ (the folder, for apps
-    that take a SKILL.md) and <home>/chat-skills/<name>.zip (the folder zipped, for apps that take a
-    ZIP). Built from the installed copy, so the chat skill writes the format this a-mail reads."""
-    import zipfile
-
+def _chat_skill_source(relay: Dict[str, Any]) -> Tuple[str, Path, List[Path]]:
+    """A relay's chat skill: its name, its source folder, and the files a chat app gets."""
     if not relay.get("sender_skill"):
         raise AmailError(f"The {relay['display_name']} has no chat skill to add.")
     skill_md = Path(relay["sender_skill"])
@@ -5351,6 +5347,45 @@ def build_chat_skill(home: Path, relay: Dict[str, Any]) -> Dict[str, Any]:
         f for f in source_dir.rglob("*")
         if f.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in f.relative_to(source_dir).parts)
     )
+    return name, source_dir, files
+
+
+def _chat_skill_zip(name: str, source_dir: Path, files: List[Path]) -> bytes:
+    """The skill folder zipped, with fixed dates, so the same files always give the same bytes."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            info = zipfile.ZipInfo(f"{name}/{f.relative_to(source_dir).as_posix()}", date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, f.read_bytes())
+    return buffer.getvalue()
+
+
+def chat_skill_current(home: Path, relay: Dict[str, Any]) -> bool:
+    """Whether <home>/chat-skills/ already holds exactly what build_chat_skill would write."""
+    try:
+        name, source_dir, files = _chat_skill_source(relay)
+        folder = home / CHAT_SKILLS_DIR / name
+        built = sorted(f.relative_to(folder) for f in folder.rglob("*") if f.is_file()) if folder.is_dir() else []
+        if built != [f.relative_to(source_dir) for f in files]:
+            return False
+        if any((folder / f.relative_to(source_dir)).read_bytes() != f.read_bytes() for f in files):
+            return False
+        zip_path = home / CHAT_SKILLS_DIR / f"{name}.zip"
+        return zip_path.is_file() and zip_path.read_bytes() == _chat_skill_zip(name, source_dir, files)
+    except (OSError, AmailError):
+        return False
+
+
+def build_chat_skill(home: Path, relay: Dict[str, Any]) -> Dict[str, Any]:
+    """Package a relay's sender skill for chat apps: <home>/chat-skills/<name>/ (the folder, for apps
+    that take a SKILL.md) and <home>/chat-skills/<name>.zip (the folder zipped, for apps that take a
+    ZIP). Built from the installed copy, so the chat skill writes the format this a-mail reads."""
+    name, source_dir, files = _chat_skill_source(relay)
     out_dir = home / CHAT_SKILLS_DIR
     folder = out_dir / name
     try:
@@ -5360,17 +5395,8 @@ def build_chat_skill(home: Path, relay: Dict[str, Any]) -> Dict[str, Any]:
             dest = folder / f.relative_to(source_dir)
             dest.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_bytes(dest, f.read_bytes(), mode=0o644)
-        import io
-
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            for f in files:
-                info = zipfile.ZipInfo(f"{name}/{f.relative_to(source_dir).as_posix()}", date_time=(1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.external_attr = 0o644 << 16
-                zf.writestr(info, f.read_bytes())
         zip_path = out_dir / f"{name}.zip"
-        atomic_write_bytes(zip_path, buffer.getvalue(), mode=0o644)
+        atomic_write_bytes(zip_path, _chat_skill_zip(name, source_dir, files), mode=0o644)
     except OSError as exc:
         raise AmailTemporaryError(f"Failed to build the chat skill in {out_dir}: {exc}") from exc
     return {
@@ -9446,6 +9472,778 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return amail_mcp.serve_stdio(sys.modules[__name__], home)
 
 
+# --- Setup: `amail setup` and `amail uninstall` -------------------------------------------------
+#
+# A package manager only puts files in place, so wiring a-mail into the user's harnesses is a
+# command a-mail provides. Everything setup writes outside the a-mail home points into it, at
+# paths that stay put when a-mail is upgraded or its checkout moves: the launcher bin/amail (which
+# runs the code that ran setup), the skill copy share/SKILL.md, and the notifier copy
+# bin/amail-notify.sh. An upgrade then needs only `amail setup --from-record`, which rewrites
+# those three from the new code with the choices recorded in state/install.json.
+
+NOTIFIER_PLIST_LABEL = "io.github.kelnishi.amail.notifier"
+LEGACY_NOTIFIER_PLIST_LABEL = "com.user.amail.notifier"
+INSTALL_RECORD_NAME = "install.json"
+# launchd and the installer find fswatch and Homebrew's tools here even when PATH is minimal.
+SETUP_SEARCH_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+# <prefix>/Cellar/<formula>/<version>/... is the folder of one installed version of a formula;
+# <prefix>/opt/<formula> is the link Homebrew moves to each new version.
+_CELLAR_RE = re.compile(r"^(?P<prefix>.*)/Cellar/(?P<name>[^/]+)/[^/]+(?P<rest>/.*)?$")
+_BREW_OPT_RE = re.compile(r"^(?P<prefix>.*)/opt/a-mail(?:/|$)")
+_PIPX_RE = re.compile(r"/\.?pipx/venvs/a-mail(?:/|$)")
+_UV_TOOL_RE = re.compile(r"/uv/tools/a-mail(?:/|$)")
+
+
+def _json_cfg_module() -> Any:
+    """bin/amail_json_cfg.py, the config merger setup and uninstall call."""
+    if __package__:  # the installed package: amail.cli
+        from . import amail_json_cfg  # type: ignore
+    else:  # bin/amail run as a script, beside bin/amail_json_cfg.py
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import amail_json_cfg  # type: ignore
+    return amail_json_cfg
+
+
+def stable_install_path(path: str) -> str:
+    """A path that survives an upgrade: a Homebrew Cellar version folder becomes its opt link
+    (<prefix>/Cellar/a-mail/0.13.0/libexec/... -> <prefix>/opt/a-mail/libexec/...), when that link
+    exists. Any other path is returned unchanged."""
+    m = _CELLAR_RE.match(path.replace("\\", "/")) if "/Cellar/" in path.replace("\\", "/") else None
+    if not m:
+        return path
+    opt = f"{m.group('prefix')}/opt/{m.group('name')}"
+    if not os.path.isdir(opt):
+        return path
+    return opt + (m.group("rest") or "")
+
+
+def detect_install_source(cli_path: Path, prefix: Path, asset_root: Path) -> str:
+    """How this copy of a-mail was installed: brew, pipx, uv, git or pip. `cli_path` is the running
+    CLI script, `prefix` the running environment (sys.prefix), `asset_root` the folder with SKILL.md."""
+    paths = [Path(cli_path).as_posix(), Path(prefix).as_posix()]
+    for p in paths:
+        m = _CELLAR_RE.match(p)
+        if m and m.group("name") == "a-mail":
+            return "brew"
+        m = _BREW_OPT_RE.match(p)
+        if m and Path(m.group("prefix") or "/", "Cellar").is_dir():
+            return "brew"
+    if (Path(prefix) / "pipx_metadata.json").is_file() or any(_PIPX_RE.search(p) for p in paths):
+        return "pipx"
+    if (Path(prefix) / "uv-receipt.toml").is_file() or any(_UV_TOOL_RE.search(p) for p in paths):
+        return "uv"
+    if (Path(asset_root) / ".git").exists():
+        return "git"
+    return "pip"
+
+
+def launcher_sh_text(python: str, cli: str) -> str:
+    """~/.a-mail/bin/amail: runs the CLI with the Python that ran setup."""
+    import shlex
+
+    return f'#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(cli)} "$@"\n'
+
+
+def launcher_cmd_text(python: str, cli: str) -> str:
+    """~/.a-mail/bin/amail.cmd, for cmd.exe and PowerShell on Windows."""
+    from pathlib import PureWindowsPath
+
+    return f'@"{PureWindowsPath(python)}" "{PureWindowsPath(cli)}" %*\r\n'
+
+
+def render_notifier_plist(template: str, home: Path, mode: str) -> str:
+    """The LaunchAgent plist for the passive notifier, which runs the home's amail-notify.sh copy."""
+    from xml.sax.saxutils import escape
+
+    notify_script = str(home / "bin" / "amail-notify.sh")
+    if mode == "fswatch":
+        mode_arg = "--watch"
+        trigger_block = "  <key>RunAtLoad</key>\n  <true/>\n\n  <key>KeepAlive</key>\n  <true/>"
+    else:
+        mode_arg = "--scan"
+        inbox_root = home / "inbox"
+        try:
+            watch_dirs = sorted(str(p) for p in inbox_root.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            watch_dirs = []
+        if not watch_dirs:
+            watch_dirs = [str(inbox_root)]
+        entries = "\n".join(f"    <string>{escape(d)}</string>" for d in watch_dirs)
+        trigger_block = (
+            f"  <key>WatchPaths</key>\n  <array>\n{entries}\n  </array>\n\n"
+            "  <key>ThrottleInterval</key>\n  <integer>2</integer>\n\n"
+            "  <key>RunAtLoad</key>\n  <true/>"
+        )
+    return (
+        template.replace("__NOTIFY_SCRIPT__", escape(notify_script))
+        .replace("__NOTIFY_MODE_ARG__", escape(mode_arg))
+        .replace("__AMAIL_HOME__", escape(str(home)))
+        .replace("__TRIGGER_BLOCK__", trigger_block)
+    )
+
+
+def _setup_user_home() -> Path:
+    """The user's home as the shell sees it: $HOME first, so an isolated HOME (tests, Git Bash on
+    Windows) is honoured where Python's own lookup would read USERPROFILE."""
+    return Path(os.environ.get("HOME") or str(Path.home())).expanduser()
+
+
+def _setup_amail_home(args: argparse.Namespace, user_home: Path) -> Path:
+    raw = getattr(args, "setup_home", None) or args.home or os.environ.get("AMAIL_HOME") or str(user_home / ".a-mail")
+    return Path(raw).expanduser().resolve()
+
+
+def _install_record_path(home: Path) -> Path:
+    return home / "state" / INSTALL_RECORD_NAME
+
+
+def load_install_record(home: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(_install_record_path(home).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_a_mail_skill(path: Path) -> bool:
+    """A SKILL.md whose frontmatter (first five lines) names the a-mail skill."""
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            head = [fh.readline().rstrip("\r\n") for _ in range(5)]
+    except OSError:
+        return False
+    return "name: a-mail" in head
+
+
+def _same_bytes(a: Path, b: Path) -> bool:
+    try:
+        return a.read_bytes() == b.read_bytes()
+    except OSError:
+        return False
+
+
+class _Setup:
+    """One run of `amail setup`: where things go, what the user chose, and the output lines."""
+
+    def __init__(self, args: argparse.Namespace, choices: Dict[str, Any], from_record: bool) -> None:
+        self.dry_run = bool(args.dry_run)
+        self.from_record = from_record
+        self.choices = choices
+        self.windows = os.name == "nt"
+        self.user_home = _setup_user_home()
+        self.home = _setup_amail_home(args, self.user_home)
+        self.cli = stable_install_path(os.path.realpath(__file__))
+        self.python = stable_install_path(sys.executable or "python3")
+        self.source = detect_install_source(Path(os.path.realpath(__file__)), Path(sys.prefix), ASSET_ROOT)
+        self.launcher = self.home / "bin" / "amail"
+        self.skill_copy = self.home / "share" / "SKILL.md"
+        self.cfg = _json_cfg_module()
+        self.relay_results: Dict[str, bool] = {}
+
+    # Paths as a native program reads them: C:/Users/... on Windows, unchanged elsewhere.
+    def native(self, path: Any) -> str:
+        return Path(path).as_posix() if self.windows else str(path)
+
+    def has(self, detect_dir: Path) -> bool:
+        return bool(self.choices["all_harnesses"]) or detect_dir.is_dir()
+
+    def edit(self, func: Any, path: Path, *rest: Any, **kw: Any) -> Any:
+        """Run one of amail_json_cfg's edits; a file it cannot parse stops setup, as it is left as it was."""
+        try:
+            return func(path, *rest, **kw)
+        except SystemExit as exc:
+            raise AmailError(str(exc.code)) from None
+        except ValueError as exc:
+            raise AmailError(f"{path} could not be read ({exc}); left unchanged.") from None
+
+    def write_file(self, path: Path, data: bytes, mode: int, executable: bool = False) -> bool:
+        """Write `data` atomically unless the file already holds it; True if it was (or would be) written."""
+        try:
+            if not path.is_symlink() and path.is_file() and path.read_bytes() == data:
+                if not executable or os.access(path, os.X_OK):
+                    return False
+        except OSError:
+            pass
+        if not self.dry_run:
+            atomic_write_bytes(path, data, mode=mode)
+        return True
+
+    # --- the steps, in install order ---
+
+    def layout(self) -> None:
+        print(f"==> Setting up {self.home} directory structure")
+        dirs = ["inbox/antigravity", "inbox/claude", "inbox/codex", "outbox", "processing", "archive", "bin", "state", "share"]
+        if self.dry_run:
+            print(f"  [dry-run] mkdir -p {' '.join(str(self.home / d) for d in dirs)}")
+            print(f"  [dry-run] chmod 700 {self.home}")
+        else:
+            for d in dirs:
+                (self.home / d).mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.home, 0o700)
+            except OSError:
+                pass
+        config = self.home / "config.json"
+        if config.exists():
+            print(f"  [ok] preserving existing {config}")
+        elif self.dry_run:
+            print(f"  [dry-run] cp {ASSET_ROOT / 'templates' / 'config.default.json'} {config}")
+        else:
+            atomic_write_bytes(config, (ASSET_ROOT / "templates" / "config.default.json").read_bytes(), mode=0o600)
+            print(f"  [created] {config}")
+
+    def relays(self) -> None:
+        """Ask about each built-in relay once, unless a flag decides or config.json holds the user's
+        choice. A relay nobody asked about keeps its manifest default."""
+        try:
+            cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            cfg = {}
+        chosen = cfg.get("relays") if isinstance(cfg.get("relays"), dict) else {}
+        relays, _ = discover_relays(self.home)
+        builtin = {name: r for name, r in sorted(relays.items()) if r.get("source") == "builtin"}
+        # A rerun from the record leaves relays as config.json has them: every relay choice made by a
+        # flag or an answer was written there, and the user may have changed it since.
+        enable = [] if self.from_record else list(self.choices["enable_relays"])
+        disable = [] if self.from_record else list(self.choices["disable_relays"])
+        for name in enable + disable:
+            if name not in builtin:
+                print(
+                    f"  [warn] no built-in relay is named '{name}'; a user relay is turned on with "
+                    "'amail config set relays.<name>.enabled true'",
+                    file=sys.stderr,
+                )
+        interactive = not self.dry_run and not self.from_record and sys.stdin.isatty()
+        for name, relay in builtin.items():
+            display = relay["display_name"]
+            entry = chosen.get(name)
+            current = entry.get("enabled") if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool) else None
+            if name in enable:
+                value = True
+            elif name in disable:
+                value = False
+            elif current is not None:
+                print(f"  [ok] preserving the {display} setting in {self.home / 'config.json'}")
+                self.relay_results[name] = current
+                continue
+            elif interactive:
+                print(f"==> {display}")
+                for line in relay.get("install_prompt") or []:
+                    print(f"  {line}")
+                sys.stdout.flush()
+                default_on = bool(relay["default_enabled"])
+                question = f"Keep the {display} on? [Y/n] " if default_on else f"Turn the {display} on? [y/N] "
+                try:
+                    answer = input(question).strip().lower()
+                except EOFError:
+                    answer = ""
+                if default_on:
+                    value = answer not in ("n", "no")
+                else:
+                    value = answer in ("y", "yes")
+            else:
+                state = "on" if relay["default_enabled"] else "off"
+                print(f"  [ok] {display} {state} (the default; change it with 'amail config set relays.{name}.enabled')")
+                self.relay_results[name] = bool(relay["default_enabled"])
+                continue
+            self.relay_results[name] = value
+            state = "on" if value else "off"
+            if self.dry_run:
+                print(f"  [dry-run] amail config set relays.{name}.enabled {'true' if value else 'false'}")
+            elif current is value:
+                print(f"  [ok] {display} {state}")
+            else:
+                full = load_config(self.home)
+                section = _config_section(full, f"relays.{name}", create=True)
+                assert section is not None
+                section["enabled"] = value
+                save_config(self.home, full)
+                print(f"  [configured] {display} {state}")
+
+    def launchers(self) -> None:
+        print(f"==> Installing helper scripts into {self.home / 'bin'}/")
+        py, cli = self.native(self.python), self.native(self.cli)
+        targets = [(self.launcher, launcher_sh_text(py, cli), "\n")]
+        if self.windows:
+            targets.append((self.launcher.with_name("amail.cmd"), launcher_cmd_text(py, cli), ""))
+        for path, text, _ in targets:
+            if not self.write_file(path, text.encode("utf-8"), 0o755, executable=not path.name.endswith(".cmd")):
+                print(f"  [ok] launcher is current: {path} -> {py} {cli}")
+            elif self.dry_run:
+                print(f"  [dry-run] write direct-Python launcher {path} -> {py} {cli}")
+            else:
+                print(f"  [launcher] {path} -> {py} {cli}")
+        notifier_src = Path(__file__).resolve().parent / "amail-notify.sh"
+        notifier = self.home / "bin" / "amail-notify.sh"
+        if not self.write_file(notifier, notifier_src.read_bytes(), 0o755, executable=True):
+            print(f"  [ok] copy is current: {notifier}")
+        elif self.dry_run:
+            print(f"  [dry-run] copy {notifier_src} -> {notifier}")
+        else:
+            print(f"  [copied] {notifier} <- {notifier_src}")
+
+    def link_skill(self, dst: Path) -> None:
+        """Link a harness's SKILL.md to the home's copy. Windows makes a link only with Developer Mode
+        on or as an administrator; without either it gets a copy, refreshed by the next setup."""
+        src = self.skill_copy
+        marker = dst.parent / f".{dst.name}.a-mail-copy"
+        if dst.is_symlink():
+            if os.readlink(dst) == str(src):
+                print(f"  [ok] symlink already points to {src} -> {dst}")
+                return
+        elif dst.exists():
+            if self.windows and _same_bytes(src, dst):
+                if not self.dry_run and not marker.is_file():
+                    atomic_write_text(marker, f"{src}\n", mode=0o644)
+                print(f"  [ok] copy is current: {dst}")
+                return
+            if self.windows and (marker.is_file() or (dst.name == "SKILL.md" and _is_a_mail_skill(dst))):
+                print(f"  [refresh] updating managed copy: {dst}")
+            else:
+                backup = dst.with_name(f"{dst.name}.bak.{time.strftime('%Y%m%d%H%M%S')}")
+                print(f"  [backup] existing file moved to {backup}")
+                if self.dry_run:
+                    print(f"[dry-run] mv {dst} {backup}")
+                else:
+                    os.replace(dst, backup)
+        if self.dry_run:
+            print(f"[dry-run] ln -sfn {src} {dst}" + (" (or a copy, if Windows refuses the link)" if self.windows else ""))
+            return
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.a-mail-link.{os.getpid()}")
+        try:
+            os.symlink(str(src), str(tmp))
+            os.replace(str(tmp), str(dst))
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            if not self.windows:
+                raise
+            atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
+            atomic_write_text(marker, f"{src}\n", mode=0o644)
+            print(
+                f"  [copied] {dst} <- {src} (Windows refused a symbolic link: turn on Developer Mode for a link, "
+                "or run 'amail setup --from-record' after updating a-mail)"
+            )
+            return
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        print(f"  [linked] {dst} -> {src}")
+
+    def skills(self) -> None:
+        print("==> Linking SKILL.md into AI harnesses")
+        source = ASSET_ROOT / "SKILL.md"
+        if not self.write_file(self.skill_copy, source.read_bytes(), 0o644):
+            print(f"  [ok] copy is current: {self.skill_copy}")
+        elif self.dry_run:
+            print(f"  [dry-run] copy {source} -> {self.skill_copy}")
+        else:
+            print(f"  [copied] {self.skill_copy} <- {source}")
+        uh = self.user_home
+        linked = 0
+        for name, detect, skill_dir in (
+            ("Antigravity", uh / ".gemini" / "config", uh / ".gemini" / "config" / "skills" / "a-mail"),
+            ("Claude Code", uh / ".claude", uh / ".claude" / "skills" / "a-mail"),
+            ("Codex", uh / ".codex", uh / ".codex" / "skills" / "a-mail"),
+        ):
+            if self.has(detect):
+                print(f"  Harness: {name}")
+                self.link_skill(skill_dir / "SKILL.md")
+                linked += 1
+            else:
+                print(f"  [skip] {name} ({detect} not found; pass --all-harnesses to pre-create)")
+        for custom in self.choices["harness_dirs"]:
+            print(f"  Harness (custom): {custom}")
+            self.link_skill(Path(custom) / "SKILL.md")
+            linked += 1
+        if not linked:
+            print("  [warn] No harness directories were found. Re-run with --all-harnesses or --harness-dir <path>.")
+
+    def report(self, changed: bool, what: str, where: Path, note: str = "") -> None:
+        if self.dry_run:
+            print(f"  [dry-run] merge {what} into {where}")
+        elif changed:
+            print(f"  [configured] {what} in {where}{note}")
+        else:
+            print(f"  [ok] {what} in {where}")
+
+    def hooks(self) -> None:
+        if self.choices["no_hooks"]:
+            return
+        print("==> Configuring Tier 2 SessionStart hooks (passive unread-mail poke)")
+        # On Windows, C:/... runs under Git Bash (the sh launcher) and under cmd.exe (amail.cmd, found by PATHEXT).
+        cmd = self.native(self.launcher)
+        uh = self.user_home
+        if self.has(uh / ".gemini" / "config"):
+            path = uh / ".gemini" / "config" / "hooks.json"
+            changed = not self.dry_run and self.edit(self.cfg.set_agy_hook, path, cmd)
+            self.report(changed, "Antigravity SessionStart hook", path)
+        if self.has(uh / ".claude"):
+            path = uh / ".claude" / "settings.json"
+            changed = not self.dry_run and self.edit(self.cfg.set_claude_hook, path, cmd)
+            self.report(changed, "Claude Code SessionStart hook", path)
+
+    def sandbox_dir(self) -> str:
+        default = (self.user_home / ".a-mail").resolve()
+        return "~/.a-mail" if self.home == default else str(self.home)
+
+    def claude_sandbox(self) -> None:
+        """Claude Code's Bash sandbox refuses writes outside the project, so a sandboxed CLI call cannot
+        write to the bus. Allowing it is the user's choice: any sandboxed command could then write mail."""
+        uh = self.user_home
+        if not self.has(uh / ".claude"):
+            return
+        settings = uh / ".claude" / "settings.json"
+        sandbox_dir = self.sandbox_dir()
+        if self.choices["sandbox_write"]:
+            print(f"==> Letting Claude Code's sandbox write to {sandbox_dir}")
+            if self.dry_run:
+                print(f"  [dry-run] add {sandbox_dir} to sandbox.filesystem.allowWrite in {settings}")
+            elif self.edit(self.cfg.set_claude_sandbox_write, settings, sandbox_dir):
+                print(f"  [configured] sandbox.filesystem.allowWrite in {settings}")
+            else:
+                print(f"  [ok] sandbox.filesystem.allowWrite in {settings}")
+        else:
+            print(f"==> Claude Code's sandbox cannot write to {sandbox_dir}; sandboxed CLI calls that write to the bus")
+            print("    fail; the MCP tools are unaffected. Rerun with --sandbox-write to allow it.")
+
+    def mcp_command(self) -> Tuple[str, Optional[str]]:
+        """What a harness starts as the MCP server: the launcher, except on Windows, where a harness
+        starts a program and the sh launcher is not one. There it is the package's amail.exe, or
+        Python with the checkout's CLI script."""
+        if not self.windows:
+            return str(self.launcher), None
+        if self.source != "git":
+            import sysconfig
+
+            exe = Path(sysconfig.get_path("scripts") or Path(sys.executable).parent) / "amail.exe"
+            if exe.is_file():
+                return self.native(exe), None
+        return self.native(self.python), self.native(self.cli)
+
+    def mcp(self) -> None:
+        if self.choices["no_mcp"]:
+            return
+        print("==> Configuring a-mail stdio MCP server")
+        cmd, script = self.mcp_command()
+        uh = self.user_home
+        if self.has(uh / ".gemini" / "config"):
+            path = uh / ".gemini" / "config" / "mcp_config.json"
+            changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "antigravity", script=script)
+            self.report(changed, "Antigravity MCP server", path)
+        if self.has(uh / ".claude"):
+            path = uh / ".claude.json"
+            changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "claude", stdio_type=True, script=script)
+            self.report(changed, "Claude Code MCP server", path)
+        # T3 Code reads MCP servers for its agent sessions from <t3-home>/userdata/settings.json. It runs
+        # several harnesses, so the entry pins the UI (AMAIL_UI=t3) and lets a-mail detect the harness.
+        t3_home = Path(os.environ.get("T3CODE_HOME") or str(uh / ".t3"))
+        if (t3_home / "userdata").is_dir():
+            path = t3_home / "userdata" / "settings.json"
+            changed = not self.dry_run and self.edit(self.cfg.set_mcp, path, cmd, "-", ui="t3", script=script)
+            self.report(changed, "T3 Code MCP server", path, " (agent sessions pick it up when they next start)")
+
+    def codex(self) -> None:
+        """One a-mail block in Codex's config.toml holds its MCP server, its SessionStart hook and, with
+        --sandbox-write, the a-mail home as a writable root."""
+        codex_dir = Path(os.environ.get("CODEX_HOME") or str(self.user_home / ".codex"))
+        if not self.has(codex_dir):
+            return
+        toml = codex_dir / "config.toml"
+        print(f"==> Configuring Codex ({toml})")
+        kw: Dict[str, Optional[str]] = {}
+        if not self.choices["no_mcp"]:
+            kw["mcp_cmd"], kw["script"] = self.mcp_command()
+        if not self.choices["no_hooks"]:
+            kw["hook_cmd"] = self.native(self.launcher)
+        if self.choices["sandbox_write"]:
+            kw["sandbox_write"] = self.native(self.home)
+        if not kw:
+            print("  [skip] Codex (--no-mcp and --no-hooks, without --sandbox-write)")
+            return
+        if self.dry_run:
+            print(f"  [dry-run] write a-mail's block in {toml}")
+            return
+        written, skipped = self.edit(self.cfg.set_codex, toml, **kw)
+        for note in skipped:
+            print(f"  [skipped] {note}")
+        if not written:
+            print(f"  [ok] Codex a-mail block in {toml}")
+            return
+        print(f"  [configured] Codex a-mail block in {toml} (sessions pick it up when they next start)")
+        if not self.choices["no_hooks"]:
+            print("    Codex runs a new hook only after you trust it: open /hooks in Codex and trust a-mail's SessionStart hook.")
+        if not self.choices["sandbox_write"]:
+            print("    Codex's sandbox cannot write to the a-mail home; rerun with --sandbox-write to allow it.")
+
+    def notifier(self) -> None:
+        if self.choices["no_notifier"]:
+            return
+        if sys.platform != "darwin":
+            print("==> Skipping LaunchAgent (non-macOS platform detected)")
+            return
+        print(f"==> Configuring macOS LaunchAgent ({NOTIFIER_PLIST_LABEL})")
+        search = os.pathsep.join([*SETUP_SEARCH_PATH, os.environ.get("PATH", "")])
+        mode = self.choices["notifier_mode"] or "auto"
+        if mode == "auto":
+            mode = "fswatch" if shutil.which("fswatch", path=search) else "watchpaths"
+        if mode == "fswatch" and not shutil.which("fswatch", path=search):
+            raise AmailError(
+                "--notifier-mode fswatch requested, but fswatch is not installed. "
+                "Install it with 'brew install fswatch' or use '--notifier-mode watchpaths'."
+            )
+        print(f"  Notifier mode: {mode}")
+        agents_dir = self.user_home / "Library" / "LaunchAgents"
+        plist = agents_dir / f"{NOTIFIER_PLIST_LABEL}.plist"
+        legacy = agents_dir / f"{LEGACY_NOTIFIER_PLIST_LABEL}.plist"
+        domain = f"gui/{os.getuid()}"
+        load = not self.choices["no_load"]
+        template = ASSET_ROOT / "templates" / f"{NOTIFIER_PLIST_LABEL}.plist.tmpl"
+        if self.dry_run:
+            if legacy.is_file():
+                print(f"  [dry-run] remove legacy LaunchAgent {legacy}")
+            print(f"  [dry-run] render {template} -> {plist}")
+            print(f"  [dry-run] launchctl bootout {domain} {plist} || true")
+            print(f"  [dry-run] launchctl bootstrap {domain} {plist}")
+            return
+        if legacy.is_file():
+            if load:
+                subprocess.run(["launchctl", "bootout", domain, str(legacy)], capture_output=True, check=False)
+            legacy.unlink()
+            print(f"  [migrated] removed legacy LaunchAgent {legacy}")
+        content = render_notifier_plist(template.read_text(encoding="utf-8"), self.home, mode)
+        written = self.write_file(plist, content.encode("utf-8"), 0o644)
+        print(f"  [wrote] {plist}" if written else f"  [ok] {plist}")
+        if not load:
+            print("  [skip] --no-load specified; plist not loaded with launchctl bootstrap")
+            return
+        loaded = subprocess.run(
+            ["launchctl", "print", f"{domain}/{NOTIFIER_PLIST_LABEL}"], capture_output=True, check=False
+        ).returncode == 0
+        if loaded and not written:
+            print(f"  [ok] LaunchAgent {NOTIFIER_PLIST_LABEL} active")
+            return
+        subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True, check=False)
+        if subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=False).returncode == 0:
+            print(f"  [loaded] LaunchAgent {NOTIFIER_PLIST_LABEL} active")
+        else:
+            print("  [warn] launchctl bootstrap failed; load manually with:", file=sys.stderr)
+            print(f"         launchctl bootstrap {domain} {plist}", file=sys.stderr)
+
+    def chat_skills(self) -> None:
+        """An enabled relay with a chat skill (relay.json "sender") needs it added to each of the user's
+        chat apps once. A coding agent does that by following the relay's sender.setup instructions,
+        which can track the apps' current menus; setup builds the files and says so."""
+        if self.dry_run:
+            return
+        try:
+            rows = list_relays(self.home)["relays"]
+            relays, _ = discover_relays(self.home)
+        except (OSError, AmailError):
+            return
+        for row in rows:
+            if not (row.get("enabled") and row.get("sender_setup")) or row["name"] not in relays:
+                continue
+            relay = relays[row["name"]]
+            print(f"==> {row['display_name']}: chat skill")
+            try:
+                if chat_skill_current(self.home, relay):
+                    print(f"  [ok] {self.home / CHAT_SKILLS_DIR}/ is current")
+                else:
+                    build_chat_skill(self.home, relay)
+                    print(f"  [built] {self.home / CHAT_SKILLS_DIR}/")
+            except AmailError:
+                print(f"  [warn] could not build the chat skill; run '{self.launcher} relays package {row['name']}'", file=sys.stderr)
+                continue
+            print(
+                f"  Next: run /a-mail setup {row['name']} in your coding agent (Claude Code, Codex, Antigravity) "
+                "to add it to your chat apps."
+            )
+
+    def record(self) -> None:
+        """state/install.json: what was installed from where, and the choices, so `amail setup
+        --from-record` (run after an upgrade) repeats them. Rewritten only when something in it changed."""
+        if self.dry_run:
+            return
+        choices = dict(self.choices)
+        choices["relays"] = dict(sorted(self.relay_results.items()))
+        record = {
+            "version": VERSION,
+            "source": self.source,
+            "asset_root": str(ASSET_ROOT),
+            "cli": self.cli,
+            "python": sys.executable,
+            "launcher": str(self.launcher),
+            "setup_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "choices": choices,
+        }
+        path = _install_record_path(self.home)
+        print("==> Recording this setup for 'amail setup --from-record'")
+        old = load_install_record(self.home)
+        if old is not None and {k: v for k, v in old.items() if k != "setup_at"} == {
+            k: v for k, v in record.items() if k != "setup_at"
+        }:
+            print(f"  [ok] {path}")
+            return
+        atomic_write_text(path, json.dumps(record, indent=2) + "\n", mode=0o600)
+        print(f"  [recorded] {path}")
+
+
+SETUP_CHOICE_DEFAULTS: Dict[str, Any] = {
+    "all_harnesses": False,
+    "harness_dirs": [],
+    "notifier_mode": "auto",
+    "no_notifier": False,
+    "no_load": False,
+    "no_hooks": False,
+    "no_mcp": False,
+    "sandbox_write": False,
+    "enable_relays": [],
+    "disable_relays": [],
+}
+
+
+def _setup_choices_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    return {
+        "all_harnesses": bool(args.all_harnesses),
+        "harness_dirs": [os.path.abspath(os.path.expanduser(d)) for d in (args.harness_dir or [])],
+        "notifier_mode": args.notifier_mode or "auto",
+        "no_notifier": bool(args.no_notifier),
+        "no_load": bool(args.no_load),
+        "no_hooks": bool(args.no_hooks),
+        "no_mcp": bool(args.no_mcp),
+        "sandbox_write": bool(args.sandbox_write),
+        "enable_relays": list(args.enable_relay or []),
+        "disable_relays": list(args.disable_relay or []),
+    }
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """Wire a-mail into this machine's harnesses: the work install.sh hands to this command."""
+    from_record = bool(args.from_record)
+    if from_record:
+        given = _setup_choices_from_args(args)
+        if any(given[k] != v for k, v in SETUP_CHOICE_DEFAULTS.items()):
+            raise AmailError("--from-record repeats the recorded choices; pass only --home and --dry-run with it.")
+        home = _setup_amail_home(args, _setup_user_home())
+        record = load_install_record(home)
+        if record is None or not isinstance(record.get("choices"), dict):
+            raise AmailError(f"No setup record at {_install_record_path(home)}; run 'amail setup' first.")
+        recorded = record["choices"]
+        choices = {k: recorded.get(k, v) for k, v in SETUP_CHOICE_DEFAULTS.items()}
+    else:
+        choices = _setup_choices_from_args(args)
+    run = _Setup(args, choices, from_record)
+    print(f"==> Setting up a-mail from {ASSET_ROOT} ({run.source})")
+    print(f"    AMAIL_HOME: {run.home}")
+    run.layout()
+    run.relays()
+    run.launchers()
+    run.skills()
+    run.hooks()
+    run.claude_sandbox()
+    run.mcp()
+    run.codex()
+    run.notifier()
+    run.chat_skills()
+    run.record()
+    print("")
+    print("==> Done! Quick check:")
+    print(f"    {run.launcher} agents")
+    print(f"    {run.launcher} check antigravity")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """Undo what setup wrote outside the bus: the LaunchAgent, skill links, hooks, MCP entries, the
+    Codex block, the skill copy and the setup record. Mail and config.json stay unless --purge."""
+    user_home = _setup_user_home()
+    home = _setup_amail_home(args, user_home)
+    cfg = _json_cfg_module()
+    record = load_install_record(home) or {}
+    recorded_dirs = (record.get("choices") or {}).get("harness_dirs") or []
+
+    def attempt(func: Any, *rest: Any) -> bool:
+        try:
+            return bool(func(*rest))
+        except (SystemExit, ValueError, OSError) as exc:
+            print(f"[warn] {rest[0]}: {getattr(exc, 'code', None) or exc}; left unchanged", file=sys.stderr)
+            return False
+
+    if sys.platform == "darwin":
+        domain = f"gui/{os.getuid()}"
+        for label in (NOTIFIER_PLIST_LABEL, LEGACY_NOTIFIER_PLIST_LABEL):
+            plist = user_home / "Library" / "LaunchAgents" / f"{label}.plist"
+            if plist.is_file():
+                subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True, check=False)
+                plist.unlink()
+                print(f"[removed] LaunchAgent {plist}")
+
+    skill_copy = home / "share" / "SKILL.md"
+    links = [
+        user_home / ".gemini" / "config" / "skills" / "a-mail" / "SKILL.md",
+        user_home / ".claude" / "skills" / "a-mail" / "SKILL.md",
+        user_home / ".codex" / "skills" / "a-mail" / "SKILL.md",
+    ] + [Path(d) / "SKILL.md" for d in recorded_dirs if isinstance(d, str)]
+    for link in links:
+        marker = link.parent / ".SKILL.md.a-mail-copy"
+        # A link, or the copy Windows got where it refused a link (current, or stale after an update).
+        managed = link.is_symlink() or (
+            link.is_file()
+            and (
+                marker.is_file()
+                or _same_bytes(skill_copy, link)
+                or _same_bytes(ASSET_ROOT / "SKILL.md", link)
+                or _is_a_mail_skill(link)
+            )
+        )
+        if not managed:
+            continue
+        link.unlink()
+        with contextlib.suppress(OSError):
+            marker.unlink()
+        with contextlib.suppress(OSError):
+            link.parent.rmdir()
+        print(f"[removed] {link}")
+
+    sandbox_dir = "~/.a-mail" if home == (user_home / ".a-mail").resolve() else str(home)
+    settings = user_home / ".claude" / "settings.json"
+    t3_settings = Path(os.environ.get("T3CODE_HOME") or str(user_home / ".t3")) / "userdata" / "settings.json"
+    codex_toml = Path(os.environ.get("CODEX_HOME") or str(user_home / ".codex")) / "config.toml"
+    edits = [
+        (cfg.unset_agy_hook, (user_home / ".gemini" / "config" / "hooks.json",), "a-mail-inbox hook from {0}"),
+        (cfg.unset_claude_hook, (settings,), "a-mail SessionStart hook from {0}"),
+        (cfg.unset_claude_sandbox_write, (settings, sandbox_dir), "{1} from sandbox.filesystem.allowWrite in {0}"),
+        (cfg.unset_mcp, (user_home / ".gemini" / "config" / "mcp_config.json",), "a-mail MCP server from {0}"),
+        (cfg.unset_mcp, (user_home / ".claude.json",), "a-mail MCP server from {0}"),
+        (cfg.unset_codex, (codex_toml,), "a-mail block from {0}"),
+        (cfg.unset_mcp, (t3_settings,), "a-mail MCP server from {0}"),
+    ]
+    for func, rest, message in edits:
+        if attempt(func, *rest):
+            print("[removed] " + message.format(*rest))
+
+    for path in (skill_copy, _install_record_path(home)):
+        if path.is_file():
+            path.unlink()
+            print(f"[removed] {path}")
+    with contextlib.suppress(OSError):
+        (home / "share").rmdir()
+
+    if args.purge:
+        # Only a directory that holds a bus, and never the user's home or a filesystem root.
+        looks_like_bus = (home / "config.json").is_file() or (home / "inbox").is_dir()
+        if home in (user_home.resolve(), Path(home.anchor)) or not looks_like_bus:
+            raise AmailError(f"Refusing to purge {home}: it does not look like an a-mail home.")
+        shutil.rmtree(home)
+        print(f"[purged] {home}")
+    else:
+        print(f"[preserved] Mail history kept at {home} (pass --purge to remove)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amail",
@@ -10229,6 +11027,75 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mcp.set_defaults(func=cmd_mcp)
 
+    # setup / uninstall (install.sh and uninstall.sh run these)
+    p_setup = subparsers.add_parser(
+        "setup",
+        help="Wire a-mail into this machine's AI harnesses: skill, hooks, MCP entries, launcher and notifier.",
+        description=(
+            "Set a-mail up for this user: the a-mail home, the ~/.a-mail/bin/amail launcher (which runs this "
+            "copy of a-mail), the skill in each harness found, SessionStart hooks, MCP entries, the Codex block "
+            "and the macOS notifier. Safe to rerun; a second run changes nothing. install.sh runs this command."
+        ),
+    )
+    p_setup.add_argument(
+        "--home", dest="setup_home", metavar="DIR", default=None, help="Override the a-mail home directory (default: ~/.a-mail)."
+    )
+    p_setup.add_argument(
+        "--all-harnesses",
+        action="store_true",
+        help="Create and link skill dirs for Antigravity, Claude Code and Codex even if a harness's config dir does not exist yet.",
+    )
+    p_setup.add_argument(
+        "--harness-dir",
+        action="append",
+        metavar="DIR",
+        help="Additional skill directory to link SKILL.md into (repeatable).",
+    )
+    p_setup.add_argument(
+        "--notifier-mode",
+        choices=("auto", "watchpaths", "fswatch"),
+        default=None,
+        help="LaunchAgent watcher mode (default: auto, which uses fswatch when it is installed).",
+    )
+    p_setup.add_argument("--no-notifier", action="store_true", help="Skip installing and loading the macOS LaunchAgent.")
+    p_setup.add_argument("--no-load", action="store_true", help="Write the LaunchAgent plist without loading it via launchctl.")
+    p_setup.add_argument("--no-hooks", action="store_true", help="Skip the SessionStart hooks for Antigravity, Claude Code and Codex.")
+    p_setup.add_argument("--no-mcp", action="store_true", help="Skip registering the a-mail stdio MCP server.")
+    p_setup.add_argument(
+        "--sandbox-write",
+        action="store_true",
+        help=(
+            "Let Claude Code's and Codex's sandboxes write to the a-mail home, so sandboxed CLI calls (check, claim, "
+            "send, a background wait) work. Any sandboxed command can then write mail on the bus."
+        ),
+    )
+    p_setup.add_argument(
+        "--enable-relay", action="append", metavar="NAME", help="Turn a relay on without asking (repeatable; e.g. gmail)."
+    )
+    p_setup.add_argument(
+        "--disable-relay", action="append", metavar="NAME", help="Turn a relay off without asking (repeatable)."
+    )
+    p_setup.add_argument("--dry-run", action="store_true", help="Show what would be done without modifying anything.")
+    p_setup.add_argument(
+        "--from-record",
+        action="store_true",
+        help=(
+            "Repeat the choices recorded in <home>/state/install.json by the last setup, without asking; "
+            "run it after upgrading a-mail."
+        ),
+    )
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_uninstall = subparsers.add_parser(
+        "uninstall",
+        help="Remove what setup wrote outside the bus (hooks, MCP entries, skill links, LaunchAgent); mail stays.",
+    )
+    p_uninstall.add_argument(
+        "--home", dest="setup_home", metavar="DIR", default=None, help="Override the a-mail home directory (default: ~/.a-mail)."
+    )
+    p_uninstall.add_argument("--purge", action="store_true", help="Also delete the a-mail home, including archived mail.")
+    p_uninstall.set_defaults(func=cmd_uninstall)
+
     return parser
 
 
@@ -10248,6 +11115,8 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         cmd_post: "post relay mail",
         cmd_relays_package: "package a relay's chat skill",
         cmd_claim: "claim a ticketed request",
+        cmd_setup: "set up a-mail",
+        cmd_uninstall: "uninstall a-mail",
     }
     if func in writes:
         return writes[func]
@@ -10285,7 +11154,7 @@ def _sandbox_refusal_reason(home: Path, exc: OSError) -> str:
         f"a-mail could not write {path} ({exc.strerror or 'permission denied'}). A sandbox around this shell "
         f"is the usual cause: run this command outside the sandbox, use the a-mail MCP tools (their server "
         f"runs outside it), or let the sandbox write to {home} (Claude Code: sandbox.filesystem.allowWrite; "
-        f"Codex: sandbox_workspace_write.writable_roots; install.sh --sandbox-write sets both)."
+        f"Codex: sandbox_workspace_write.writable_roots; amail setup --sandbox-write sets both)."
     )
 
 

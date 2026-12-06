@@ -40,6 +40,8 @@ You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows (ru
    ./install.sh
    ```
 
+   `install.sh` finds Python and runs `amail setup` from the checkout, so a checkout is the development install ([Installation Details](#installation-details)).
+
 2. **Send.** In one app, ask another agent for something:
 
    ```text
@@ -205,25 +207,34 @@ Messages live as Markdown files with YAML frontmatter inside a shared local bus 
 
 ### Installation Details
 
+`amail setup` does the installing; `./install.sh` finds Python 3.9 or newer and runs it from the checkout with the same options. Apart from the MCP entries on Windows ([below](#installing-on-windows)), nothing setup writes outside the a-mail home points into the checkout or the installed package, so moving the checkout or upgrading a-mail leaves every harness working:
+
+- `~/.a-mail/bin/amail` is a launcher that runs the CLI with the Python that ran setup. A Homebrew path is written as its `opt` link, which survives upgrades.
+- Hooks and MCP entries run that launcher.
+- `SKILL.md` is copied to `~/.a-mail/share/SKILL.md`, and each harness's skill links to the copy. The notifier is copied to `~/.a-mail/bin/amail-notify.sh`.
+- `~/.a-mail/state/install.json` records the version, where a-mail was installed from (`git`, `pip`, `pipx`, `uv` or `brew`) and the options given. `amail setup --from-record` repeats those options without asking, which is how to refresh the launcher and the skill copy after updating a-mail.
+
+A second run of `amail setup` changes nothing and reports each step as `[ok]`.
+
 #### Installing on Windows
 
 Run the same installer from **Git Bash** (it comes with Git for Windows); PowerShell and `cmd.exe` cannot run it. On Windows it:
 
 - finds Python through the `py` launcher or `python` when there is no `python3`, and needs 3.9 or newer;
 - writes two launchers in `~/.a-mail/bin/`: `amail` for Git Bash and `amail.cmd` for `cmd.exe` and PowerShell, so the `SessionStart` hook runs whichever shell the harness uses;
-- registers the MCP server as Python with the CLI script (`python …/bin/amail mcp`), since a Windows harness starts a program and not a shell script;
-- links `SKILL.md` with a native symbolic link where Windows allows one (Developer Mode on, or an administrator shell), and otherwise copies it: re-run `./install.sh` after updating a-mail to refresh a copy. `uninstall.sh` removes a copy as it does a link.
+- registers the MCP server as a program, since a Windows harness starts a program and not a shell script: Python with the CLI script (`python …/bin/amail mcp`) for a checkout, and the package's `amail.exe` for an installed package;
+- links each harness's `SKILL.md` to `~/.a-mail/share/SKILL.md` with a native symbolic link where Windows allows one (Developer Mode on, or an administrator shell), and otherwise copies it: run `amail setup --from-record` after updating a-mail to refresh a copy. `uninstall.sh` removes a copy as it does a link.
 
 The notifier is macOS-only and is skipped. If Git converted line endings on checkout (`core.autocrlf`), `.gitattributes` keeps the scripts in LF so bash can run them; on a checkout made before that, run `git rm --cached -r . && git reset --hard` once.
 
-#### What `install.sh` Touches in Your Home Directory
+#### What Setup Touches in Your Home Directory
 
 | Path | Action |
 | :--- | :--- |
-| `~/.a-mail/` | Creates bus directories, default `config.json` (if missing), direct-Python `bin/amail` launcher, and `bin/amail-notify.sh` symlink |
-| `~/.gemini/config/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.gemini/config` exists or `--all-harnesses`) |
-| `~/.claude/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.claude` exists or `--all-harnesses`) |
-| `~/.codex/skills/a-mail/SKILL.md` | Symlinks `SKILL.md` (if `~/.codex` exists or `--all-harnesses`) |
+| `~/.a-mail/` | Creates bus directories, default `config.json` (if missing), the direct-Python `bin/amail` launcher, a copy of the notifier (`bin/amail-notify.sh`), a copy of the skill (`share/SKILL.md`) and the setup record (`state/install.json`) |
+| `~/.gemini/config/skills/a-mail/SKILL.md` | Links to `~/.a-mail/share/SKILL.md` (if `~/.gemini/config` exists or `--all-harnesses`) |
+| `~/.claude/skills/a-mail/SKILL.md` | Links to `~/.a-mail/share/SKILL.md` (if `~/.claude` exists or `--all-harnesses`) |
+| `~/.codex/skills/a-mail/SKILL.md` | Links to `~/.a-mail/share/SKILL.md` (if `~/.codex` exists or `--all-harnesses`) |
 | `~/.gemini/config/hooks.json` | Merges passive `a-mail-inbox` `SessionStart` hook (skip with `--no-hooks`) |
 | `~/.claude/settings.json` | Merges passive `SessionStart` hook (skip with `--no-hooks`) |
 | `~/.gemini/config/mcp_config.json` | Merges `a-mail` stdio MCP server entry (skip with `--no-mcp`) |
@@ -237,24 +248,29 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 
 #### Installer Options
 
+`./install.sh` and `amail setup` take the same options.
+
 - `--home <dir>`: Override a-mail home directory (default: `~/.a-mail`).
 - `--all-harnesses`: Create and link skill directories for Antigravity, Claude Code, and Codex even if a harness directory does not exist yet.
-- `--harness-dir <path>`: Symlink `SKILL.md` into an additional custom harness skill directory (repeatable).
+- `--harness-dir <path>`: Link `SKILL.md` into an additional custom harness skill directory (repeatable).
 - `--notifier-mode auto|watchpaths|fswatch`: Choose `launchd` trigger strategy (`auto` uses `fswatch` if installed, otherwise macOS native `WatchPaths`).
 - `--no-notifier`: Skip installing/loading the macOS LaunchAgent.
 - `--no-load`: Write the LaunchAgent plist without calling `launchctl bootstrap`.
 - `--no-hooks`: Skip configuring Tier 2 `SessionStart` hooks.
 - `--no-mcp`: Skip registering the `a-mail` stdio MCP server.
 - `--sandbox-write`: Let Claude Code's and Codex's sandboxes write to the a-mail home. Without it, sandboxed CLI calls that write to the bus (`check`'s housekeeping, `claim`, `send`, a background `wait`) are refused; the MCP tools are unaffected. With it, any sandboxed command can write mail on the bus.
+- `--enable-relay <name>` / `--disable-relay <name>`: Turn a built-in relay on or off without being asked (repeatable). Without either, an interactive setup asks once per relay and a non-interactive one keeps the relay's default; a choice already in `config.json` is kept.
 - `--dry-run`: Print planned changes without modifying the filesystem.
+- `--from-record` (`amail setup` only): Repeat the options recorded in `~/.a-mail/state/install.json`, without asking. Relay settings stay as `config.json` has them.
 
 #### Uninstalling
 
 ```bash
-./uninstall.sh
+./uninstall.sh          # from a checkout
+amail uninstall         # the same, from the CLI
 ```
 
-`uninstall.sh` unloads and removes the macOS LaunchAgent, removes `SKILL.md` symlinks, and cleanly strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, `~/.claude.json`, and T3 Code's `settings.json` while preserving file permissions and keeping your `~/.a-mail/` mail history. Pass `--purge` to also delete `~/.a-mail/`.
+Uninstalling unloads and removes the macOS LaunchAgent, removes the harness skill links (and the custom `--harness-dir` links the setup record names), and strips `a-mail` entries from `hooks.json`, `settings.json`, `mcp_config.json`, `~/.claude.json`, Codex's `config.toml` and T3 Code's `settings.json`, preserving file permissions. It removes `~/.a-mail/share/SKILL.md` and the setup record, and keeps your `~/.a-mail/` mail and `config.json`. Pass `--purge` to also delete `~/.a-mail/`.
 
 ### Addressing & Routing
 

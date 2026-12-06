@@ -129,14 +129,20 @@ HOME="$FAKE_HOME" AMAIL_HOME="$FAKE_HOME/.a-mail" bash "$INSTALL_BIN" --all-harn
 [[ -x "$FAKE_HOME/.a-mail/bin/amail" ]] || fail "Expected executable launcher at $FAKE_HOME/.a-mail/bin/amail"
 AMAIL_HOME="$FAKE_HOME/.a-mail" "$FAKE_HOME/.a-mail/bin/amail" count >/dev/null
 
+# Nothing outside the a-mail home points into the checkout: the notifier and the skill are copies in the
+# home, and each harness links to the home's skill copy.
+[[ -x "$FAKE_HOME/.a-mail/bin/amail-notify.sh" && ! -L "$FAKE_HOME/.a-mail/bin/amail-notify.sh" ]] \
+  || fail "Expected an executable copy of the notifier at $FAKE_HOME/.a-mail/bin/amail-notify.sh"
+cmp -s "$REPO_ROOT/SKILL.md" "$FAKE_HOME/.a-mail/share/SKILL.md" || fail "Expected the skill copied to .a-mail/share/SKILL.md"
 for link in \
-  "$FAKE_HOME/.a-mail/bin/amail-notify.sh" \
   "$FAKE_HOME/.gemini/config/skills/a-mail/SKILL.md" \
   "$FAKE_HOME/.claude/skills/a-mail/SKILL.md" \
   "$FAKE_HOME/.codex/skills/a-mail/SKILL.md"
 do
   [[ -L "$link" ]] || fail "Expected symlink at $link"
+  [[ "$(readlink "$link")" == */.a-mail/share/SKILL.md ]] || fail "Expected $link to point at the home's skill copy"
 done
+[[ -f "$FAKE_HOME/.a-mail/state/install.json" ]] || fail "Expected the setup record at .a-mail/state/install.json"
 
 echo "[6/8] Validate rendered LaunchAgent plist on macOS (skipped on non-macOS) and check idempotency"
 if [[ "$(uname -s)" == "Darwin" ]]; then

@@ -2,6 +2,22 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.13.0] - 2026-12-05
+
+### Added
+
+- `amail setup` does what `install.sh` did, with the same options, prompts and output, so an installed package can wire a-mail into the harnesses itself. `install.sh` finds Python 3.9 or newer and runs `amail setup` from the checkout; a checkout is the development install.
+- `amail setup --from-record` repeats the options of the last setup without asking. Setup records them, with the version and where a-mail was installed from (`git`, `pip`, `pipx`, `uv` or `brew`), in `~/.a-mail/state/install.json`.
+- `amail uninstall` does the work of `uninstall.sh`, which runs it, and also removes the skill copy, the setup record, and the custom `--harness-dir` links the record names. `--purge` refuses a folder that holds no a-mail bus.
+
+### Changed
+
+- Outside the a-mail home, setup writes nothing that points into the checkout or the package (except a checkout's MCP entries on Windows), so moving or deleting the checkout no longer breaks every harness. The `~/.a-mail/bin/amail` launcher runs the CLI with the Python that ran setup (a Homebrew Cellar path is written as its `opt` link); `SKILL.md` is copied to `~/.a-mail/share/SKILL.md`, and each harness's skill links to the copy instead of the checkout's file; the notifier is copied to `~/.a-mail/bin/amail-notify.sh` instead of linked. On Windows, a package's MCP entries run its `amail.exe`; a checkout's run `python <checkout>/bin/amail` as before.
+- A second setup reports each step it left alone as `[ok]` (hooks, MCP entries, the Codex block, relay flags, the LaunchAgent plist and the chat skill included), and leaves those files untouched. An unchanged, loaded LaunchAgent is not reloaded.
+- `bin/amail_json_cfg.py` exposes each edit as a function that `amail setup` and `amail uninstall` import; its command line is unchanged.
+
+An existing install moves onto the copies when `./install.sh` runs once more from its checkout; after that the checkout can move.
+
 ## [0.12.3] - 2026-12-05
 
 ### Added

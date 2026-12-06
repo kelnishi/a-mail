@@ -796,3 +796,5 @@ offer to revoke what is still open rather than leaving it to go stale.
 | `~/.a-mail/bin/amail config [get\|set\|reset <key> [value]]` | Inspect or customize routing, coda, and notification preferences in `config.json` |
 | `~/.a-mail/bin/amail count [agent] [--badge]` | Print unread inbox count or status-bar badge |
 | `~/.a-mail/bin/amail hook-check <agent> --format antigravity\|claude\|gemini\|text` | Emit passive, header-only SessionStart unread-mail poke |
+| `~/.a-mail/bin/amail setup [--all-harnesses] [--harness-dir <dir>] [--no-hooks] [--no-mcp] [--no-notifier] [--sandbox-write] [--enable-relay\|--disable-relay <name>] [--dry-run]` \| `--from-record` | Wire a-mail into this machine's harnesses (what `install.sh` runs): launcher, skill links, hooks, MCP entries, Codex block, notifier; `--from-record` repeats the last setup's options after an update. Only when the user asks |
+| `~/.a-mail/bin/amail uninstall [--purge]` | Remove what setup wrote outside the bus (LaunchAgent, skill links, hooks, MCP entries); mail and `config.json` stay unless `--purge`. Only when the user asks |
