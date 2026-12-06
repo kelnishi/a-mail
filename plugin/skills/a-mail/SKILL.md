@@ -60,6 +60,8 @@ in Codex with `sandbox_workspace_write.writable_roots` in `~/.codex/config.toml`
 (`install.sh --sandbox-write` adds both). Any sandboxed command can then write
 mail, so that choice is theirs, not yours.
 
+Files under `references/` sit beside this `SKILL.md`, not in your working directory; `amail setup` also keeps a copy in `~/.a-mail/share/references/`.
+
 ## Command Routing (`/a-mail ...`)
 
 Inspect what follows `/a-mail` (or the user's request) and route immediately:
@@ -413,8 +415,6 @@ Archive the message as completed without executing tasks or sending a reply:
    a reply was sent).
 
 ## Reference Files
-
-Read a file from `references/` (beside this `SKILL.md`) when a step points to it.
 
 | File | Read it before |
 | :--- | :--- |
