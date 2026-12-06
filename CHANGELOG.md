@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.14.0] - 2026-12-05
+
+### Added
+
+- A plugin-only install records itself: the plugin's copy writes `state/install.json` with `"source": "plugin"`, the `python` it runs with and its `cli`, so a transport can start it and deliver mail between nodes. It writes only when there is no record or the record's source is `plugin`, refreshes the paths when the plugin's folder changes, and leaves a setup record from a package or checkout alone (#55).
+- A send or reply to another node reports `"waiting_for_transport": true` and a notice when no transport holds the outbox lease, so the sender learns the mail is waiting.
+
+### Changed
+
+- `amail update` refuses a plugin install and points to the coding app's plugin manager. Setup run from a plugin's copy records the source as `plugin`.
+- `docs/RECEIVE-CONTRACT.md` says how a transport finds the program to start: the launcher, or the `python` and `cli` in `state/install.json`.
+
 ## [0.13.5] - 2026-12-05
 
 ### Changed

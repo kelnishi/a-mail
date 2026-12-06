@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.13.5"
+VERSION = "0.14.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -2382,6 +2382,15 @@ def _send_core(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
             result["ticket_available"] = available
     if result.get("ticket_available"):
         result["notice"] = ticket_available_notice(result["ticket_available"])
+    if delivery == "outbox":
+        refresh_plugin_record(home)
+        if current_transport_holder(home) is None:
+            result["waiting_for_transport"] = True
+            waiting = (
+                f"No transport holds the outbox lease, so this message waits in outbox/{to_node}/ until one "
+                "runs (a gateway that delivers mail between nodes)."
+            )
+            result["notice"] = f"{result['notice']} {waiting}" if result.get("notice") else waiting
     if (
         parent_claim is not None
         and parent_claim.get("endorsement")
@@ -4462,6 +4471,8 @@ def cmd_reply(args: argparse.Namespace) -> int:
     else:
         route_note = f" (outbox -> {reply_result['target_node']})" if reply_result["delivery"] == "outbox" else ""
         print(f"Replied {reply_result['id']} -> {reply_result['path']}{route_note}")
+        if reply_result.get("notice"):
+            print(f"Note: {reply_result['notice']}")
         print(f"Thread: {reply_result['thread_name']} ({reply_result['thread_id']})")
         if archived_result:
             print(f"Archived {archived_result['id']} -> {archived_result['path']}")
@@ -9531,9 +9542,12 @@ def stable_install_path(path: str) -> str:
 
 
 def detect_install_source(cli_path: Path, prefix: Path, asset_root: Path) -> str:
-    """How this copy of a-mail was installed: brew, pipx, uv, git, pip or archive (an unpacked
-    release, which no package manager or git updates). `cli_path` is the running CLI script,
-    `prefix` the running environment (sys.prefix), `asset_root` the folder with SKILL.md."""
+    """How this copy of a-mail was installed: brew, pipx, uv, git, pip, plugin (a coding app's
+    plugin folder) or archive (an unpacked release, which no package manager or git updates).
+    `cli_path` is the running CLI script, `prefix` the running environment (sys.prefix),
+    `asset_root` the folder with SKILL.md."""
+    if plugin_root(str(cli_path)) is not None:
+        return "plugin"
     paths = [Path(cli_path).as_posix(), Path(prefix).as_posix()]
     for p in paths:
         m = _CELLAR_RE.match(p)
@@ -9620,6 +9634,53 @@ def load_install_record(home: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+PLUGIN_MANIFEST_DIRS = (".claude-plugin", ".codex-plugin", ".antigravity-plugin")
+
+
+def plugin_root(cli_path: Optional[str] = None) -> Optional[Path]:
+    """The plugin folder this copy of a-mail runs from (<root>/lib/amail beside a plugin manifest
+    folder), or None for any other install."""
+    script = Path(cli_path or AMAIL_SCRIPT_PATH).resolve()
+    root = script.parent.parent
+    if script.parent.name != "lib" or not any((root / d).is_dir() for d in PLUGIN_MANIFEST_DIRS):
+        return None
+    return root
+
+
+def refresh_plugin_record(home: Path) -> bool:
+    """Record a plugin install in state/install.json, so a transport (a gateway that delivers mail
+    between nodes) can start a-mail the way the plugin does. A harness runs its plugin's copy
+    without `amail setup`, so nothing else writes a launcher or a record. Only a missing record or
+    one whose source is `plugin` is written: a setup record from a package or checkout stays. The
+    plugin's folder changes with each plugin version, so every run refreshes the paths; the file is
+    rewritten only when they changed. Returns whether it wrote the file."""
+    root = plugin_root()
+    if root is None or not home.is_dir():
+        return False
+    old = load_install_record(home)
+    if old is not None and old.get("source") != "plugin":
+        return False
+    record = dict(old or {})
+    record.update({
+        "version": VERSION,
+        "source": "plugin",
+        "asset_root": str(root),
+        "cli": str(Path(AMAIL_SCRIPT_PATH).resolve()),
+        "python": stable_install_path(os.path.abspath(sys.executable)),
+    })
+    record.setdefault("launcher", None)
+    if old is not None and {k: v for k, v in old.items() if k != "recorded_at"} == {
+        k: v for k, v in record.items() if k != "recorded_at"
+    }:
+        return False
+    record["recorded_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        atomic_write_text(_install_record_path(home), json.dumps(record, indent=2) + "\n", mode=0o600)
+    except OSError:
+        return False
+    return True
 
 
 def _is_a_mail_skill(path: Path) -> bool:
@@ -10552,6 +10613,11 @@ def update_plan(record: Dict[str, Any], in_venv: Optional[bool] = None) -> Dict[
             dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
             if dirty.stdout.strip():
                 plan["refusal"] = f"The checkout at {root} has uncommitted changes; commit or stash them first."
+    elif source == "plugin":
+        plan["refusal"] = (
+            f"a-mail runs from a coding app's plugin at {root}. Update the plugin through that app's "
+            "plugin manager; each app updates its own copy."
+        )
     elif source == "archive":
         plan["refusal"] = (
             f"a-mail runs from an unpacked release at {root}, which nothing upgrades in place. Unpack a newer "
@@ -11708,6 +11774,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_invoke_worker(get_amail_home(worker[0]), worker[1])
     parser = build_parser()
     args = parser.parse_args(argv)
+    home_for_record = get_amail_home(getattr(args, "home", None))
+    refresh_plugin_record(home_for_record)
     try:
         refused = _read_only_refused_action(args)
         if refused:
@@ -11739,6 +11807,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         # The subagent tree was stopped and any claimed message restored to inbox/.
         print(f"amail error: {exc}; the subagent was stopped.", file=sys.stderr)
         return 128 + exc.signum
+    finally:
+        # A first command can create the home; record the plugin once it exists.
+        refresh_plugin_record(home_for_record)
 
 
 if __name__ == "__main__":
