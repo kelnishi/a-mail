@@ -30,7 +30,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.13.4"
+VERSION = "0.13.5"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -9639,9 +9639,43 @@ def _same_bytes(a: Path, b: Path) -> bool:
         return False
 
 
+# The skill's reference files: SKILL.md points to them as references/<name>.md, beside itself.
+REFERENCES_DIR = "references"
+
+
+def remove_managed_references(skill_dir: Path, references_copy: Path) -> bool:
+    """Remove the reference files setup placed beside a harness's SKILL.md (links, or the copies
+    Windows got, with their markers), then the folder if it is empty. A user's own file stays."""
+    folder = skill_dir / REFERENCES_DIR
+    try:
+        entries = sorted(p for p in folder.iterdir() if p.name.endswith(".md") and not p.name.startswith("."))
+    except OSError:
+        return False
+    removed = False
+    for path in entries:
+        marker = folder / f".{path.name}.a-mail-copy"
+        managed = path.is_symlink() or (
+            path.is_file()
+            and (
+                marker.is_file()
+                or _same_bytes(references_copy / path.name, path)
+                or _same_bytes(ASSET_ROOT / REFERENCES_DIR / path.name, path)
+            )
+        )
+        if managed:
+            path.unlink()
+            removed = True
+            with contextlib.suppress(OSError):
+                marker.unlink()
+    with contextlib.suppress(OSError):
+        folder.rmdir()  # only when empty
+    return removed
+
+
 def remove_managed_skill(link: Path, skill_copy: Path) -> bool:
     """Remove a SKILL.md that setup placed: a link, or the copy Windows got where it refused a link
-    (current, or stale after an update). A user's own file of that name stays."""
+    (current, or stale after an update), with the reference files beside it. A user's own file of
+    that name stays."""
     marker = link.parent / ".SKILL.md.a-mail-copy"
     managed = link.is_symlink() or (
         link.is_file()
@@ -9657,6 +9691,7 @@ def remove_managed_skill(link: Path, skill_copy: Path) -> bool:
     link.unlink()
     with contextlib.suppress(OSError):
         marker.unlink()
+    remove_managed_references(link.parent, skill_copy.parent / REFERENCES_DIR)
     with contextlib.suppress(OSError):
         link.parent.rmdir()
     return True
@@ -9713,6 +9748,7 @@ class _Setup:
         self.source = detect_install_source(Path(os.path.realpath(__file__)), Path(sys.prefix), ASSET_ROOT)
         self.launcher = self.home / "bin" / "amail"
         self.skill_copy = self.home / "share" / "SKILL.md"
+        self.references_copy = self.home / "share" / REFERENCES_DIR
         # A checkout is the development install: its skill and notifier in the home are links into
         # it, so a pull updates them with the CLI (copies on Windows, where links need privileges).
         self.follow_checkout = self.source == "git" and not self.windows
@@ -9913,20 +9949,23 @@ class _Setup:
         else:
             print(f"  [{'linked' if self.follow_checkout else 'copied'}] {notifier} <- {notifier_src}")
 
-    def link_skill(self, dst: Path) -> None:
-        """Link a harness's SKILL.md to the home's copy. Windows makes a link only with Developer Mode
-        on or as an administrator; without either it gets a copy, refreshed by the next setup."""
-        src = self.skill_copy
+    def link_skill(self, dst: Path, src: Optional[Path] = None, quiet: bool = False) -> None:
+        """Link a harness's SKILL.md (or, with `src`, one of its reference files) to the home's copy.
+        Windows makes a link only with Developer Mode on or as an administrator; without either it
+        gets a copy, refreshed by the next setup. `quiet` leaves out the lines for a current or new link."""
+        src = src or self.skill_copy
         marker = dst.parent / f".{dst.name}.a-mail-copy"
         if dst.is_symlink():
             if link_target(dst) == str(src):
-                print(f"  [ok] symlink already points to {src} -> {dst}")
+                if not quiet:
+                    print(f"  [ok] symlink already points to {src} -> {dst}")
                 return
         elif dst.exists():
             if self.windows and _same_bytes(src, dst):
                 if not self.dry_run and not marker.is_file():
                     atomic_write_text(marker, f"{src}\n", mode=0o644)
-                print(f"  [ok] copy is current: {dst}")
+                if not quiet:
+                    print(f"  [ok] copy is current: {dst}")
                 return
             if self.windows and (marker.is_file() or (dst.name == "SKILL.md" and _is_a_mail_skill(dst))):
                 print(f"  [refresh] updating managed copy: {dst}")
@@ -9959,7 +9998,44 @@ class _Setup:
             return
         with contextlib.suppress(OSError):
             marker.unlink()
-        print(f"  [linked] {dst} -> {src}")
+        if not quiet:
+            print(f"  [linked] {dst} -> {src}")
+
+    def reference_names(self) -> List[str]:
+        try:
+            return sorted(p.name for p in (ASSET_ROOT / REFERENCES_DIR).iterdir() if p.is_file() and p.suffix == ".md")
+        except OSError:
+            return []
+
+    def place_references(self) -> None:
+        """Put the skill's reference files in the home beside its SKILL.md copy, and drop any there
+        that a-mail no longer ships (share/ holds only setup's own files)."""
+        names = self.reference_names()
+        changed = [n for n in names if self.place(self.references_copy / n, ASSET_ROOT / REFERENCES_DIR / n, 0o644)]
+        stale = [p for p in sorted(self.references_copy.glob("*.md")) if p.name not in names] if self.references_copy.is_dir() else []
+        if not self.dry_run:
+            for path in stale:
+                path.unlink()
+        verb = "dry-run" if self.dry_run else ("linked" if self.follow_checkout else "copied")
+        if changed or stale:
+            print(f"  [{verb}] {len(changed)} reference files into {self.references_copy}" + (f", {len(stale)} removed" if stale else ""))
+
+    def link_references(self, skill_dir: Path) -> None:
+        """Link each reference file into `skill_dir`/references, beside the harness's SKILL.md, and
+        remove setup's links there for files a-mail no longer ships."""
+        names = self.reference_names()
+        for name in names:
+            self.link_skill(skill_dir / REFERENCES_DIR / name, self.references_copy / name, quiet=True)
+        folder = skill_dir / REFERENCES_DIR
+        if not self.dry_run and folder.is_dir():
+            for path in sorted(folder.glob("*.md")):
+                marker = folder / f".{path.name}.a-mail-copy"
+                if path.name not in names and (path.is_symlink() or marker.is_file()):
+                    path.unlink()
+                    with contextlib.suppress(OSError):
+                        marker.unlink()
+        if names and not self.dry_run:
+            print(f"  [ok] {len(names)} reference files in {folder}")
 
     def skills(self) -> None:
         print("==> Linking SKILL.md into AI harnesses")
@@ -9971,6 +10047,7 @@ class _Setup:
             print(f"  [dry-run] {kind} {source} -> {self.skill_copy}")
         else:
             print(f"  [{'linked' if self.follow_checkout else 'copied'}] {self.skill_copy} <- {source}")
+        self.place_references()
         uh = self.user_home
         linked = 0
         for harness, name, detect, skill_dir in (
@@ -9984,12 +10061,14 @@ class _Setup:
             elif self.has(detect):
                 print(f"  Harness: {name}")
                 self.link_skill(link)
+                self.link_references(skill_dir)
                 linked += 1
             else:
                 print(f"  [skip] {name} ({detect} not found; pass --all-harnesses to pre-create)")
         for custom in self.choices["harness_dirs"]:
             print(f"  Harness (custom): {custom}")
             self.link_skill(Path(custom) / "SKILL.md")
+            self.link_references(Path(custom))
             linked += 1
         if not linked:
             print("  [warn] No harness directories were found. Re-run with --all-harnesses or --harness-dir <path>.")
@@ -10367,6 +10446,13 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         if path.is_file() or path.is_symlink():
             path.unlink()
             print(f"[removed] {path}")
+    references_copy = home / "share" / REFERENCES_DIR
+    if references_copy.is_dir():
+        for path in sorted(references_copy.glob("*.md")):
+            path.unlink()
+        with contextlib.suppress(OSError):
+            references_copy.rmdir()
+        print(f"[removed] {references_copy}")
     for folder in (home / "share", bin_dir):
         with contextlib.suppress(OSError):
             folder.rmdir()  # only when empty
