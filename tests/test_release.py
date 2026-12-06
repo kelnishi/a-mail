@@ -77,6 +77,25 @@ class FormulaUpdaterTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             update_formula.main([str(self.formula), "--json", str(self.pypi)])
 
+    def test_an_unpublished_package_leaves_the_formula_alone(self) -> None:
+        import urllib.error
+        from unittest import mock
+
+        before = self.formula.read_text(encoding="utf-8")
+        err = urllib.error.HTTPError(update_formula.PYPI_JSON, 404, "Not Found", {}, None)
+        self.output.write_text("", encoding="utf-8")
+        with mock.patch("urllib.request.urlopen", side_effect=err), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output)}):
+            self.assertEqual(update_formula.main([str(self.formula)]), 0)
+        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+        self.assertIn("changed=false", self.output.read_text(encoding="utf-8"))
+
+    def test_the_formula_reads_the_a_mail_agents_package(self) -> None:
+        self.assertIn("/pypi/a-mail-agents/json", update_formula.PYPI_JSON)
+        self.assertIn("a_mail_agents-", self.formula.read_text(encoding="utf-8"))
+        # Homebrew's ENV takes strings only; a Pathname there raised TypeError in `brew test`.
+        self.assertNotIn("ENV[", self.formula.read_text(encoding="utf-8"))
+
     def test_the_formula_tests_the_version_it_installs(self) -> None:
         text = self.formula.read_text(encoding="utf-8")
         self.assertIn('assert_match "amail #{version}"', text)

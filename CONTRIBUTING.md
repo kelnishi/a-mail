@@ -69,12 +69,18 @@ To test your changes against your local installation, run:
 
 ## Releasing
 
-A version tag on a commit in `main` publishes that version through `.github/workflows/release.yml`:
+A version tag on a commit in `main` publishes that version through `.github/workflows/release.yml`. The first release needs three things set up once:
+
+- **PyPI:** a pending trusted publisher for the project `a-mail-agents`: owner `kelnishi`, repository `a-mail`, workflow `release.yml`, environment `pypi`. The `pypi` environment exists in this repository's settings.
+- **The tap:** `kelnishi/homebrew-tap`, holding the files in `packaging/homebrew-tap/`.
+- **The tap's first run:** after the first release reaches PyPI, run the tap's **Update a-mail** workflow by hand; until then its formula names a placeholder and `brew install` fails.
+
+Each release:
 
 1. Merge the release's PR with `VERSION` in `bin/amail` and a `## [x.y.z]` section in `CHANGELOG.md`.
 2. Tag the merge commit and push the tag: `git tag vX.Y.Z <sha>` then `git push origin vX.Y.Z`.
 3. The workflow checks that the tag matches `VERSION`, is on `main` and has a CHANGELOG section, builds and checks the package, publishes it to PyPI through trusted publishing, and creates the GitHub Release.
-4. The tap, `kelnishi/homebrew-tap`, updates its formula from PyPI within a day. Run its **Update a-mail** workflow to pick the release up at once.
+4. Run the tap's **Update a-mail** workflow by hand to pick the release up at once. Its daily schedule does the same, but GitHub turns a schedule off after 60 days without activity in the repository, so a release after a quiet stretch needs the manual run.
 
 The tap's files live in `packaging/homebrew-tap/`; copy a change there into the tap repository. `tests/test_release.py` covers the formula updater and the release-notes extraction.
 

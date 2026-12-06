@@ -3,7 +3,8 @@ class AMail < Formula
 
   desc "Local message bus for handing work between AI coding sessions"
   homepage "https://github.com/kelnishi/a-mail"
-  url "https://files.pythonhosted.org/packages/source/a/a-mail/a_mail-0.14.1.tar.gz"
+  # The PyPI package is a-mail-agents. update-a-mail.yml sets url and sha256 from PyPI's JSON.
+  url "https://files.pythonhosted.org/packages/00/00/0000000000000000000000000000000000000000000000000000000000/a_mail_agents-0.14.1.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
 
@@ -24,7 +25,6 @@ class AMail < Formula
 
   test do
     assert_match "amail #{version}", shell_output("#{bin}/amail --version")
-    ENV["AMAIL_HOME"] = testpath/".a-mail"
     system bin/"amail", "setup", "--home", testpath/".a-mail", "--dry-run"
   end
 end

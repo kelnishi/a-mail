@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Point Formula/a-mail.rb at the newest a-mail sdist on PyPI.
+"""Point Formula/a-mail.rb at the newest sdist of a-mail-agents (a-mail's PyPI package).
 
 Rewrites the formula's url and sha256 lines from PyPI's JSON API and prints the version. With
 GITHUB_OUTPUT set (in Actions), it writes `changed=true|false` and `version=<v>` there, so the
@@ -12,10 +12,11 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
-PYPI_JSON = "https://pypi.org/pypi/a-mail/json"
+PYPI_JSON = "https://pypi.org/pypi/a-mail-agents/json"
 
 
 def newest_sdist(data: dict) -> tuple:
@@ -42,11 +43,22 @@ def main(argv=None) -> int:
     parser.add_argument("--json", type=Path, help="Read PyPI's JSON from this file instead of the network.")
     args = parser.parse_args(argv)
 
+    output = os.environ.get("GITHUB_OUTPUT")
     if args.json:
         data = json.loads(args.json.read_text(encoding="utf-8"))
     else:
-        with urllib.request.urlopen(PYPI_JSON, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(PYPI_JSON, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            # Nothing is published yet: leave the formula alone rather than fail every day.
+            print("a-mail-agents is not on PyPI yet; formula unchanged")
+            if output:
+                with open(output, "a", encoding="utf-8") as fh:
+                    fh.write("changed=false\nversion=\n")
+            return 0
     version, url, sha256 = newest_sdist(data)
     old = args.formula.read_text(encoding="utf-8")
     new = rewrite(old, url, sha256)
@@ -54,7 +66,6 @@ def main(argv=None) -> int:
     if changed:
         args.formula.write_text(new, encoding="utf-8")
     print(f"a-mail {version}: {'formula updated' if changed else 'formula current'}")
-    output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as fh:
             fh.write(f"changed={'true' if changed else 'false'}\nversion={version}\n")
