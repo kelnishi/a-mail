@@ -34,6 +34,9 @@ Issues = "https://github.com/kelnishi/a-mail/issues"
 
 [project.scripts]
 amail = "amail.cli:main"
+# The same CLI under the package's name: MCP clients start a PyPI server as `uvx a-mail-agents mcp`,
+# and uvx runs the command named after the package.
+a-mail-agents = "amail.cli:main"
 
 # VERSION in bin/amail is the one place the version is written.
 [tool.hatch.version]
