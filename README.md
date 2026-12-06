@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://pypi.org/project/a-mail-agents/"><img src="https://img.shields.io/pypi/v/a-mail-agents?label=pypi%20a-mail-agents" alt="PyPI: a-mail-agents" /></a>
+  <img src="https://img.shields.io/badge/brew-kelnishi%2Ftap%2Fa--mail-FBB040?logo=homebrew&amp;logoColor=white" alt="Homebrew: brew install kelnishi/tap/a-mail" />
   <a href="https://github.com/kelnishi/a-mail/actions/workflows/test.yml"><img src="https://github.com/kelnishi/a-mail/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/kelnishi/a-mail" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.9+" />
@@ -37,16 +39,20 @@ Most multi-agent setups route every task through one orchestrator that directs i
 
 ## Getting Started
 
-You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows (run the installer from Git Bash; see [Installing on Windows](#installing-on-windows)).
+You need **Python 3.9+** (standard library only) on macOS, Linux, or Windows.
 
-1. **Install.** From a clone of this repository, preview the changes, then run the installer. It links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them:
+1. **Install.** Install a-mail (on PyPI as `a-mail-agents`) with one of these, then run `amail setup`, which links `SKILL.md` into each AI app it finds and registers the `amail mcp` server with them:
 
    ```bash
-   ./install.sh --dry-run
-   ./install.sh
+   brew install kelnishi/tap/a-mail   # Homebrew (macOS, Linux)
+   pipx install a-mail-agents         # pipx
+   uv tool install a-mail-agents      # uv
+
+   amail setup --dry-run              # preview the changes
+   amail setup
    ```
 
-   `install.sh` finds Python and runs `amail setup` from the checkout, so a checkout is the development install ([Installation Details](#installation-details)).
+   A clone of this repository is the development install: `./install.sh` finds Python and runs `amail setup` from the checkout, and on Windows it runs from Git Bash ([Installing on Windows](#installing-on-windows), [Installation Details](#installation-details)).
 
 2. **Send.** In one app, ask another agent for something:
 
