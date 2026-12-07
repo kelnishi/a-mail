@@ -129,30 +129,174 @@ class FormulaUpdaterTests(unittest.TestCase):
         self.assertIn('url "https://files.example/a_mail-0.14.7.tar.gz"', self.formula.read_text(encoding="utf-8"))
         self.assertIn("changed=true", self.output.read_text(encoding="utf-8"))
 
+    def _fake_clock(self, request_seconds: float = 0.0):
+        """Patches for time.monotonic and time.sleep, where a sleep and a request move the clock."""
+        from unittest import mock
+
+        clock = {"now": 1000.0}
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        def spend():
+            clock["now"] += request_seconds
+
+        patches = (mock.patch.object(update_formula.time, "monotonic", side_effect=lambda: clock["now"]),
+                   mock.patch.object(update_formula.time, "sleep", side_effect=sleep))
+        return patches, sleeps, spend
+
+    def _run_named(self, version_args: list, urlopen):
+        """main() with a named version against a fake urlopen, quietly, with GITHUB_OUTPUT set."""
+        import contextlib
+        import io
+        from unittest import mock
+
+        self.output.write_text("", encoding="utf-8")
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output)}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return update_formula.main([str(self.formula)] + version_args)
+
     def test_a_named_version_that_never_appears_stops_with_the_formula_unchanged(self) -> None:
+        import urllib.error
+
+        before = self.formula.read_text(encoding="utf-8")
+        (monotonic, sleep), sleeps, spend = self._fake_clock(request_seconds=1)
+        timeouts = []
+
+        def urlopen(u, timeout=None):
+            timeouts.append(timeout)
+            spend()
+            raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+
+        with monotonic, sleep, self.assertRaises(SystemExit) as ctx:
+            self._run_named(["--version", "9.9.9", "--wait", "70", "--interval", "30"], urlopen)
+        # Tries at 0, 31 and 62 s; the last sleep is cut to the 7 s left, and the try at 70 s gets
+        # the 1 s floor on its timeout and ends past the deadline.
+        self.assertEqual(sleeps, [30, 30, 7])
+        self.assertEqual(timeouts, [30, 30, 8, 1])
+        self.assertIn("9.9.9", str(ctx.exception))
+        self.assertIn("gave up after 71s", str(ctx.exception))
+        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "")
+
+    def test_an_interval_longer_than_the_wait_still_tries_at_the_deadline(self) -> None:
+        import urllib.error
+
+        (monotonic, sleep), sleeps, spend = self._fake_clock(request_seconds=1)
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            spend()
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+            return self._response(PYPI)
+
+        with monotonic, sleep:
+            self.assertEqual(self._run_named(["--version", "0.14.7", "--wait", "20", "--interval", "30"], urlopen), 0)
+        self.assertEqual(sleeps, [19])
+        self.assertEqual(len(calls), 2)
+
+    def test_a_busy_pypi_is_retried(self) -> None:
+        import urllib.error
+
+        (monotonic, sleep), sleeps, _ = self._fake_clock()
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(u, 503, "Service Unavailable", {}, None)
+            if len(calls) == 2:
+                raise urllib.error.HTTPError(u, 429, "Too Many Requests", {}, None)
+            return self._response(PYPI)
+
+        with monotonic, sleep:
+            self.assertEqual(self._run_named(["--version", "0.14.7"], urlopen), 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertIn("changed=true", self.output.read_text(encoding="utf-8"))
+
+    def test_a_refused_request_fails_at_once(self) -> None:
+        import urllib.error
+
+        before = self.formula.read_text(encoding="utf-8")
+        (monotonic, sleep), sleeps, _ = self._fake_clock()
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            raise urllib.error.HTTPError(u, 403, "Forbidden", {}, None)
+
+        with monotonic, sleep, self.assertRaises(urllib.error.HTTPError):
+            self._run_named(["--version", "0.14.7"], urlopen)
+        self.assertEqual((len(calls), sleeps), (1, []))
+        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+
+    def test_a_lost_connection_and_a_read_timeout_are_retried(self) -> None:
         import urllib.error
         from unittest import mock
 
-        before = self.formula.read_text(encoding="utf-8")
-        err = urllib.error.HTTPError(update_formula.PYPI_RELEASE_JSON, 404, "Not Found", {}, None)
-        with mock.patch("urllib.request.urlopen", side_effect=err), mock.patch("time.sleep"):
-            with self.assertRaises(SystemExit) as ctx:
-                update_formula.main([str(self.formula), "--version", "9.9.9", "--wait", "0"])
-        self.assertIn("9.9.9", str(ctx.exception))
-        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+        (monotonic, sleep), sleeps, _ = self._fake_clock()
+        stalled = mock.MagicMock()
+        stalled.__enter__.return_value.read.side_effect = TimeoutError("The read operation timed out")
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            if len(calls) == 1:
+                raise urllib.error.URLError(ConnectionResetError("reset"))
+            if len(calls) == 2:
+                return stalled
+            return self._response(PYPI)
+
+        with monotonic, sleep:
+            self.assertEqual(self._run_named(["--version", "0.14.7"], urlopen), 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_a_version_is_quoted_into_the_url(self) -> None:
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            return self._response({"info": {"version": "1.0+x"}, "urls": PYPI["urls"]})
+
+        self.assertEqual(self._run_named(["--version", "V1.0+x"], urlopen), 0)
+        self.assertEqual(calls, ["https://pypi.org/pypi/a-mail-agents/1.0%2Bx/json"])
+
+    def test_an_empty_or_unsafe_version_and_a_bad_interval_are_refused(self) -> None:
+        def urlopen(u, timeout=None):
+            raise AssertionError(f"fetched {u}")
+
+        for args in (["--version", ""], ["--version", " "], ["--version", "v"], ["--version", "vv1.0"],
+                     ["--version", "../x"], ["--version", "1.0?x"], ["--version", "1..0"], ["--version=-h"],
+                     ["--interval", "0"], ["--interval", "-1"], ["--wait", "-1"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
+                self._run_named(args, urlopen)
+            self.assertEqual(ctx.exception.code, 2, args)
 
     def test_a_named_version_refuses_a_different_release(self) -> None:
-        from unittest import mock
-
-        with mock.patch("urllib.request.urlopen", return_value=self._response(PYPI)):
-            with self.assertRaises(SystemExit) as ctx:
-                update_formula.main([str(self.formula), "--version", "0.15.0"])
+        before = self.formula.read_text(encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_named(["--version", "0.15.0"], lambda u, timeout=None: self._response(PYPI))
         self.assertIn("0.15.0", str(ctx.exception))
+        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "")
 
-    def test_the_update_job_asks_for_the_version_the_check_found(self) -> None:
+    def test_both_jobs_pass_the_version_as_one_argument(self) -> None:
         workflow = (TAP / ".github" / "workflows" / "update-a-mail.yml").read_text(encoding="utf-8")
-        self.assertIn("VERSION: ${{ needs.check.outputs.version }}", workflow)
-        self.assertIn('--version "$VERSION"', workflow)
+        check, update = workflow.split("\n  update:\n", 1)
+        check = check.split("\n  check:\n", 1)[1]
+        self.assertIn("VERSION: ${{ inputs.version }}", check)
+        self.assertIn('${VERSION:+--version="$VERSION"}', check)
+        self.assertIn("timeout-minutes: 15", check)
+        self.assertIn("VERSION: ${{ needs.check.outputs.version }}", update)
+        self.assertIn('Formula/a-mail.rb --version="$VERSION"', update)
+        self.assertIn("timeout-minutes: 30", update)
 
     def test_the_formula_tests_the_version_it_installs(self) -> None:
         text = self.formula.read_text(encoding="utf-8")
