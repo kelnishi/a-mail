@@ -568,7 +568,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "amail_move",
-        "description": "Move an a-mail message (by ID or thread_name) to 'processing' or 'archive'.",
+        "description": "Move an a-mail message (by ID or thread_name) to 'processing' (an unread inbox message only) or 'archive'. An archived message is final and is refused.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -662,7 +662,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "amail_reject",
-        "description": "Reject an a-mail (by ID or thread_name) and archive it with a reason in one call.",
+        "description": "Reject an a-mail (by ID or thread_name) and archive it with a reason in one call. An archived message is refused.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -132,7 +132,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         sent = json.loads(proc.stdout)
         self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{8}$")
-        self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{8}$")
         self.assertIsNone(sent["in_reply_to"])
         self.assertEqual(sent["from"], "antigravity")
         self.assertEqual(sent["to"], "claude")
@@ -1950,6 +1950,11 @@ print(json.dumps(answer))
         self.assertNotIn("spend_code", Path(archived["path"]).read_text(encoding="utf-8"))
         forwarded = json.loads(as_box("move", good["id"], "archive", "--json").stdout)
         self.assertNotIn("spend_code", Path(forwarded["path"]).read_text(encoding="utf-8"))
+        unsent = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
+                                   "--spend-code", code, "--subject", "Unsent", "--body", "b", "--json").stdout)
+        self.assertIn("spend_code", Path(unsent["path"]).read_text(encoding="utf-8"))
+        retracted = json.loads(as_box("retract", unsent["id"], "--force", "--json").stdout)
+        self.assertNotIn("spend_code", Path(retracted["path"]).read_text(encoding="utf-8"))
         # A code written twice is refused at delivery, as a doubled ticket is.
         doubled = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
                                     "--spend-code", code, "--subject", "Doubled", "--body", "b", "--json").stdout)
@@ -2293,6 +2298,62 @@ print(json.dumps(answer))
         self.assertEqual(json.loads(refused.stdout)["protocol"], 1)
         self.env["AMAIL_AGENT"] = "cli.claude/a-mail"
         self.assertEqual(json.loads(self.run_amail("whoami", "--json").stdout)["protocol"], 1)
+
+    def test_archive_is_final_and_only_inbox_mail_is_picked_up(self) -> None:
+        """reject and a plain move refuse archived mail, as close does; a move to processing takes an
+        unread inbox message only; receive refuses any frontmatter key written twice."""
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        def send(subject: str, to: str = "claude") -> dict:
+            return json.loads(self.run_amail(
+                "send", "--from", "codex", "--to", to, "--subject", subject, "--body", "x", "--json").stdout)
+
+        done = send("Done")
+        self.run_amail("close", done["id"])
+        archived_path = next((self.home / "archive").rglob(f"*done*.md"))
+        before = archived_path.read_text(encoding="utf-8")
+        closed_again = self.run_amail("close", done["id"], expect_ok=False)
+        self.assertEqual(closed_again.returncode, 1)
+        for argv in (("reject", done["id"], "--reason", "late"),
+                     ("move", done["id"], "archive", "--status", "rejected", "--reason", "late"),
+                     ("move", done["id"], "archive")):
+            refused = self.run_amail(*argv, expect_ok=False)
+            self.assertEqual(refused.returncode, closed_again.returncode, (argv, refused.stderr))
+            self.assertIn(f"Message {done['id']} is already archived (status=completed", refused.stderr)
+            self.assertEqual(archived_path.read_text(encoding="utf-8"), before)
+        reopened = self.run_amail("move", done["id"], "processing", expect_ok=False)
+        self.assertEqual(reopened.returncode, 1)
+        self.assertIn("only an unread inbox message moves to processing", reopened.stderr)
+        self.assertEqual(archived_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # Mail for another node waits in the outbox; no session picks it up from there.
+        away = send("Away", to="claude@laptop")
+        held = self.run_amail("move", away["id"], "processing", expect_ok=False)
+        self.assertEqual(held.returncode, 1)
+        self.assertIn("only an unread inbox message moves to processing", held.stderr)
+        self.assertTrue(Path(away["path"]).exists())
+
+        # Inbox mail moves to processing once; a second move is refused.
+        fresh = send("Fresh")
+        self.run_amail("move", fresh["id"], "processing")
+        again = self.run_amail("move", fresh["id"], "processing", expect_ok=False)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("is in processing", again.stderr)
+
+        # Every frontmatter key appears once on receive, not only the routing keys.
+        def inbound(msg_id: str, extra: str) -> subprocess.CompletedProcess:
+            text = (f"---\nid: \"{msg_id}\"\nfrom: \"codex@laptop\"\nto: \"claude@gpu-box\"\n"
+                    f"subject: \"Twice\"\n{extra}created_at: \"2026-12-07T10:00:00-08:00\"\n---\n\nBody.\n")
+            return self.run_amail("receive", "--file", "-", "--via", "gateway:laptop", "--expected-from-node",
+                                  "laptop", "--json", stdin_text=text, expect_ok=False)
+
+        doubled = inbound("amail_twice", 'priority: "low"\npriority: "urgent"\n')
+        self.assertEqual(doubled.returncode, 1, doubled.stderr)
+        self.assertIn("'priority' appears more than once", doubled.stderr)
+        commented = inbound("amail_once", "# note: a\n# note: b\n")
+        self.assertEqual(commented.returncode, 0, commented.stderr)
 
     def test_security_permissions_and_receive_hardening(self) -> None:
         self.run_amail("init")
@@ -2930,7 +2991,7 @@ print(json.dumps(answer))
         read = json.loads(self.run_amail("read", "--all", posted["id"], "--json").stdout)
         self.assertEqual(read["frontmatter"]["subject"], "Review the parser: now")
         self.assertEqual(read["frontmatter"]["thread_name"], "review-the-parser-now")
-        self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{8}$")
         self.assertTrue(read["frontmatter"]["created_at"])
         self.assertTrue(read["body"].startswith("# Review"))
         # The thread name works as a handle.

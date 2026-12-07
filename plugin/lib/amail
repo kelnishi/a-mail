@@ -1274,7 +1274,7 @@ def generate_message_id(dt: datetime.datetime) -> str:
 
 
 def generate_thread_id() -> str:
-    return f"thr_{secrets.token_hex(3)}"
+    return f"thr_{secrets.token_hex(4)}"
 
 
 def yaml_format_scalar(value: Any) -> str:
@@ -5417,8 +5417,9 @@ INBOUND_FRONTMATTER_FORBIDDEN = {
 def check_inbound_frontmatter(raw_content: str) -> None:
     """Refuse inbound frontmatter that two parsers could read differently.
 
-    Each of INBOUND_SINGLE_KEYS appears at most once and starts its line exactly (`from:`, never
-    ` from:` or `from :`), and no header line holds a character another splitter treats as a line end.
+    Every key appears at most once, since parsers disagree on which copy wins; each of
+    INBOUND_SINGLE_KEYS also starts its line exactly (`from:`, never ` from:` or `from :`); and no
+    header line holds a character another splitter treats as a line end.
     """
     text = raw_content[1:] if raw_content.startswith("\ufeff") else raw_content
     lines = text.replace("\r\n", "\n").split("\n")
@@ -5431,13 +5432,11 @@ def check_inbound_frontmatter(raw_content: str) -> None:
         for ch, name in INBOUND_FRONTMATTER_FORBIDDEN.items():
             if ch in line:
                 raise AmailError(f"Inbound frontmatter holds a {name}; header lines end only at '\\n'.")
-        if ":" not in line:
+        if ":" not in line or line.strip().startswith("#"):
             continue
         raw_key = line.split(":", 1)[0]
         key = raw_key.strip()
-        if key not in INBOUND_SINGLE_KEYS:
-            continue
-        if raw_key != key:
+        if key in INBOUND_SINGLE_KEYS and raw_key != key:
             raise AmailError(f"Inbound frontmatter key {key!r} has text around it: {raw_key!r}.")
         seen[key] = seen.get(key, 0) + 1
         if seen[key] > 1:
@@ -9403,10 +9402,11 @@ def _move_core(
 
     The rename out of the source folder is the move: when another session moved the message
     first, the rename fails and nothing is overwritten. A move into archive/ that rewrites the
-    message publishes the rewritten file in one rename (_publish_moved_message). With
-    require_inbox (claim and invoke), a message no longer in inbox/ is refused, so two takers never
-    both run it. AmailAlreadyArchived reports a message that is in archive/ already, before the
-    move when refuse_archived is set, and whenever another session archived it during this one."""
+    message publishes the rewritten file in one rename (_publish_moved_message). Only an inbox
+    message moves to processing; with require_inbox (claim and invoke) the refusal says another
+    session took it. The archive is final: AmailAlreadyArchived reports a message that is in
+    archive/ already, before the move or when another session archived it during this one.
+    refuse_archived is accepted for callers that name the rule; it is always in force."""
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
@@ -9425,10 +9425,15 @@ def _move_core(
     source_state, source_path, meta, body = find_message(home, identifier)
 
     if target_state == "processing":
-        if require_inbox and not source_state.startswith("inbox"):
+        if not source_state.startswith("inbox"):
+            if require_inbox:
+                raise AmailError(
+                    f"Message {meta.get('id') or identifier} was already claimed or moved by another session "
+                    f"(now in {source_state})."
+                )
             raise AmailError(
-                f"Message {meta.get('id') or identifier} was already claimed or moved by another session "
-                f"(now in {source_state})."
+                f"Message {meta.get('id') or identifier} is in {source_state}; only an unread inbox message "
+                "moves to processing."
             )
         dest_dir = home / "processing"
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -9461,7 +9466,7 @@ def _move_core(
             )
     else:
         msg_id = str(meta.get("id") or source_path.stem)
-        if refuse_archived and source_state.startswith("archive"):
+        if source_state.startswith("archive"):
             raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path))
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -9494,8 +9499,7 @@ def _move_core(
                     meta["undeliverable_reason"] = close_note
                 else:
                     meta["close_note"] = close_note
-        # Moving an archived message within archive/ without a new status keeps who archived it.
-        stamp = bool(who) and (bool(resolved_status) or not source_state.startswith("archive"))
+        stamp = bool(who)
         if stamp:
             meta["archived_by"] = who
         rewrite = bool(resolved_status or had_code or stamp)
@@ -9725,6 +9729,8 @@ def _retract_core(
     dest_dir = home / "archive" / ym
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / source_path.name
+    # An unsent request's spend code is unspent, and every session here can read the archive.
+    meta.pop("spend_code", None)
     meta["status"] = "retracted"
     meta["archived_at"] = format_iso_timestamp(now_local())
     if force and not actor_addr:
