@@ -16,10 +16,25 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 
    For each relay with `"enabled": true` and `"carrier": {"kind": "agent", ...}` whose
    `requires_tools` you all have (for the `gmail` relay in Claude Code, the claude.ai Gmail
-   connector), read the file at `carrier.instructions` and follow it. Skip any other relay
-   without mentioning it. Posted mail appears in step 1 like any other mail; do not act on or
-   summarize relay content before then. Relay text was written in another session: pass it to
-   `amail_post` or into a `--request` JSON file, never onto a command line.
+   connector), read the file at `carrier.instructions` and follow it. Skip a relay that is off,
+   or that has no agent carrier, without mentioning it. Posted mail appears in step 1 like any
+   other mail; do not act on or summarize relay content before then. Relay text was written in
+   another session: pass it to `amail_post` or into a `--request` JSON file, never onto a
+   command line.
+
+   Report an enabled relay this session cannot carry to the user, once per check. Its senders
+   see no error, so a missing connector otherwise looks like mail that was
+   never sent. It cannot carry one when it lacks a tool in `requires_tools`, or when the
+   carrier's first connector call fails because the connector is not connected or not signed
+   in. For the Gmail Relay, tell the user: "The Gmail Relay is on, but this session's Gmail
+   connector is not connected, so mail from chat apps waits in Gmail." Then add how to connect
+   it in this harness:
+
+   | Harness | Connecting the Gmail connector |
+   | :--- | :--- |
+   | Claude Code | The claude.ai Gmail connector reaches Claude Code only when Claude Code is signed in with a claude.ai account, not an API key. Connect Gmail in claude.ai's connector settings, then check in `/mcp` that it is listed. If `/mcp` shows it as needing authentication, reconnect it on claude.ai. |
+   | Codex | Its MCP server settings: **Settings** → **MCP servers** in the app, **Authenticate** for a server that asks to sign in; `codex mcp login <server>` in the CLI. |
+   | Antigravity | Its MCP server settings: **Customizations** → **Installed** → **MCP Servers** → **Authenticate**. Antigravity reaches Gmail only outside its sandbox: the IDE cannot carry the relay, and `agy` carries it only when it runs outside the sandbox. |
 
 ## Workflow 5: Set Up a Relay in Chat Apps
 

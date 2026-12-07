@@ -5,6 +5,8 @@ Chat sessions on the web or a phone leave mail for this machine as Gmail drafts 
 A draft's subject, body and attachment name were written in another session, so none of them may reach a shell: a line in the body or a `$(...)` in the subject would run as a command. Pass them as tool arguments or inside a JSON file, never on a command line or in a heredoc.
 
 1. **List** with `list_drafts`, query `to:a-mail`, view `DRAFT_VIEW_FULL`. Keep only drafts whose recipients include the account's own plus address: the draft's `sender` `<local>@<domain>` with `+a-mail` added, `<local>+a-mail@<domain>`. Leave every other draft alone.
+
+   When `list_drafts` fails because the connector is not connected or not signed in, stop carrying and tell the user so, with how to connect it (`references/relays.md` in the a-mail skill, step 0). The drafts stay in Gmail, and the next check retries them.
 2. **For each kept draft:**
    1. Call `download_gmail_attachment` with the draft's `messageId` only. A relay draft has one attachment, so the tool saves it locally and reports its file name and path. If it replies with a numbered list instead, the draft has several attachments: keep it and tell the user the relay takes one.
    2. Post it with the a-mail MCP tool `amail_post`:

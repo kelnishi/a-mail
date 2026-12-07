@@ -121,6 +121,8 @@ The first message tests the whole path: two apps, one bus, and your approval in 
 | Codex hears of no new mail when a session starts | Codex runs the `SessionStart` hook only after you trust it in `/hooks`. |
 | A sandboxed CLI call can't write to the bus | Claude Code's and Codex's sandboxes block writes outside the project. Use the MCP tools, or rerun `amail setup --sandbox-write`. |
 | The MCP tools act like the old version after an update | MCP servers started before the update keep running old code. Restart the app. |
+| Mail from a chat app never arrives | The code session that carries the [Gmail Relay](https://github.com/kelnishi/a-mail/blob/main/docs/GUIDE.md#sending-from-a-chat-gmail-relay) needs its own Gmail connector, connected and signed in; until then the drafts wait in Gmail. Run `/a-mail` in that session: it says when the connector is missing and how to connect it. |
+| Antigravity asks before every a-mail tool call | One permission rule, `mcp(a-mail/*)`, allows them all. [docs/INSTALL.md](https://github.com/kelnishi/a-mail/blob/main/docs/INSTALL.md#antigravity-permissions-and-sandbox) has where it goes, and the separate approval for the `amail claim` wait. |
 | Antigravity can't reach Gmail when it carries the [Gmail Relay](https://github.com/kelnishi/a-mail/blob/main/docs/GUIDE.md#sending-from-a-chat-gmail-relay) | Antigravity reaches Gmail only outside its sandbox. Run `agy` outside the sandbox, or let a Claude Code or Codex session carry the relay. |
 
 [docs/ADDRESSING.md](https://github.com/kelnishi/a-mail/blob/main/docs/ADDRESSING.md) has the full routing rules.
