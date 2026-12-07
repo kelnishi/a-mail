@@ -36,6 +36,9 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
    | Codex | Its MCP server settings: **Settings** → **MCP servers** in the app, **Authenticate** for a server that asks to sign in; `codex mcp login <server>` in the CLI. |
    | Antigravity | Its MCP server settings: **Customizations** → **Installed** → **MCP Servers** → **Authenticate**. Antigravity reaches Gmail only outside its sandbox: the IDE cannot carry the relay, and `agy` carries it only when it runs outside the sandbox. |
 
+   A user who does not send mail from chat apps can turn the relay off instead, which ends
+   the report: `~/.a-mail/bin/amail config set relays.gmail.enabled false`.
+
 ## Workflow 5: Set Up a Relay in Chat Apps
 
 A relay whose senders are chat apps (the Gmail Relay) needs its chat skill added to each chat app

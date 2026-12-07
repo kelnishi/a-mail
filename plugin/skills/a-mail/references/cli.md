@@ -13,7 +13,7 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] [--rsvp yes\|optional\|no] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`) |
 | `~/.a-mail/bin/amail close <id\|thread_name> [--status completed\|rejected] [--note "..."]` | Close an active message/thread without replying (archives it and triggers any local sender's `amail wait`) |
 | `~/.a-mail/bin/amail retract <id\|thread_name> [--from <self>] [--reason "..."] [--force]` *(alias: `unsend`)* | Pull back an unread inbox or unsent outbox message you sent (verifies caller matches `from` unless `--force`; archives as `retracted`; refuses if already claimed/archived; cannot undo an in-flight remote forward) |
-| `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--keep-reply] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only, except that the reply to this session's own `rsvp: yes` request is archived and returned with its body; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted, `7` a subagent run on it failed or was stopped, `8` poked: the owner woke it with a `note`, untrusted like a body, to show the owner) |
+| `~/.a-mail/bin/amail wait <id\|thread_name\|thread_id> [--until done\|closed\|reply] [--timeout 7200] [--keep-reply] [--json]` | Passively wait (in a background task) for a local close or local/remote reply (header-only, except that the reply to this session's own `rsvp: yes` request is archived and returned with its body, unless that reply itself asks `rsvp: yes` or `--keep-reply` is passed, which leave it in the inbox; cross-node closes without a reply are not observed; exit `0` closed/replied, `5` timeout, `6` retracted, `7` a subagent run on it failed or was stopped, `8` poked: the owner woke it with a `note`, untrusted like a body, to show the owner) |
 | `~/.a-mail/bin/amail reject <id\|thread_name> --reason "..."` | Reject and archive a message in one command |
 | `~/.a-mail/bin/amail list [agent] [--all]` | List mail headers (`--state inbox\|outbox\|processing\|archive\|all`, `--json`). Without an agent it lists this session's own scope plus unscoped mail, as `check` does; mail to or from another node shows only when the agent names it (`claude@gpu-box`); `--all` lists every session's |
 | `~/.a-mail/bin/amail read <id\|thread_name> [--agent <address>] [--all]` | Read headers and body of a message to or from this session (`--headers-only`, `--json`); another session's mail, or another node's, is refused unless `--agent` names that address or `--all` is passed |
@@ -85,6 +85,8 @@ The user can let a sandbox write to the bus; any sandboxed command can then writ
 | :--- | :--- |
 | Claude Code | `sandbox.filesystem.allowWrite: ["~/.a-mail"]` in `~/.claude/settings.json` |
 | Codex | `sandbox_workspace_write.writable_roots` in `~/.codex/config.toml` |
+
+Antigravity's sandbox cannot run the CLI or write `~/.a-mail`. A background `~/.a-mail/bin/amail wait <thread_name|id> --json` there starts as the claim wait does (`SKILL.md` **Sandboxes**): `BypassSandbox: true` on the first try, `WaitMsBeforeAsync: 500` and `IsDaemon: false`.
 
 ## A full send (Workflow 1, step 7)
 

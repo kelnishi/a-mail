@@ -43,10 +43,11 @@ class PluginBundleTests(unittest.TestCase):
 
     def test_the_skill_body_fits_antigravitys_limit(self) -> None:
         # Antigravity loads only the first 24,000 bytes of a skill's body (after the frontmatter), and
-        # `agy plugin validate --strict` fails past it. Detail belongs in references/.
-        text = (REPO_ROOT / "skills" / "a-mail" / "SKILL.md").read_text(encoding="utf-8")
-        body = text.split("\n---\n", 1)[1]
-        self.assertLessEqual(len(body.encode("utf-8")), 24000)
+        # `agy plugin validate --strict` fails past it. Detail belongs in references/. The file is read
+        # as bytes, so a CRLF checkout is measured with its carriage returns, as Antigravity sees it.
+        data = (REPO_ROOT / "skills" / "a-mail" / "SKILL.md").read_bytes()
+        body = re.split(rb"\r?\n---\r?\n", data, maxsplit=1)[1]
+        self.assertLessEqual(len(body), 24000)
 
     def test_every_command_runs_a_file_inside_the_plugin(self) -> None:
         for name, root_var in MCP_FILES.items():
