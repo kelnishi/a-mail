@@ -1,6 +1,6 @@
 # Installing, updating and uninstalling
 
-What `amail setup` changes on your machine, and how to update or remove a-mail. [Getting Started](../README.md#getting-started) has the install commands.
+What `amail setup` changes on your machine, and how to update or remove a-mail. [Install](../README.md#install) has the install commands.
 
 ## Requirements
 
