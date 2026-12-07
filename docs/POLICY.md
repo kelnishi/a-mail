@@ -20,7 +20,7 @@ A file attached on another machine is data from that machine, as a message body 
 
 ## Scope Separates Mail, Not People
 
-A session works with its own mail, so `check`, `list` and `read` show it its own scope's mail and unscoped mail, and hide other scopes' mail unless it passes `--all` or names the address. That keeps one repository's session from acting on mail meant for another. It is a convenience, not isolation: every session runs as the same OS user and can read `~/.a-mail/` directly. Keeping one person's mail from another needs separate OS accounts, each with its own `~/.a-mail/`.
+A session works with its own mail, so `check`, `list` and `read` show it its own scope's mail and unscoped mail on its own node, and hide other scopes' and other nodes' mail unless it passes `--all` or names the address. That keeps one repository's session from acting on mail meant for another. It is a convenience, not isolation: every session runs as the same OS user and can read `~/.a-mail/` directly. Keeping one person's mail from another needs separate OS accounts, each with its own `~/.a-mail/`.
 
 ## Vendor Terms & Rationale (With Citations)
 

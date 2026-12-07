@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.4] - 2026-12-07
+
+### Fixed
+
+- `list` and `read` ignored `@<node>`, so a session saw mail between other machines: `cli.claude/web` listed and opened `cli.codex/api`'s outbox mail `to: claude@gpu-box`, and opened mail delivered `from: claude@gpu-box` to `codex/api`. An address on another node is the caller's only when the caller's address names that node (`--agent claude@gpu-box`); a local sender's outbox mail (`from: <address>@<this node>`) stays its own, and `check` is unchanged.
+- `list --agent admin` and `read <id> --agent admin` listed and opened the administrator's mail; they are refused like `list admin` and the MCP tools.
+- `list --lease <token>` dropped the caller's scope in every state; the lease widens only `--state outbox`.
+- `list --state all` showed inbox mail the inbox hides, such as mail from bare `claude` to `claude/api` listed for `claude/web`. Rows in an inbox follow the inbox rule and rows elsewhere the to-or-from rule, so `--state all` is the four states together. Mail the caller sent that sits unread in another harness's inbox is not in it, as it is in no state's list of the caller's; `read <id>` opens it.
+- A bare `/<scope>` with surrounding spaces (`list " /api"`, MCP `agent: " /api"`) was refused as an invalid address; it names the caller's harness in that scope.
+- `list --agent ""` was taken as no address, so `--agent "" --all` listed every session's mail; an empty address is an error on `list` and `read`.
+- MCP `amail_read` resolved the caller before checking the identifier, so a bad identifier without a caller reported the missing caller; it reports the identifier, as the CLI does. `amail_list` returned `agent` as given (`CLAUDE/Web`); it returns the normalized address.
+
 ## [0.16.3] - 2026-12-07
 
 ### Changed
