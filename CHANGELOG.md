@@ -2,7 +2,7 @@
 
 All notable changes to **a-mail** are documented in this file.
 
-## [0.18.0] - 2026-12-07
+## [0.17.2] - 2026-12-07
 
 ### Added
 

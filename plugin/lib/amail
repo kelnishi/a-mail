@@ -32,7 +32,7 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.18.0"
+VERSION = "0.17.2"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
