@@ -26,12 +26,12 @@ import tempfile
 import sys
 import time
 from pathlib import Path
-from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -798,6 +798,58 @@ def matches_inbox_filter(
         if msg_scope is not None and msg_scope != target_scope:
             return False
     return True
+
+
+def message_is_for_address(
+    meta: Dict[str, Any],
+    address: str,
+    registered_agents: Optional[Collection[str]] = None,
+    include_unqualified_ui: bool = True,
+) -> bool:
+    """True when a message's `to` or `from` matches address under `check`'s rule: the address's own
+    scope or unscoped mail, and its own UI or (when routing allows) UI-unqualified mail. A bare
+    harness address matches every scope of that harness."""
+    agent, scope, _ = parse_address(str(address), field="agent")
+    harness, ui, model = resolve_agent_routing(agent, registered_agents=registered_agents)
+    return any(
+        matches_address_filter(
+            meta.get(field),
+            harness,
+            target_model=model,
+            target_scope=scope,
+            target_ui=ui,
+            registered_agents=registered_agents,
+            include_unqualified_ui=include_unqualified_ui,
+        )
+        for field in ("to", "from")
+    )
+
+
+def caller_view_address(home: Path, agent_raw: Optional[str], command: str) -> str:
+    """The address whose mail `list` and `read` show: the agent given, else this session's own.
+
+    With neither they refuse, because falling back to every message would show a session the mail
+    of every other session."""
+    if agent_raw:
+        text = str(agent_raw)
+        if text.startswith("/"):
+            return str(expand_bare_scope(text, _self_address(home)) or text)
+        return text
+    detected = _self_address(home)
+    if not detected:
+        raise AmailError(
+            f"Could not determine this session's address, so `amail {command}` cannot tell which mail is its own. "
+            f"Pass --agent <address> (e.g. claude/my-repo), set AMAIL_AGENT, or pass --all for every session's mail."
+        )
+    return str(detected)
+
+
+def read_scope_refusal(identifier: str, address: str, opt_in: str) -> str:
+    """The refusal `read` gives for a message that is not to or from the caller."""
+    return (
+        f"Message {identifier!r} is not to or from {address}: `read` opens a session's own mail "
+        f"(its own scope or unscoped) and refuses another session's. {opt_in}"
+    )
 
 
 def load_aliases(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -1884,13 +1936,27 @@ def find_messages_by_id(home: Path, msg_id: str) -> List[Tuple[str, Path]]:
     return matches
 
 
-def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any], str]:
-    """Locate a message by exact id/filename, or by unambiguous thread_name."""
+def check_message_identifier(identifier: str) -> None:
+    """Refuse an identifier that could name a path outside the bus."""
     if not identifier or "/" in identifier or "\\" in identifier or ".." in identifier:
         raise AmailError(f"Invalid message identifier {identifier!r}.")
 
+
+def find_message(
+    home: Path,
+    identifier: str,
+    visible: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    hidden_error: str = "",
+) -> Tuple[str, Path, Dict[str, Any], str]:
+    """Locate a message by exact id/filename, or by unambiguous thread_name.
+
+    With visible, only messages it accepts are candidates, so a thread_name is resolved among the
+    caller's own mail; an identifier that matches only messages it rejects raises hidden_error."""
+    check_message_identifier(identifier)
+
     exact_matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
     thread_matches: List[Tuple[str, Path, Dict[str, Any], str]] = []
+    hidden = False
     ident_lower = identifier.strip().lower()
 
     for state_label, path in iter_state_files(home, state="all"):
@@ -1900,11 +1966,16 @@ def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]
             continue
         msg_id = str(meta.get("id") or "")
         if msg_id == identifier or path.name == identifier or path.stem == identifier:
-            exact_matches.append((state_label, path, meta, body))
+            bucket = exact_matches
         else:
             tname = str(meta.get("thread_name") or "").strip().lower()
-            if tname and tname == ident_lower:
-                thread_matches.append((state_label, path, meta, body))
+            if not (tname and tname == ident_lower):
+                continue
+            bucket = thread_matches
+        if visible is not None and not visible(meta):
+            hidden = True
+            continue
+        bucket.append((state_label, path, meta, body))
 
     if exact_matches:
         if len(exact_matches) > 1:
@@ -1925,6 +1996,8 @@ def find_message(home: Path, identifier: str) -> Tuple[str, Path, Dict[str, Any]
             f"Ambiguous thread_name {identifier!r}; specify message ID instead: {ids}"
         )
 
+    if hidden:
+        raise AmailError(hidden_error or f"Message {identifier!r} is another session's mail.")
     raise AmailError(f"Message not found: {identifier!r}")
 
 
@@ -1973,9 +2046,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _view_agent_arg(args: argparse.Namespace) -> Optional[str]:
+    """The address given to `list` or `read`, positionally or as --agent, checked against --all."""
+    positional = getattr(args, "agent", None)
+    flagged = getattr(args, "agent_opt", None)
+    if positional and flagged and str(positional) != str(flagged):
+        raise AmailError(f"Two addresses given ({positional!r} and --agent {flagged!r}); pass one.")
+    given = positional or flagged
+    if given and getattr(args, "all", False):
+        raise AmailError("--all shows every session's mail and an address shows one; pass one or the other.")
+    return given
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    if getattr(args, "lease", None):
+    leased = bool(getattr(args, "lease", None))
+    if leased:
         try:
             check_transport_lease(home, args.lease)
         except AmailLeaseError as exc:
@@ -1988,10 +2074,12 @@ def cmd_list(args: argparse.Namespace) -> int:
     ui: Optional[str] = None
     model: Optional[str] = None
     scope: Optional[str] = None
-    if args.agent:
-        if str(args.agent).startswith("/"):
-            args.agent = expand_bare_scope(args.agent, _self_address(home))
-        agent, scope, _ = parse_address(args.agent, field="agent")
+    agent_raw = _view_agent_arg(args)
+    # A transport holding the lease carries the whole outbox, and --all is the owner's explicit
+    # opt-in; every other list shows the caller's own mail.
+    if agent_raw or not (leased or getattr(args, "all", False)):
+        agent_raw = caller_view_address(home, agent_raw, "list")
+        agent, scope, _ = parse_address(agent_raw, field="agent")
         harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
     state = args.state
 
@@ -2083,7 +2171,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
 
     if not rows:
-        target_desc = f"{state} for {agent}" if agent else state
+        target_desc = f"{state} for {format_address(agent, scope)}" if agent else state
         print(f"No messages in {target_desc}.")
         return 0
 
@@ -2113,9 +2201,43 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def find_message_for_caller(
+    home: Path,
+    identifier: str,
+    agent_raw: Optional[str],
+    show_all: bool,
+    command: str,
+    opt_in: str,
+) -> Tuple[str, Path, Dict[str, Any], str]:
+    """find_message limited to mail to or from the caller (or agent_raw), unless show_all."""
+    check_message_identifier(identifier)
+    if show_all:
+        return find_message(home, identifier)
+    address = caller_view_address(home, agent_raw, command)
+    cfg = load_config(home)
+    registered = set((cfg.get("agents") or {}).keys())
+    include_unqualified_ui = load_routing_config(cfg)["receive_unqualified_ui"]
+    parse_address(address, field="agent")  # a malformed address is refused before any message is matched
+    return find_message(
+        home,
+        identifier,
+        visible=lambda meta: message_is_for_address(
+            meta, address, registered_agents=registered, include_unqualified_ui=include_unqualified_ui
+        ),
+        hidden_error=read_scope_refusal(identifier, address, opt_in),
+    )
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     home = get_amail_home(args.home)
-    state_label, path, meta, body = find_message(home, args.id)
+    state_label, path, meta, body = find_message_for_caller(
+        home,
+        args.id,
+        _view_agent_arg(args),
+        bool(getattr(args, "all", False)),
+        "read",
+        "Pass --all to open any session's mail, or --agent <address> to read as that address.",
+    )
     created_dt = parse_created_at(meta, path)
     via = get_message_via(home, meta.get("id"))
 
@@ -14051,8 +14173,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     # list
-    p_list = subparsers.add_parser("list", help="List mail headers for an agent.")
-    p_list.add_argument("agent", nargs="?", help="Agent ID (e.g. antigravity, claude, codex).")
+    p_list = subparsers.add_parser(
+        "list",
+        help="List mail headers: this session's own mail by default, an agent's, or every session's with --all.",
+    )
+    p_list.add_argument(
+        "agent",
+        nargs="?",
+        help=(
+            "Address to list (e.g. claude, claude/my-repo). Default: this session's own address, "
+            "showing its own scope's mail and unscoped mail."
+        ),
+    )
+    p_list.add_argument("--agent", dest="agent_opt", metavar="ADDRESS", help="The address to list, as a flag.")
+    p_list.add_argument("--all", action="store_true", help="List every session's mail.")
     p_list.add_argument(
         "--state",
         choices=("inbox", "outbox", "processing", "archive", "all"),
@@ -14064,8 +14198,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=cmd_list)
 
     # read
-    p_read = subparsers.add_parser("read", help="Read a message by ID or filename.")
+    p_read = subparsers.add_parser(
+        "read",
+        help="Read a message to or from this session (its own scope or unscoped) by ID or filename.",
+    )
     p_read.add_argument("id", help="Message ID (e.g. amail_20261201_011500_a1b2) or filename.")
+    p_read.add_argument(
+        "--agent",
+        dest="agent_opt",
+        metavar="ADDRESS",
+        help="Read as this address instead of this session's own: opens mail to or from it.",
+    )
+    p_read.add_argument("--all", action="store_true", help="Open any session's mail.")
     p_read.add_argument("--headers-only", action="store_true", help="Show only frontmatter metadata.")
     p_read.add_argument("--json", action="store_true", help="Output JSON.")
     p_read.set_defaults(func=cmd_read)

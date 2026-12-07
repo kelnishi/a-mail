@@ -223,7 +223,7 @@ class TestAmailMCP(unittest.TestCase):
         # 8. Domain error returns isError=True without crashing the persistent server
         err_resp = self.rpc(
             "tools/call",
-            {"name": "amail_read", "arguments": {"id": "nonexistent_id"}},
+            {"name": "amail_read", "arguments": {"id": "nonexistent_id", "all": True}},
         )
         self.assertTrue(err_resp["result"]["isError"])
         self.assertIn("Message not found", err_resp["result"]["content"][0]["text"])
@@ -580,7 +580,7 @@ class TestAmailMCP(unittest.TestCase):
             text=True,
         )
         # MCP read and check surface via
-        read_res = self.call_tool("amail_read", {"id": "mcp-via"})
+        read_res = self.call_tool("amail_read", {"id": "mcp-via", "all": True})
         self.assertEqual(read_res["via"], "gateway:macbook")
         chk_res = self.call_tool("amail_check", {"agent": "claude"})
         self.assertEqual(chk_res["shown"][0]["via"], "gateway:macbook")
@@ -596,7 +596,7 @@ class TestAmailMCP(unittest.TestCase):
                 "body": "Hello remote.",
             },
         )
-        outbox = self.call_tool("amail_list", {"state": "outbox"})
+        outbox = self.call_tool("amail_list", {"state": "outbox", "all": True})
         self.assertEqual(outbox["count"], 1)
         self.assertEqual(outbox["messages"][0]["target_node"], "remote-box")
         self.assertGreater(outbox["messages"][0]["size"], 0)
@@ -677,7 +677,7 @@ class TestAmailMCP(unittest.TestCase):
             },
         )
         self.assertEqual(ok["to"], "claude/a-mail")
-        read_fable = self.call_tool("amail_read", {"id": "mcp-fable"})
+        read_fable = self.call_tool("amail_read", {"id": "mcp-fable", "all": True})
         self.assertEqual(read_fable["frontmatter"]["requested_model"], "fable-5-2")
 
         # Replying via MCP amail_reply without explicit 'to' to a legacy '<harness>.<model>' local sender
@@ -751,7 +751,7 @@ class TestAmailMCP(unittest.TestCase):
         )
         self.assertEqual(closed["status"], "completed")
         self.assertEqual(closed["close_note"], "In the basket")
-        closed_read = self.call_tool("amail_read", {"id": fyi_msg["id"]})
+        closed_read = self.call_tool("amail_read", {"id": fyi_msg["id"], "all": True})
         self.assertEqual(closed_read["frontmatter"]["rsvp"], "no")
         self.assertEqual(closed_read["frontmatter"]["close_note"], "In the basket")
 
@@ -1384,6 +1384,76 @@ sys.exit(1)
             if proc.stdout:
                 proc.stdout.close()
         self.assertTrue(Path(sent["path"]).exists())
+
+    def test_list_and_read_show_a_scoped_session_its_own_mail(self) -> None:
+        # amail_list and amail_read show a session its own scope plus unscoped mail, as amail_check does.
+        ids: Dict[str, str] = {}
+        for name, sender, to in (
+            ("t-popui", "codex", "claude/popui"),
+            ("t-wacs", "codex", "claude/wacs"),
+            ("t-bare", "codex", "claude"),
+            ("o-popui", "cli.claude/popui", "codex@remote"),
+            ("o-wacs", "cli.claude/wacs", "codex@remote"),
+        ):
+            ids[name] = self.call_tool(
+                "amail_send", {"from": sender, "to": to, "subject": name, "thread_name": name, "body": "b"}
+            )["id"]
+        env = dict(self.env, AMAIL_AGENT="cli.claude/popui", AMAIL_NO_PROC_DETECT="1")
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            counter = [0]
+
+            def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                counter[0] += 1
+                req = {"jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}}
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())["result"]
+
+            def subjects(arguments: Dict[str, Any]) -> set:
+                result = call("amail_list", arguments)
+                self.assertFalse(result.get("isError"), result)
+                return {m["subject"] for m in json.loads(result["content"][0]["text"])["messages"]}
+
+            self.assertEqual(subjects({}), {"t-popui", "t-bare"})
+            self.assertEqual(subjects({"all": True}), {"t-popui", "t-wacs", "t-bare"})
+            self.assertEqual(subjects({"agent": "claude/wacs"}), {"t-wacs", "t-bare"})
+            self.assertEqual(subjects({"agent": "claude"}), {"t-popui", "t-wacs", "t-bare"})
+            self.assertEqual(subjects({"state": "outbox"}), {"o-popui"})
+            self.assertEqual(subjects({"state": "outbox", "all": True}), {"o-popui", "o-wacs"})
+            listed = json.loads(call("amail_list", {})["content"][0]["text"])
+            self.assertEqual(listed["agent"], "cli.claude/popui")
+            both = call("amail_list", {"agent": "claude/wacs", "all": True})
+            self.assertTrue(both.get("isError"), both)
+
+            refused = call("amail_read", {"id": ids["t-wacs"]})
+            self.assertTrue(refused.get("isError"), refused)
+            self.assertIn("all: true", refused["content"][0]["text"])
+            self.assertTrue(call("amail_read", {"id": "o-wacs"}).get("isError"))
+            for opt_in in ({"all": True}, {"agent": "claude/wacs"}):
+                opened = call("amail_read", dict({"id": ids["t-wacs"]}, **opt_in))
+                self.assertFalse(opened.get("isError"), opened)
+                self.assertEqual(json.loads(opened["content"][0]["text"])["frontmatter"]["to"], "claude/wacs")
+            for own in ("t-popui", "t-bare", "o-popui"):
+                got = call("amail_read", {"id": ids[own]})
+                self.assertFalse(got.get("isError"), got)
+                self.assertEqual(json.loads(got["content"][0]["text"])["frontmatter"]["subject"], own)
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
 
 
 if __name__ == "__main__":

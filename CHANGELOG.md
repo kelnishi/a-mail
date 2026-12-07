@@ -2,6 +2,17 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.1] - 2026-12-06
+
+### Changed
+
+- `list` and MCP `amail_list` show the caller's own mail by default, filtered as `check` filters the inbox: the session's own scope plus unscoped mail (to the bare harness), with `routing.receive_unqualified_ui` deciding UI-unqualified mail. Outside the inbox they show mail whose `to` or `from` is the caller under the same rule. A session listed every session's mail before, so `cli.claude/popui` saw mail to `claude/wacs`.
+- `read` and MCP `amail_read` open a message only when it is to or from the caller under that rule, and refuse another session's mail with an error that names the opt-in.
+- `--all` on `list` and `read`, and `all: true` on `amail_list` and `amail_read`, show every session's mail. An address (`list <address>`, `--agent <address>` on both commands, `agent` on both tools) shows that address's mail; a bare harness such as `claude` lists its whole inbox.
+- When the CLI cannot determine the caller (no harness detected, no `AMAIL_AGENT`), `list` and `read` refuse and name `--agent`, `AMAIL_AGENT` and `--all`.
+- A transport holding the lease (`list --lease <token>`) lists the whole outbox as before.
+- Scripts that rely on `list` or `read` showing every message pass `--all`.
+
 ## [0.16.0] - 2026-12-06
 
 ### Added

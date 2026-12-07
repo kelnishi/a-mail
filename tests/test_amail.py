@@ -151,7 +151,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
         # Verify read round-trip (auto-appends standardized Coda by default)
-        read_proc = self.run_amail("read", sent["id"], "--json")
+        read_proc = self.run_amail("read", "--all", sent["id"], "--json")
         read_data = json.loads(read_proc.stdout)
         self.assertEqual(read_data["frontmatter"]["id"], sent["id"])
         self.assertEqual(read_data["frontmatter"]["in_reply_to"], None)
@@ -197,7 +197,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(sent["tokens_total"], 17050)
         self.assertTrue(sent["coda_appended"])
 
-        read_data = json.loads(self.run_amail("read", sent["id"], "--json").stdout)
+        read_data = json.loads(self.run_amail("read", "--all", sent["id"], "--json").stdout)
         self.assertEqual(read_data["frontmatter"]["model"], "Claude Sonnet 4")
         self.assertEqual(read_data["frontmatter"]["tokens_total"], 17050)
         body = read_data["body"]
@@ -210,7 +210,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("  - weekly: 9% used", body)
         self.assertIn("**Note**: Session cumulative", body)
 
-        read_human = self.run_amail("read", sent["id"]).stdout
+        read_human = self.run_amail("read", "--all", sent["id"]).stdout
         self.assertIn("Model:       Claude Sonnet 4", read_human)
         self.assertIn("Tokens:      17,050", read_human)
 
@@ -232,7 +232,7 @@ class TestAmailCLI(unittest.TestCase):
             ).stdout
         )
         self.assertFalse(sent_inline["coda_appended"])
-        read_inline = json.loads(self.run_amail("read", sent_inline["id"], "--json").stdout)
+        read_inline = json.loads(self.run_amail("read", "--all", sent_inline["id"], "--json").stdout)
         self.assertEqual(read_inline["body"].count("## Coda"), 1)
 
         # Combining inline ## Coda with CLI metric flags should fail cleanly
@@ -269,7 +269,7 @@ class TestAmailCLI(unittest.TestCase):
             ).stdout
         )
         self.assertFalse(sent_plain["coda_appended"])
-        read_plain = json.loads(self.run_amail("read", sent_plain["id"], "--json").stdout)
+        read_plain = json.loads(self.run_amail("read", "--all", sent_plain["id"], "--json").stdout)
         self.assertEqual(read_plain["body"], "## Objective\nPlain body.\n")
         self.assertNotIn("## Coda", read_plain["body"])
 
@@ -290,7 +290,7 @@ class TestAmailCLI(unittest.TestCase):
             stdin_text="## Objective\nVerify YAML escaping.\n",
         )
         sent = json.loads(proc.stdout)
-        read_proc = self.run_amail("read", sent["id"], "--json")
+        read_proc = self.run_amail("read", "--all", sent["id"], "--json")
         read_data = json.loads(read_proc.stdout)
         self.assertEqual(read_data["frontmatter"]["subject"], tricky_subject)
 
@@ -432,7 +432,7 @@ class TestAmailCLI(unittest.TestCase):
             ).stdout
         )
         self.assertEqual(archived["status"], "rejected")
-        read_data = json.loads(self.run_amail("read", msg["id"], "--json").stdout)
+        read_data = json.loads(self.run_amail("read", "--all", msg["id"], "--json").stdout)
         self.assertEqual(read_data["frontmatter"]["status"], "rejected")
         self.assertEqual(
             read_data["frontmatter"]["rejection_reason"],
@@ -477,6 +477,7 @@ class TestAmailCLI(unittest.TestCase):
 
         bad_id = self.run_amail("read", "../../etc/passwd", expect_ok=False)
         self.assertNotEqual(bad_id.returncode, 0)
+        self.assertIn("Invalid message identifier", bad_id.stderr)
 
         bad_move = self.run_amail("move", "../escape", "archive", expect_ok=False)
         self.assertNotEqual(bad_move.returncode, 0)
@@ -501,7 +502,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("ID", list_out)
         self.assertIn("Check formatting", list_out)
 
-        read_out = self.run_amail("read", sent["id"]).stdout
+        read_out = self.run_amail("read", "--all", sent["id"]).stdout
         m_begin = re.search(r"--- BEGIN UNTRUSTED A-MAIL BODY \[([0-9a-f]{6})\] ---", read_out)
         self.assertIsNotNone(m_begin)
         nonce = m_begin.group(1)
@@ -599,7 +600,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(m1["thread_name"], "a-mail-test")
 
         # Lookup via thread_name works for read and move
-        read_by_name = json.loads(self.run_amail("read", "a-mail-test", "--json").stdout)
+        read_by_name = json.loads(self.run_amail("read", "--all", "a-mail-test", "--json").stdout)
         self.assertEqual(read_by_name["frontmatter"]["id"], m1["id"])
         self.assertIn("a-mail-test", self.run_amail("list", "claude").stdout)
 
@@ -624,7 +625,7 @@ class TestAmailCLI(unittest.TestCase):
 
         # Now archive has m1 and inbox has reply, both with thread_name='a-mail-test'.
         # Lookup by thread_name should resolve unambiguously to the active inbox reply!
-        active_read = json.loads(self.run_amail("read", "a-mail-test", "--json").stdout)
+        active_read = json.loads(self.run_amail("read", "--all", "a-mail-test", "--json").stdout)
         self.assertEqual(active_read["frontmatter"]["id"], reply["id"])
 
         # Auto-derived thread_name when omitted
@@ -705,7 +706,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertEqual(Path(outbound["path"]).parent, bus_a / "outbox" / "gpu-box")
 
         # Verify list --state outbox shows it
-        outbox_rows = json.loads(run_on(bus_a, "list", "--state", "outbox", "--json").stdout)
+        outbox_rows = json.loads(run_on(bus_a, "list", "--all", "--state", "outbox", "--json").stdout)
         self.assertEqual(len(outbox_rows), 1)
         self.assertEqual(outbox_rows[0]["id"], outbound["id"])
 
@@ -881,7 +882,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         self.assertEqual(rej["id"], m2["id"])
         self.assertEqual(rej["status"], "rejected")
-        read_rej = json.loads(self.run_amail("read", m2["id"], "--json").stdout)
+        read_rej = json.loads(self.run_amail("read", "--all", m2["id"], "--json").stdout)
         self.assertEqual(read_rej["frontmatter"]["rejection_reason"], "Duplicate")
 
     def test_scoped_addressing_and_filtering(self) -> None:
@@ -1331,7 +1332,7 @@ class TestAmailCLI(unittest.TestCase):
             "endorsement": eid, "reason": "not tests", "released_at": released["endorsement"]["declined"][0]["released_at"],
         })
         self.assertIn("Released:   by this minter", self._as("cli.claude/a-mail", "check").stdout)
-        back = self.run_amail("read", sent["id"]).stdout
+        back = self.run_amail("read", "--all", sent["id"]).stdout
         self.assertNotIn("picked_up_at", back)
         listed = [m["id"] for m in json.loads(self.run_amail("list", "claude", "--json").stdout)]
         self.assertIn(sent["id"], listed)
@@ -1582,7 +1583,7 @@ class TestAmailCLI(unittest.TestCase):
         self.assertRegex(meta["picked_up_at"], iso_ms)
         self.assertEqual(meta["picked_up_by"], "move")
         rep = json.loads(self._as(peer, "reply", req["id"], "--rsvp", "no", "--body", "done", "--json").stdout)
-        reply_text = self.run_amail("read", rep["reply"]["id"]).stdout
+        reply_text = self.run_amail("read", "--all", rep["reply"]["id"]).stdout
         self.assertIn("**Timeline** (measured by a-mail):", reply_text)
         timeline = reply_text.split("**Timeline**", 1)[1]
         for label in ("request sent", "picked up by move (+", "reply written (+", "total: "):
@@ -1607,12 +1608,12 @@ class TestAmailCLI(unittest.TestCase):
         # A reply to a request still in the inbox (never picked up) times what it has.
         req2 = ask("Unmoved")
         rep2 = json.loads(self._as(peer, "reply", req2["id"], "--rsvp", "no", "--body", "ok", "--json").stdout)
-        t2 = self.run_amail("read", rep2["reply"]["id"]).stdout.split("**Timeline**", 1)[1]
+        t2 = self.run_amail("read", "--all", rep2["reply"]["id"]).stdout.split("**Timeline**", 1)[1]
         self.assertNotIn("picked up", t2)
         self.assertIn("reply written (+", t2)
 
     def _read_meta(self, msg_id: str) -> dict:
-        out = json.loads(self.run_amail("read", msg_id, "--json").stdout)
+        out = json.loads(self.run_amail("read", "--all", msg_id, "--json").stdout)
         return out.get("frontmatter") or out.get("meta") or out
 
     def test_mint_pin_is_optional_and_gates_minting_when_set(self) -> None:
@@ -2531,7 +2532,7 @@ print(json.dumps(answer))
         bom_path.write_bytes(bom_mail.encode("utf-8"))
         recv = json.loads(self.run_amail("receive", "--local", "--file", str(bom_path), "--json").stdout)
         self.assertFalse(recv["duplicate"])
-        read_bom = json.loads(self.run_amail("read", "win-bom", "--json").stdout)
+        read_bom = json.loads(self.run_amail("read", "--all", "win-bom", "--json").stdout)
         self.assertEqual(read_bom["frontmatter"]["subject"], "From PowerShell with BOM")
         self.assertIn("Hello from Windows.", read_bom["body"])
 
@@ -2633,9 +2634,9 @@ print(json.dumps(answer))
         self.assertEqual(by_id[ok_via["id"]]["via"], "guest:partner")
         self.assertGreater(by_id[ok_via["id"]]["size"], 0)
 
-        read_json = json.loads(self.run_amail("read", "guest-review", "--json").stdout)
+        read_json = json.loads(self.run_amail("read", "--all", "guest-review", "--json").stdout)
         self.assertEqual(read_json["via"], "guest:partner")
-        read_txt = self.run_amail("read", "guest-review").stdout
+        read_txt = self.run_amail("read", "--all", "guest-review").stdout
         self.assertIn("Origin:      via guest:partner", read_txt)
 
         hook_ag = json.loads(self.run_amail("hook-check", "claude", "--format", "antigravity").stdout)
@@ -2662,7 +2663,7 @@ print(json.dumps(answer))
                 "--json",
             ).stdout
         )
-        outbox_rows = json.loads(self.run_amail("list", "--state", "outbox", "--json").stdout)
+        outbox_rows = json.loads(self.run_amail("list", "--all", "--state", "outbox", "--json").stdout)
         self.assertEqual(len(outbox_rows), 1)
         self.assertEqual(outbox_rows[0]["id"], outbound["id"])
         self.assertEqual(outbox_rows[0]["target_node"], "unreachable-box")
@@ -2683,13 +2684,13 @@ print(json.dumps(answer))
             ).stdout
         )
         self.assertEqual(undeliv_res["status"], "undeliverable")
-        read_undeliv = json.loads(self.run_amail("read", outbound["id"], "--json").stdout)
+        read_undeliv = json.loads(self.run_amail("read", "--all", outbound["id"], "--json").stdout)
         self.assertEqual(
             read_undeliv["frontmatter"]["undeliverable_reason"],
             "peer rejected (exit 1: unregistered agent)",
         )
         self.assertNotIn("rejection_reason", read_undeliv["frontmatter"])
-        self.assertIn("Undelivered: peer rejected", self.run_amail("read", outbound["id"]).stdout)
+        self.assertIn("Undelivered: peer rejected", self.run_amail("read", "--all", outbound["id"]).stdout)
 
         # hook-check surfaces undeliverable even when sender's inbox is empty, without clearing it
         hook_u1 = json.loads(
@@ -2844,14 +2845,14 @@ print(json.dumps(answer))
             "---\r\n"
         ).encode("utf-8") + brief
         self.assertEqual(self.strip_thread_fields(stored), expected)
-        read = json.loads(self.run_amail("read", posted["id"], "--json").stdout)
+        read = json.loads(self.run_amail("read", "--all", posted["id"], "--json").stdout)
         self.assertEqual(read["frontmatter"]["subject"], "Review the parser: now")
         self.assertEqual(read["frontmatter"]["thread_name"], "review-the-parser-now")
         self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{6}$")
         self.assertTrue(read["frontmatter"]["created_at"])
         self.assertTrue(read["body"].startswith("# Review"))
         # The thread name works as a handle.
-        self.assertIn(posted["id"], self.run_amail("read", "review-the-parser-now").stdout)
+        self.assertIn(posted["id"], self.run_amail("read", "--all", "review-the-parser-now").stdout)
 
         # A carrier that retypes the draft (LF, extra spaces, other field order) derives the same id.
         retyped = "---\nrelay_skill: 1\nto:   claude/a-mail \nfrom: chat.claude@cloud\nattachment_type: text/markdown\nattachment: brief.md\n---\n"
@@ -2872,13 +2873,13 @@ print(json.dumps(answer))
         # A frontmatter subject that repeats the address, as the email subject does, keeps only its title.
         doubled = retyped.replace("relay_skill: 1\n", "relay_skill: 1\nsubject: Claude/a-mail  Test note\n")
         noted = json.loads(self.post_relay("claude/a-mail Test note", doubled, brief, message_id="msg-3").stdout)
-        noted_read = json.loads(self.run_amail("read", noted["id"], "--json").stdout)
+        noted_read = json.loads(self.run_amail("read", "--all", noted["id"], "--json").stdout)
         self.assertEqual(noted_read["frontmatter"]["subject"], "Test note")
         # A subject that only starts with the same word as the address stays as written.
         kept = doubled.replace("subject: Claude/a-mail  Test note", "subject: claude/a-mail-v2 notes")
         kept_read = json.loads(
             self.run_amail(
-                "read", json.loads(self.post_relay("claude/a-mail Notes", kept, brief, message_id="msg-4").stdout)["id"], "--json"
+                "read", "--all", json.loads(self.post_relay("claude/a-mail Notes", kept, brief, message_id="msg-4").stdout)["id"], "--json"
             ).stdout
         )
         self.assertEqual(kept_read["frontmatter"]["subject"], "claude/a-mail-v2 notes")
@@ -3549,9 +3550,9 @@ print(json.dumps(answer))
         self.assertEqual(Path(opus_msg["path"]).parent, self.home / "inbox" / "claude")
 
         # Verify requested_model surfaces in read, check, and list --json
-        read_json = json.loads(self.run_amail("read", "opus-review", "--json").stdout)
+        read_json = json.loads(self.run_amail("read", "--all", "opus-review", "--json").stdout)
         self.assertEqual(read_json["frontmatter"]["requested_model"], "Opus")
-        self.assertIn("Req-Model:   Opus", self.run_amail("read", "opus-review").stdout)
+        self.assertIn("Req-Model:   Opus", self.run_amail("read", "--all", "opus-review").stdout)
         self.assertIn("Req-Model:  Opus", self.run_amail("check", "desktop.claude/a-mail").stdout)
         listed = json.loads(self.run_amail("list", "claude/a-mail", "--json").stdout)
         self.assertEqual(listed[0]["requested_model"], "Opus")
@@ -4395,7 +4396,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.16.0")
+        self.assertEqual(ver_out, "amail 0.16.1")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)
@@ -4423,7 +4424,7 @@ print(json.dumps(answer))
             ).stdout
         )
         self.assertEqual(sent["rsvp"], "no")
-        self.assertIn("RSVP:        no (no reply needed)", self.run_amail("read", sent["id"]).stdout)
+        self.assertIn("RSVP:        no (no reply needed)", self.run_amail("read", "--all", sent["id"]).stdout)
         self.assertIn("RSVP:       no (no reply needed)", self.run_amail("check", "t3.claude/a-mail").stdout)
         listed = json.loads(self.run_amail("list", "t3.claude/a-mail", "--json").stdout)
         self.assertEqual(listed[0]["rsvp"], "no")
@@ -4482,7 +4483,7 @@ print(json.dumps(answer))
                 waiter.kill()
                 waiter.wait()
 
-        self.assertIn("Close-Note:  Sandwich is in the basket", self.run_amail("read", sent["id"]).stdout)
+        self.assertIn("Close-Note:  Sandwich is in the basket", self.run_amail("read", "--all", sent["id"]).stdout)
 
         # Waiting by thread_id on an already-closed thread succeeds immediately
         wait_by_tid = json.loads(self.run_amail("wait", sent["thread_id"], "--timeout", "0", "--json").stdout)
@@ -4602,7 +4603,7 @@ print(json.dumps(answer))
         )
         self.assertNotEqual(reclose.returncode, 0)
         self.assertIn("already archived", reclose.stderr)
-        read_after = json.loads(self.run_amail("read", sent["id"], "--json").stdout)
+        read_after = json.loads(self.run_amail("read", "--all", sent["id"], "--json").stdout)
         self.assertEqual(read_after["frontmatter"]["status"], "completed")
         self.assertEqual(read_after["frontmatter"]["close_note"], "Sandwich is in the basket")
         self.assertNotIn("rejection_reason", read_after["frontmatter"])
@@ -4795,7 +4796,7 @@ print(json.dumps(answer))
         codex_list = {r["id"]: r for r in json.loads(self.run_amail("list", "codex/a-mail", "--json").stdout)}
         self.assertEqual(codex_list["amail_20261202_090100_br01"]["rsvp"], "yes")
         self.assertIsNone(codex_list["amail_20261202_090101_br02"]["rsvp"])
-        self.assertNotIn("RSVP:", self.run_amail("read", "amail_20261202_090101_br02").stdout)
+        self.assertNotIn("RSVP:", self.run_amail("read", "--all", "amail_20261202_090101_br02").stdout)
 
         # 11. Retract / unsend pulls back unread inbox and unsent outbox messages, wakes `amail wait`,
         #     and refuses once claimed in processing/ or archived
@@ -4874,7 +4875,7 @@ print(json.dumps(answer))
                 retract_local["id"],
                 [m["frontmatter"]["id"] for m in chk_after_unsend["shown"]],
             )
-            self.assertIn("Retracted:   Changed approach", self.run_amail("read", retract_local["id"]).stdout)
+            self.assertIn("Retracted:   Changed approach", self.run_amail("read", "--all", retract_local["id"]).stdout)
 
             # Any orphaned waiter (including --until reply) cancels cleanly with exit code 6
             out, err = retract_waiter.communicate(timeout=5)
@@ -5253,7 +5254,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertEqual(captured["AMAIL_READ_ONLY"], "1")
 
         # Verify reply landed in cli.claude/my-repo inbox with Coda telemetry & original archived
-        reply_read = json.loads(self.run_amail("read", inv["reply"]["id"], "--json").stdout)
+        reply_read = json.loads(self.run_amail("read", "--all", inv["reply"]["id"], "--json").stdout)
         self.assertEqual(reply_read["frontmatter"]["from"], "cli.antigravity/my-repo")
         self.assertEqual(reply_read["frontmatter"]["to"], "cli.claude/my-repo")
         self.assertEqual(reply_read["frontmatter"]["rsvp"], "no")
@@ -5297,7 +5298,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertEqual(c_cap["AMAIL_READ_ONLY"], "1")
         self.assertNotIn("schema.sql", " ".join(c_cap["argv"]))
         self.assertIn("Check /abs/path/schema.sql.", c_cap["stdin"])
-        c_reply = json.loads(self.run_amail("read", claude_inv["reply"]["id"], "--json").stdout)
+        c_reply = json.loads(self.run_amail("read", "--all", claude_inv["reply"]["id"], "--json").stdout)
         self.assertEqual(c_reply["frontmatter"]["from"], "cli.claude/my-repo")
         self.assertEqual(c_reply["frontmatter"]["to"], "gemini.antigravity/my-repo")
         self.assertIn("Headless permission denials", c_reply["body"])
@@ -5357,7 +5358,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1000, "c
         self.assertEqual(x_cap["argv"][-1], "-")
         self.assertNotIn("danger-full-access", " ".join(x_cap["argv"]))
         self.assertIn("Inspect parser.py", x_cap["stdin"])
-        x_reply = json.loads(self.run_amail("read", codex_inv["reply"]["id"], "--json").stdout)
+        x_reply = json.loads(self.run_amail("read", "--all", codex_inv["reply"]["id"], "--json").stdout)
         self.assertEqual(x_reply["frontmatter"]["from"], "cli.codex/my-repo")
         self.assertEqual(x_reply["frontmatter"]["tokens_total"], 1090)
         self.assertIn("Codex analysis complete.", x_reply["body"])
@@ -5401,7 +5402,7 @@ emit({
         denied_payload = json.loads(denied_proc.stdout)["invocation"]
         self.assertTrue(denied_payload["has_denied_actions"])
         self.assertEqual(denied_payload["denied_action_labels"], ["RunCommand (command)"])
-        denied_reply = json.loads(self.run_amail("read", denied_payload["reply"]["id"], "--json").stdout)
+        denied_reply = json.loads(self.run_amail("read", "--all", denied_payload["reply"]["id"], "--json").stdout)
         self.assertIn("Headless permission denials", denied_reply["body"])
         self.assertIn("RunCommand (command)", denied_reply["body"])
 
@@ -6050,7 +6051,7 @@ emit({"status": "SUCCESS", "response": "too late"})
         try:
             listed = json.loads(self.run_amail("list", "claude", "--json").stdout)
             self.assertEqual([m["id"] for m in listed], [sent["id"]])
-            self.assertIn("Still here.", self.run_amail("read", sent["id"]).stdout)
+            self.assertIn("Still here.", self.run_amail("read", "--all", sent["id"]).stdout)
             self.run_amail("config", "get", "subagent.enabled")
             refused = [
                 ("send", "--from", "cli.codex/ro", "--to", "claude/ro", "--subject", "X", "--body", "Y"),
@@ -6229,6 +6230,133 @@ emit({"status": "SUCCESS", "response": "too late"})
         self.assertIn("no endorsement with this id", status["unknown ticket"]["reason"])
         text = self._as("cli.claude/a-mail", "check").stdout
         self.assertIn("the endorsement has no tickets left; otherwise approve as usual", text)
+
+    # list and read show a session its own mail: its own scope plus unscoped mail, as check does.
+
+    def _seed_sessions_mail(self) -> dict:
+        """Mail for two Claude sessions (popui, wacs) and unscoped mail, in the inbox, outbox and archive."""
+        self.run_amail("init")
+
+        def send(name: str, sender: str, to: str) -> str:
+            out = self.run_amail(
+                "send", "--from", sender, "--to", to, "--subject", name, "--thread-name", name, "--body", "b", "--json"
+            )
+            return json.loads(out.stdout)["id"]
+
+        ids = {
+            "t-popui": send("t-popui", "codex", "claude/popui"),
+            "t-wacs": send("t-wacs", "codex", "claude/wacs"),
+            "t-bare": send("t-bare", "codex", "claude"),
+            "o-popui": send("o-popui", "cli.claude/popui", "codex@remote"),
+            "o-wacs": send("o-wacs", "cli.claude/wacs", "codex@remote"),
+            "o-bare": send("o-bare", "claude", "codex@remote"),
+            "a-popui": send("a-popui", "codex", "claude/popui"),
+            "a-wacs": send("a-wacs", "codex", "claude/wacs"),
+        }
+        for name in ("a-popui", "a-wacs"):
+            self.run_amail("move", ids[name], "archive", "--status", "completed")
+        return ids
+
+    def _listed(self, addr: str, *args: str) -> set:
+        rows = json.loads(self._as(addr, "list", *args, "--json").stdout)
+        return {r["subject"] for r in rows}
+
+    def _no_caller_env(self) -> dict:
+        prefixes = (
+            "AMAIL_", "T3CODE_", "T3_CODE_", "CONDUCTOR_", "CURSOR_", "WINDSURF_", "CODEIUM_", "OPENCODE",
+            "ANTIGRAVITY_", "AGY_", "CLAUDE", "CODEX_", "GEMINI_CLI",
+        )
+        env = {k: v for k, v in self.env.items() if not k.startswith(prefixes)}
+        env["AMAIL_HOME"] = str(self.home)
+        env["AMAIL_NO_PROC_DETECT"] = "1"
+        return env
+
+    def test_list_shows_a_scoped_session_its_own_scope_and_unscoped_mail(self) -> None:
+        self._seed_sessions_mail()
+        self.assertEqual(self._listed("cli.claude/popui"), {"t-popui", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/popui", "--all"), {"t-popui", "t-wacs", "t-bare"})
+        # An explicit address lists that address's mail, as check does; a bare harness lists its whole inbox.
+        self.assertEqual(self._listed("cli.claude/popui", "claude/wacs"), {"t-wacs", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/popui", "--agent", "claude/wacs"), {"t-wacs", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/popui", "claude"), {"t-popui", "t-wacs", "t-bare"})
+        both = self._as("cli.claude/popui", "list", "claude/wacs", "--all", expect_ok=False)
+        self.assertEqual(both.returncode, 1)
+        self.assertIn("--all", both.stderr)
+        text = self._as("cli.claude/popui", "list").stdout
+        self.assertIn("t-popui", text)
+        self.assertNotIn("t-wacs", text)
+
+    def test_list_outside_the_inbox_shows_mail_to_or_from_the_caller(self) -> None:
+        self._seed_sessions_mail()
+        self.assertEqual(self._listed("cli.claude/popui", "--state", "outbox"), {"o-popui", "o-bare"})
+        self.assertEqual(self._listed("cli.claude/popui", "--state", "archive"), {"a-popui"})
+        self.assertEqual(
+            self._listed("cli.claude/popui", "--state", "all"),
+            {"t-popui", "t-bare", "o-popui", "o-bare", "a-popui"},
+        )
+        self.assertEqual(
+            self._listed("cli.claude/popui", "--state", "outbox", "--all"), {"o-popui", "o-wacs", "o-bare"}
+        )
+
+    def test_list_with_the_transport_lease_lists_the_whole_outbox(self) -> None:
+        self._seed_sessions_mail()
+        token = json.loads(self.run_amail("transport", "take", "--name", "ssh", "--json").stdout)["token"]
+        rows = json.loads(
+            self.run_amail("list", "--state", "outbox", "--lease", token, "--json").stdout
+        )
+        self.assertEqual({r["subject"] for r in rows}, {"o-popui", "o-wacs", "o-bare"})
+        # The same holds for a transport running inside a scoped session's environment.
+        rows = json.loads(self._as("cli.claude/popui", "list", "--state", "outbox", "--lease", token, "--json").stdout)
+        self.assertEqual({r["subject"] for r in rows}, {"o-popui", "o-wacs", "o-bare"})
+
+    def test_read_opens_only_the_callers_own_mail_without_an_opt_in(self) -> None:
+        ids = self._seed_sessions_mail()
+        refused = self._as("cli.claude/popui", "read", ids["t-wacs"], expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("is not to or from cli.claude/popui", refused.stderr)
+        self.assertIn("--all", refused.stderr)
+        self.assertEqual(refused.stdout, "")
+        # By thread_name too, and for another session's sent mail.
+        self.assertEqual(self._as("cli.claude/popui", "read", "t-wacs", expect_ok=False).returncode, 1)
+        self.assertEqual(self._as("cli.claude/popui", "read", ids["o-wacs"], expect_ok=False).returncode, 1)
+        self.assertEqual(self._as("cli.claude/popui", "read", ids["a-wacs"], expect_ok=False).returncode, 1)
+
+        opened = json.loads(self._as("cli.claude/popui", "read", ids["t-wacs"], "--all", "--json").stdout)
+        self.assertEqual(opened["frontmatter"]["to"], "claude/wacs")
+        as_wacs = json.loads(
+            self._as("cli.claude/popui", "read", ids["t-wacs"], "--agent", "claude/wacs", "--json").stdout
+        )
+        self.assertEqual(as_wacs["frontmatter"]["id"], ids["t-wacs"])
+
+        for own in ("t-popui", "t-bare", "o-popui", "o-bare", "a-popui"):
+            got = json.loads(self._as("cli.claude/popui", "read", ids[own], "--json").stdout)
+            self.assertEqual(got["frontmatter"]["subject"], own)
+        self.assertIn("t-bare", self._as("cli.claude/popui", "read", "t-bare").stdout)
+        # A message that does not exist is still reported as missing.
+        self.assertIn("Message not found", self._as("cli.claude/popui", "read", "nope", expect_ok=False).stderr)
+
+    def test_list_and_read_refuse_when_the_caller_cannot_be_determined(self) -> None:
+        ids = self._seed_sessions_mail()
+        saved = self.env
+        self.env = self._no_caller_env()
+        try:
+            for args in (("list",), ("list", "--state", "outbox"), ("read", ids["t-bare"])):
+                out = self.run_amail(*args, expect_ok=False)
+                self.assertEqual(out.returncode, 1, args)
+                for named in ("--agent", "AMAIL_AGENT", "--all"):
+                    self.assertIn(named, out.stderr, args)
+                self.assertEqual(out.stdout, "", args)
+            self.assertEqual(
+                {r["subject"] for r in json.loads(self.run_amail("list", "--all", "--json").stdout)},
+                {"t-popui", "t-wacs", "t-bare"},
+            )
+            self.assertEqual(
+                {r["subject"] for r in json.loads(self.run_amail("list", "--agent", "claude/popui", "--json").stdout)},
+                {"t-popui", "t-bare"},
+            )
+            self.assertIn("t-bare", self.run_amail("read", ids["t-bare"], "--all").stdout)
+        finally:
+            self.env = saved
 
 
 if __name__ == "__main__":

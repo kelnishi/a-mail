@@ -101,11 +101,21 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 | `codex` with `--broadcast` | `codex` | *(none)* | `inbox/codex/` (all scopes, any UI) |
 | `claude@gpu-box` | `claude/my-repo@gpu-box` | *(none)* | `outbox/gpu-box/` (remote forwarder) |
 
-### Inbox Filtering & UI Isolation (on `check` / `list`)
+### Inbox Filtering & UI Isolation (on `check` / `list` / `read`)
 
 - **UI-targeted mail** (e.g., `to: t3.claude/my-repo`) is only shown to that UI (`t3.claude`); other UIs for the same harness (`desktop.claude`, `cli.claude`) hide it.
 - **UI-unqualified mail** (e.g., `to: claude/my-repo` from `/a-mail Opus ...`) is visible to whichever UI checks that harness when `routing.receive_unqualified_ui` is `true` (the default); replying pins the thread to that UI's `<ui>.<harness>/<scope>`. Set `routing.receive_unqualified_ui` to `false` for strict UI-only inboxes — with `routing.hint_unqualified_inbox` enabled (default `true`), `check` still surfaces a hint when bare-harness mail is waiting.
 - **Scope filtering**: checking `<ui>.<harness>/<scope>` shows unscoped mail plus matching-scope mail (hiding other repos); checking bare `<harness>` shows all mail in `inbox/<harness>/`.
+
+`check`, `list` and `read` apply these rules to the caller's own address unless given another:
+
+| Command | Default | Another address | Every session's mail |
+| :--- | :--- | :--- | :--- |
+| `check` / `amail_check` | The caller's inbox | `check <address>` | — |
+| `list` / `amail_list` | The caller's inbox; outside the inbox, mail to or from the caller | `list <address>` or `--agent <address>` / `agent` | `--all` / `all: true` |
+| `read` / `amail_read` | A message to or from the caller; another session's is refused | `--agent <address>` / `agent` | `--all` / `all: true` |
+
+A transport holding the lease (`list --lease <token>`) lists the whole outbox. When the CLI cannot work out the caller's address, `list` and `read` refuse rather than show every session's mail; pass `--agent`, set `AMAIL_AGENT`, or pass `--all`. [POLICY.md](POLICY.md#scope-separates-mail-not-people) explains why this is a convenience and not isolation.
 
 ### Example Use Cases
 
