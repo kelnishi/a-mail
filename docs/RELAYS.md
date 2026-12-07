@@ -60,10 +60,12 @@ A carrier posts one message with the MCP tool `amail_post` (`via`, `params`, `bo
   "relay": "gmail",
   "params": {"subject": "claude/a-mail Review the parser change"},
   "body": "<the --file input, as text>",
-  "attachments": [{"name": "brief.md", "path": "/absolute/path/to/brief.md"}],
+  "attachments": [{"name": "brief.md", "content_base64": "IyBSZXZpZXcK"}],
   "max_bytes": 65536
 }
 ```
+
+Each request file reaches the adapter as `content_base64`, the bytes `post` read and checked ([Attachments](#attachments)), and never as a path: a file the adapter opened again could have changed since the check.
 
 | Exit | Meaning |
 | :--- | :--- |
@@ -95,14 +97,20 @@ A request file the header does not name is the adapter's input only, as the Gmai
 
 | Rule | Refused with |
 | :--- | :--- |
-| A link (macOS, Linux) or junction (Windows) at the file's path, or anything but a regular file | Exit `1` |
+| A link (macOS, Linux) or junction (Windows) at the file's path or at a folder above it | Exit `1` |
+| A file with more than one hard link, or anything but a regular file (a folder, a FIFO) | Exit `1` |
+| A file replaced between its check and its read | Exit `1` |
+| A path holding a NUL byte, or a request `attachments` that is not a list | Exit `1` |
 | A file over 64 KiB (65,536 bytes) | Exit `4` |
-| A name that breaks the [name rules](RECEIVE-CONTRACT.md#what-the-message-declares), or two names that differ only in case | Exit `1` |
-| A secret name (`.env`, private keys, credential files, an `.npmrc` or `.pypirc` holding a credential), unless the owner lists it in `attachments.allow_names` | Exit `1` |
-| A `bytes` or `sha256` in the header that does not match the file, or a `kind` other than `file` | Exit `1` |
-| More than this node's `attachments.max_bytes` or `attachments.max_files` | Exit `4` |
+| More files, or more bytes, across every file the request names than this node's `attachments.max_files` or `attachments.max_bytes` | Exit `4` |
+| A name that breaks the [name rules](RECEIVE-CONTRACT.md#what-the-message-declares), or two names or two folders that differ only in case | Exit `1` |
+| A secret name (`.env`, private keys, credential files, an `.npmrc` or `.pypirc` holding a credential), in the header's `name` or in the file's own name, unless the owner lists it in `attachments.allow_names` | Exit `1` |
+| A `bytes` or `sha256` in the header that does not match the file (`bytes` is a number, never `true` or `false`), or a `kind` other than `file` | Exit `1` |
+| An `attachments` header set on more than one line, or with text around its key (` attachments:`, `attachments :`) | Exit `1` |
 
-`post` checks every file before it writes anything, so a refused attachment refuses the whole post and leaves no message and no file. A post that passes copies the files to `~/.a-mail/attachments/<id>/<name>` (mode `0600`) and rewrites the header to `name`, `path` (the copy), `kind`, `bytes` and `sha256`, the fields a message carried between nodes has. `check`, `read` and the MCP tools list them inside the untrusted-content boundary, and `amail cleanup` removes them once the message leaves the bus.
+A link above the path is followed only when root owns it and a-mail does not run as root, as macOS's `/tmp` and `/var` are. The request's limits are checked from each file's size before any file is read.
+
+`post` checks every file before it writes anything, so a refused attachment refuses the whole post and leaves no message and no file. When filing the message fails after its files are copied, the copies are removed, so a retry starts from nothing. A post that passes copies the files to `~/.a-mail/attachments/<id>/<name>` (mode `0600`) and rewrites the header to `name`, `path` (the copy), `kind`, `bytes` and `sha256`, the fields a message carried between nodes has. `check`, `read` and the MCP tools list them inside the untrusted-content boundary, and `amail cleanup` removes them once the message leaves the bus.
 
 ## What the core enforces
 
@@ -110,8 +118,8 @@ A relay cannot weaken these, whatever its adapter writes:
 
 - **Sender:** `from` is on one of the relay's `nodes`.
 - **Recipient:** `to` is a canonical local address, `[<ui>.]<harness>[/<scope>]`, with no `@<node>` and no alias, and its harness is registered. A `reply_to`, which replies follow, is on one of the relay's nodes.
-- **Message:** an `id` of 1-128 letters, digits, `.`, `_` or `-` starting with a letter or digit; UTF-8; at most 64 KiB after assembly.
-- **Attachments:** every file a request names is read without following a link and is at most 64 KiB; the ones the message delivers get the name rules and the secret names ([Attachments](#attachments)).
+- **Message:** an `id` of 1-128 letters, digits, `.`, `_` or `-` starting with a letter or digit, and not a Windows device name (`CON`, `nul.1`); UTF-8; at most 64 KiB after assembly.
+- **Attachments:** every file a request names is read once, without following a link at its path or above it, and is at most 64 KiB; the adapter gets those bytes, not the path; the files the message delivers get the name rules and the secret names ([Attachments](#attachments)).
 - **Threading:** `created_at`, `thread_id` and `thread_name` (from the subject) are added when absent, so relay mail threads like any other mail.
 - **Once only:** an exclusive `state/posting/<id>` claim and the bus-wide `id` check file a message once, however many carriers post it. An `id` that already belongs to a message with other provenance is rejected, not treated as a duplicate.
 - **Provenance:** every message's `via` is recorded, under a lock and before the message is written, so `amail invoke` refuses it and the receiving session asks the user before acting on it.

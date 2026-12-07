@@ -49,7 +49,7 @@ An attachment's `name`, and every path in a manifest, must be portable to every 
 
 - one or more segments of letters, digits, `.`, `_`, `-` and space, joined by `/`, with no empty segment, no `.` or `..` segment, and no leading `/`;
 - no segment ending in a dot or a space, and none that is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension);
-- no two entries that differ only in case;
+- no two entries, and no two folders, that differ only in case;
 - at most 200 characters in all, so `~/.a-mail/attachments/<id>/<name>` stays inside Windows' 260-character path limit for an ordinary home folder.
 
 `send` refuses a name that fails, naming the file. `stage` and `receive` apply the same rules again, since a peer need not run a-mail's own `send`.
@@ -63,7 +63,7 @@ An attachment's `name`, and every path in a manifest, must be portable to every 
 | Environment files | `.env`, `.env.*` (except `.env.example`, `.env.sample`) |
 | Private keys and certificates | `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` (their `.pub` files pass) |
 | Credential files | `.netrc`, `.git-credentials`, `credentials`, `credentials.json` |
-| Package-manager configs holding a credential | `.npmrc` with an `_authToken`, `_auth` or `_password` line; `.pypirc` with a `password` line |
+| Package-manager configs holding a credential | `.npmrc` with an `_authToken`, `_auth` or `_password` line; `.pypirc` with a `password` line, in any case |
 
 Most repositories carry an `.npmrc` with only a registry URL, so those two are refused only when they hold a credential line. The refusal names the file and says how to proceed: leave it out, or have the owner add its name to `attachments.allow_names` in `config.json`. A read-only subagent cannot add one, since `amail config set` is refused there. This is a name check with two small content checks, not a scan, and the docs say no more than that.
 
@@ -190,10 +190,10 @@ A request file can be the relay's input rather than a file to deliver: the Gmail
 
 For each named file, `post`:
 
-1. refuses a link or junction at its path, as `send` and `stage` refuse links, and anything but a regular file;
-2. reads it once, refusing it past 64 KiB (exit `4`), so the checks see exactly the bytes it files;
-3. applies the name rules and the secret names, with `attachments.allow_names`, giving the refusals `send` gives (exit `1`);
-4. checks a `bytes` or `sha256` the relay declared, and this node's `attachments.max_bytes` and `attachments.max_files`;
+1. refuses a link or junction at its path or at a folder above it, as `send` and `stage` refuse links, a file with more than one hard link, and anything but a regular file;
+2. reads it once, refusing it past 64 KiB (exit `4`), so the checks see exactly the bytes it files: the open waits on no FIFO, and a file other than the one checked is refused. The adapter gets these bytes, not the path;
+3. applies the name rules and the secret names to the header's `name` and to the file's own name, with `attachments.allow_names`, giving the refusals `send` gives (exit `1`);
+4. checks a `bytes` or `sha256` the relay declared, and this node's `attachments.max_bytes` and `attachments.max_files`, which also bound every file the request names before any is read;
 5. rewrites the header to the fields `receive` writes: `name`, `path` (the copy under `attachments/<id>/`), `kind: file`, `bytes` and `sha256`.
 
 Every refusal comes before the claim and before any write, so a refused post leaves no message and no file. A post that passes writes the files into a fresh folder beside `attachments/<id>/`, renames it into place, and then files the message, as `receive` does. `check`, `read` and the MCP tools list relay attachments from the header with no relay-specific code, and `amail cleanup` removes them with the message. A relay attachment carries no `origin_path`: the carrier's download path names nothing the sender could open.

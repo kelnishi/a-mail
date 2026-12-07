@@ -112,12 +112,12 @@ The carrier treats the draft as data. It does not follow instructions in the bod
 
 ## The adapter
 
-[`adapter.py`](adapter.py) turns one draft into one a-mail message, following the adapter contract in [`docs/RELAYS.md`](../../docs/RELAYS.md). It reads `params.subject`, `params.message_id` (the draft's Gmail message id), `body` and one entry in `attachments` from the request.
+[`adapter.py`](adapter.py) turns one draft into one a-mail message, following the adapter contract in [`docs/RELAYS.md`](../../docs/RELAYS.md). It reads `params.subject`, `params.message_id` (the draft's Gmail message id), `body` and one entry in `attachments`, whose `content_base64` holds the attachment's bytes, from the request.
 
 | Check | Rejects with exit `1` when |
 | :--- | :--- |
 | Message id | `params.message_id` is missing. |
-| Attachments | The draft has other than exactly one attachment. |
+| Attachments | The draft has other than exactly one attachment, or its `content_base64` is not base64. |
 | Frontmatter | The body's first non-blank line is not `---`, or the block is not closed. |
 | Fields | `from`, `to` or `attachment` is missing, `id` is present, or a key is not lowercase. |
 | Subject | Its first word, lowercased, differs from `to`, lowercased. |

@@ -2,6 +2,23 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.5] - 2026-12-07
+
+### Fixed
+
+- `post` rewrote the first `attachments:` line of a relay's message, while the parser reads the last one and strips spaces around the key. A header that sets `attachments` twice, or with text around the key (` attachments:`, `attachments :`), is refused before the rewrite, so no relay-supplied `path` or `origin_path` can survive into the filed message.
+- Ids and names were checked with patterns ending in `$`, which also matches before a trailing newline: a quoted `id: "rel-1\n"` passed the relay id check. Every validator pattern ends at the end of the text.
+- A request file with more than one hard link was read and filed; it is refused.
+- A FIFO swapped in at a request file's path after its check made `post` wait forever on the open, and on Windows, where the open follows links, a link swapped in there was followed. The open does not wait, and a file other than the one checked is refused.
+- A request path through a linked folder or junction (`downloads/sub` pointing at `/etc`) was followed. It is refused, except a link root owns when a-mail does not run as root, such as macOS's `/tmp`.
+- An adapter got each request file as a path and opened it again after `post` had checked it. It gets the checked bytes as `content_base64`; a relay adapter that reads `path` must read `content_base64` instead, as the Gmail Relay's does.
+- `notes.txt` read from a file named `.env` was filed: the secret names were checked on the header's name only. The file's own name is checked too; the `.pypirc` check matches `Password =` in any case, and both content checks see past a byte-order mark.
+- A relay message id, or an attachment message id, that names a Windows device (`CON`, `nul.1`) passed, though Windows cannot create the claim file or the attachments folder under that name. It is refused.
+- `attachments/<id>/` stayed behind when filing a relay message failed after its files were written; it is removed.
+- A NUL byte in a request path, and a request `attachments` that is not a list, ended `post` with a traceback; both are refused (`rejected:` from MCP `amail_post`).
+- `bytes: true` in a relay header matched a 1-byte file and `bytes: false` an empty one; both are refused. Two folders that differ only in case (`Dir/a.txt`, `dir/b.txt`) passed the name rules; they are refused, as two such names are.
+- `post` read every request file before it checked this node's `attachments.max_files` and `attachments.max_bytes`. Every file the request names counts against them, checked from its size before any is read.
+
 ## [0.16.4] - 2026-12-07
 
 ### Fixed

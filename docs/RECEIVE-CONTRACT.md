@@ -161,7 +161,7 @@ A message can name files and folders (`send --attach`). The message stays under 
 
 A folder's **manifest** is one JSON line per file, `{"path": "<relative, / separated>", "bytes": n, "sha256": "…"}`, sorted by path. `send` writes it beside the message as `outbox/<node>/<id>.manifest.<name>.jsonl`. Its digest in the frontmatter binds it, so a changed manifest fails verification instead of redefining the folder.
 
-**Names.** An attachment's `name`, and every path in a manifest, is one or more segments of letters, digits, `.`, `_`, `-` and space, joined by `/`. No segment is empty, `.` or `..`, ends in a dot or a space, or is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). No two entries differ only in case, no entry is both a file and a folder, and none is longer than 200 characters, which keeps `~/.a-mail/attachments/<id>/<name>` inside Windows' 260-character path limit. `stage` and `receive` apply these rules again, since a peer need not run a-mail's own `send`.
+**Names.** An attachment's `name`, and every path in a manifest, is one or more segments of letters, digits, `.`, `_`, `-` and space, joined by `/`. No segment is empty, `.` or `..`, ends in a dot or a space, or is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension). No two entries, and no two folders, differ only in case, no entry is both a file and a folder, and none is longer than 200 characters, which keeps `~/.a-mail/attachments/<id>/<name>` inside Windows' 260-character path limit. `stage` and `receive` apply these rules again, since a peer need not run a-mail's own `send`.
 
 ### Carrying
 
@@ -200,7 +200,7 @@ Every subcommand takes the origin and sender node that `receive` will get, so a 
 | :--- | :--- | :--- |
 | `0` | Done | Go on; stdout is the JSON above |
 | `1` | Refused: the message fails `receive`'s checks, a name breaks the rules, a file is not declared, a write runs past its declared size, a link sits in staging, or the id was opened with other bytes | **Do not retry.** `drop`, then archive `undeliverable` with the reason |
-| `2` | Bad arguments, including an id that is not 1–128 letters, digits, `.`, `_` or `-` | **Do not retry** |
+| `2` | Bad arguments, including an id that is not 1–128 letters, digits, `.`, `_` or `-`, ends in a dot, or is a Windows device name (`CON`, `nul.1`) | **Do not retry** |
 | `3` | Temporary I/O failure, or a stream that ended early | **Retry** |
 | `4` | The message exceeds this node's per-message limits | **Do not retry.** Archive `undeliverable`; the reason names the limit |
 | `5` | `put` offset past the bytes held (stdout holds the held counts); or `put` or `have` before an `open` | **Realign** from the held counts, or `open` first |
