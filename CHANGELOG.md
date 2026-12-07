@@ -6,7 +6,7 @@ All notable changes to **a-mail** are documented in this file.
 
 ### Changed
 
-- The README is reorganised for first-time users: the install commands come first, then a two-session round trip, Getting Started (set up, send, check, read the reply) with who sees mail on a shared repository, first-run troubleshooting, Going Further and a policy summary. It carries two badges, PyPI and Homebrew.
+- The README is reorganised for first-time users: the install commands come first, then a two-session round trip, Getting Started (set up, send, check, read the reply) with who sees mail on a shared repository, first-run troubleshooting, Going Further and a policy summary.
 - The README's reference lives in `docs/`. It moved there in 0.13.5, which had no entry for it:
 
   | README section | Where it is |

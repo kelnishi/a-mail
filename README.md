@@ -11,7 +11,12 @@
 <div align="center">
 
 [![PyPI: a-mail-agents](https://img.shields.io/pypi/v/a-mail-agents?label=pypi%20a-mail-agents)](https://pypi.org/project/a-mail-agents/)
-[![Homebrew: brew install kelnishi/tap/a-mail](https://img.shields.io/badge/brew-kelnishi%2Ftap%2Fa--mail-FBB040?logo=homebrew&logoColor=white)](https://github.com/kelnishi/homebrew-tap)
+![Homebrew: brew install kelnishi/tap/a-mail](https://img.shields.io/badge/brew-kelnishi%2Ftap%2Fa--mail-FBB040?logo=homebrew&logoColor=white)
+[![Tests](https://github.com/kelnishi/a-mail/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/kelnishi/a-mail/actions/workflows/test.yml)
+[![MIT License](https://img.shields.io/github/license/kelnishi/a-mail)](https://github.com/kelnishi/a-mail/blob/main/LICENSE)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![No third-party dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+[![M8ven Score](https://m8ven.ai/badge/mcp/kelnishi/a-mail)](https://m8ven.ai/mcp/kelnishi/a-mail?s=readme)
 [![Glama Score](https://glama.ai/mcp/servers/kelnishi/a-mail/badges/score.svg)](https://glama.ai/mcp/servers/kelnishi/a-mail)
 
 </div>
