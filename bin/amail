@@ -9,6 +9,7 @@ transitions between inbox/, processing/, and archive/YYYY-MM/.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime
 import errno
@@ -37,10 +38,11 @@ VERSION = "0.16.4"
 # Requested models travel in the 'requested_model' header, not the address.
 # <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
 # <ui> (e.g. gemini, desktop, cli, t3, cursor) scopes mail within inbox/<harness>/.
-HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
-SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
-NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
+# Validators end in \Z, not $: $ also matches before a trailing newline, which a quoted header can hold.
+HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?\Z")
+SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?\Z")
+NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?\Z")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_RSVP = ("yes", "optional", "no")
@@ -169,7 +171,7 @@ DEFAULT_SUBAGENT: Dict[str, Any] = {
 
 SUBAGENT_MAX_REPLY_BYTES = 56 * 1024  # Leave headroom under MAX_MESSAGE_BYTES (64 KiB) for headers + Coda
 # Model IDs may contain '-' but never start with one, so a value can never read as a CLI flag.
-SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}$")
+SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}\Z")
 
 # Fixed, safe single-line ASCII instructions passed on `claude -p` while the full scoped
 # a-mail brief is piped over UTF-8 stdin (agy gets the brief as stream-json instead; see
@@ -2344,7 +2346,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
 REQUEST_ID_TTL_SECONDS = 7 * 24 * 3600
 # A marker whose message never appeared after this long is a crashed send, not one in flight.
 REQUEST_ID_STALE_SECONDS = 30.0
@@ -3707,7 +3709,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     }
 
 
-SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # A background job whose worker has not recorded its PID after this many seconds is dead.
 SUBAGENT_WORKER_START_GRACE = 30.0
 # A job still marked running this long after its hard timeout is treated as dead, even if
@@ -5433,9 +5435,17 @@ def deliver_inbound(
         if via:
             record_message_via(home, msg_id, via)
         atomic_write_bytes(target, raw_bytes)
-    except OSError as exc:
+    except (OSError, AmailError) as exc:
         if bound_ticket:
             release_spend_code(home, bound_ticket, msg_id)
+        if relay_files and attachments_dir is not None:
+            # A relay's files exist for this filing only; a retried post writes them again.
+            try:
+                remove_tree_no_follow(attachments_dir)
+            except OSError:
+                pass  # cleanup removes it, since no message on the bus has this id
+        if isinstance(exc, AmailError):
+            raise
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
     if stage_dir is not None:
         # Filed: the staging and its reservation go.
@@ -5491,18 +5501,30 @@ def strip_frontmatter_key(text: str, key: str) -> str:
 
 
 def replace_frontmatter_value(text: str, key: str, rendered: str) -> str:
-    """Set the frontmatter line `key: <rendered>`, leaving every other byte as it was."""
+    """Set the frontmatter line `key: <rendered>`, leaving every other byte as it was.
+
+    A line sets key when parse_message_text reads it so. The header must set key on exactly one
+    line, written as the parser reads it (`key:`, never ` key:` or `key :`); anything else is
+    refused, so no line the parser would read survives the rewrite."""
     lines = text.split("\n")
     if not lines or lines[0].lstrip("﻿").strip() != "---":
-        return text
+        raise AmailError("The message has no frontmatter block to rewrite.")
+    found: List[int] = []
     for idx in range(1, len(lines)):
         line = lines[idx]
         if line.strip() == "---":
             break
-        if line.startswith(key + ":"):
-            ending = "\r" if line.endswith("\r") else ""
-            lines[idx] = f"{key}: {rendered}{ending}"
-            break
+        if ":" in line and line.split(":", 1)[0].strip() == key:
+            if line.split(":", 1)[0] != key:
+                raise AmailError(f"Frontmatter key {key!r} has text around it: {line.split(':', 1)[0]!r}.")
+            found.append(idx)
+    if len(found) != 1:
+        raise AmailError(
+            f"Frontmatter key {key!r} appears more than once." if found else f"The frontmatter has no {key!r} line."
+        )
+    line = lines[found[0]]
+    ending = "\r" if line.endswith("\r") else ""
+    lines[found[0]] = f"{key}: {rendered}{ending}"
     return "\n".join(lines)
 
 
@@ -5515,10 +5537,10 @@ def replace_frontmatter_value(text: str, key: str, rendered: str) -> str:
 # links, '..' paths and names Windows refuses; staging that only a-mail writes holds none of them.
 
 ATTACHMENT_NAME_MAX = 200
-ATTACHMENT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
+ATTACHMENT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._ -]+\Z")
 # A message carrying attachments names folders after its id, so the id is a portable file name.
-ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 WINDOWS_DEVICE_NAMES = frozenset(
     ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
 )
@@ -5537,7 +5559,8 @@ SECRET_KEY_NAMES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
 SECRET_KEY_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 SECRET_CREDENTIAL_NAMES = (".netrc", ".git-credentials", "credentials", "credentials.json")
 NPMRC_CREDENTIAL_RE = re.compile(r"(^|[\s:])_(authToken|auth|password)\s*=", re.MULTILINE)
-PYPIRC_CREDENTIAL_RE = re.compile(r"^\s*password\s*[=:]", re.MULTILINE)
+# INI keys are case-insensitive to the tools that read a .pypirc, so `Password =` holds one too.
+PYPIRC_CREDENTIAL_RE = re.compile(r"^\s*password\s*[=:]", re.MULTILINE | re.IGNORECASE)
 
 
 def attachment_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -5569,6 +5592,11 @@ def parse_allow_names(raw: str, field: str) -> List[str]:
     return value
 
 
+def is_windows_device_name(text: str) -> bool:
+    """Whether Windows opens a device for this file name (`CON`, `nul.txt`, `COM1.log`)."""
+    return text.split(".", 1)[0].strip().upper() in WINDOWS_DEVICE_NAMES
+
+
 def attachment_path_problem(text: Any) -> Optional[str]:
     """Why an attachment name or manifest path is not portable to every node, or None."""
     if not isinstance(text, str) or not text:
@@ -5586,25 +5614,31 @@ def attachment_path_problem(text: Any) -> Optional[str]:
             return f"{seg!r} holds a character other than letters, digits, '.', '_', '-' and space"
         if seg.endswith(".") or seg.endswith(" "):
             return f"{seg!r} ends in a dot or a space"
-        if seg.split(".", 1)[0].strip().upper() in WINDOWS_DEVICE_NAMES:
+        if is_windows_device_name(seg):
             return f"{seg!r} is a Windows device name"
     return None
 
 
 def attachment_conflict(paths: Sequence[str]) -> Optional[str]:
-    """Two entries that differ only in case, or one that is both a file and a folder, or None."""
+    """Two entries, or two of their folders, that differ only in case, or one that is both a file and
+    a folder, or None."""
     seen: Dict[str, str] = {}
     for p in paths:
         key = p.lower()
         if key in seen:
             return f"{seen[key]!r} and {p!r} differ only in case" if seen[key] != p else f"{p!r} appears twice"
         seen[key] = p
+    folders: Dict[str, str] = {}
     for p in paths:
-        parts = p.lower().split("/")
+        parts = p.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
-            if prefix in seen:
-                return f"{seen[prefix]!r} is a file and also a folder holding {p!r}"
+            key = prefix.lower()
+            if key in seen:
+                return f"{seen[key]!r} is a file and also a folder holding {p!r}"
+            # One folder on macOS and Windows, two on Linux: the nodes would file them differently.
+            if folders.setdefault(key, prefix) != prefix:
+                return f"folders {folders[key]!r} and {prefix!r} differ only in case"
     return None
 
 
@@ -5643,6 +5677,7 @@ def secret_name_reason(path: Path, name: str, content: Optional[bytes] = None) -
                     text = fh.read(1024 * 1024).decode("utf-8", errors="replace")
             except OSError:
                 text = ""
+        text = text.lstrip("\ufeff")  # a byte-order mark would hide a credential on the first line
         if lower == ".npmrc" and NPMRC_CREDENTIAL_RE.search(text):
             return "an .npmrc holding a credential line (_authToken, _auth or _password)"
         if lower == ".pypirc" and PYPIRC_CREDENTIAL_RE.search(text):
@@ -5940,10 +5975,10 @@ def check_attachment_limits(declared: Sequence[Dict[str, Any]], settings: Dict[s
 
 def validate_attachment_message_id(raw: Any) -> str:
     text = str(raw or "")
-    if not ATTACHMENT_ID_RE.match(text) or text.endswith("."):
+    if not ATTACHMENT_ID_RE.match(text) or text.endswith(".") or is_windows_device_name(text):
         raise AmailError(
             f"Invalid message id {text!r} for attachments: 1-128 letters, digits, '.', '_' or '-', starting with "
-            "a letter or digit and not ending in a dot."
+            "a letter or digit, not ending in a dot, and not a Windows device name such as CON or COM1."
         )
     return text
 
@@ -6581,12 +6616,12 @@ def cmd_stage(args: argparse.Namespace) -> int:
 # could weaken: the sender must sit on one of the relay's nodes, the recipient must be local and
 # canonical, delivery records provenance, and nothing a relay delivers is ever invoked.
 
-RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 RELAY_DIRECTIONS = ("inbound", "outbound", "both")
 RELAY_CARRIER_KINDS = ("agent", "process")
 RELAY_ADAPTER_TIMEOUT = 30
 # A relay message's id names a claim file and is matched exactly across the bus, so it is a plain token.
-RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
 def _asset_root() -> Path:
@@ -6889,10 +6924,10 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
         return "" if value is None else str(value).strip()
 
     raw_id = "" if meta.get("id") is None else str(meta.get("id"))
-    if not RELAY_ID_RE.match(raw_id):
+    if not RELAY_ID_RE.match(raw_id) or is_windows_device_name(raw_id):
         raise AmailError(
             f"The {label} message has an invalid or missing 'id' {raw_id!r}: use 1-128 letters, digits, "
-            "'.', '_' or '-', starting with a letter or digit."
+            "'.', '_' or '-', starting with a letter or digit, and not a Windows device name such as CON."
         )
     msg_id = raw_id
 
@@ -6979,11 +7014,28 @@ def _relay_link_refusal(path: Path) -> AmailError:
     )
 
 
-def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
-    """One file a relay fetched, read once, so the checks see the bytes that are filed. A link or
-    junction at the path, anything but a regular file, and a file over 64 KiB are refused."""
+def _relay_parent_link(path: Path) -> Optional[Path]:
+    """The first folder above path that is a link or junction, or None. On macOS and Linux a link
+    owned by root, such as macOS's /tmp and /var, belongs to the system and is followed, unless
+    a-mail itself runs as root."""
+    system_links = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
+    for parent in reversed(path.parents):
+        try:
+            st = os.lstat(parent)
+        except OSError:
+            return None  # the file's own lstat reports what is missing
+        if _is_sent_link(st) and not (system_links and st.st_uid == 0):
+            return parent
+    return None
+
+
+def _stat_relay_attachment(name: str, path_text: str) -> Tuple[Path, os.stat_result]:
+    """The checks a request file passes before anything is read: a link or junction at the path
+    or above it, a hard link, anything but a regular file, and a file over 64 KiB are refused."""
     if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise AmailError(f"Invalid attachment name {name!r}.")
+    if "\x00" in path_text:
+        raise AmailError(f"Invalid path for attachment {name!r}: it holds a NUL byte.")
     path = Path(os.path.abspath(os.path.expanduser(path_text)))
     try:
         st = os.lstat(path)
@@ -6993,14 +7045,33 @@ def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
         raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
     if _is_sent_link(st):
         raise _relay_link_refusal(path)
+    linked = _relay_parent_link(path)
+    if linked is not None:
+        raise AmailError(
+            f"Refusing to attach {path}: the folder {linked} is a link, and following it would send whatever "
+            "it points at. Post the file from a folder reached without one."
+        )
     if not _stat.S_ISREG(st.st_mode):
         raise AmailError(f"Cannot attach {path}: it is not a regular file.")
-    too_large = AmailTooLargeError(
-        f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
-    )
+    if st.st_nlink > 1:
+        raise AmailError(
+            f"Refusing to attach {path}: it has {st.st_nlink} hard links, so it is also a file somewhere "
+            "else. Post a copy."
+        )
     if st.st_size > RELAY_ATTACHMENT_MAX_BYTES:
-        raise too_large
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        raise AmailTooLargeError(
+            f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
+        )
+    return path, st
+
+
+def _read_relay_attachment(name: str, path: Path, st: os.stat_result) -> bytes:
+    """One request file, read once, so the checks see the bytes that are filed. The open neither
+    follows a link nor waits on a FIFO, and the file opened must be the one _stat_relay_attachment
+    checked."""
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
@@ -7008,17 +7079,38 @@ def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
             raise _relay_link_refusal(path) from exc
         raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
     with os.fdopen(fd, "rb") as fh:
-        if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        fst = os.fstat(fh.fileno())
+        if not _stat.S_ISREG(fst.st_mode):
             raise AmailError(f"Cannot attach {path}: it is not a regular file.")
+        if fst.st_nlink > 1:
+            raise AmailError(f"Refusing to attach {path}: it has {fst.st_nlink} hard links. Post a copy.")
+        if st.st_ino and fst.st_ino and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            raise AmailError(f"Refusing to attach {path}: it was replaced while it was read. Post it again.")
         data = fh.read(RELAY_ATTACHMENT_MAX_BYTES + 1)
     if len(data) > RELAY_ATTACHMENT_MAX_BYTES:
-        raise too_large
-    return path, data
+        raise AmailTooLargeError(
+            f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
+        )
+    return data
 
 
-def _relay_attachments(items: List[Tuple[str, str]]) -> List[Tuple[str, Path, bytes]]:
-    """(name, path, bytes) for every file in a post request."""
-    return [(name, *_read_relay_attachment(name, path_text)) for name, path_text in items]
+def _relay_attachments(items: List[Tuple[str, str]], cfg: Dict[str, Any]) -> List[Tuple[str, Path, bytes]]:
+    """(name, path, bytes) for every file in a post request. Each file is checked, and the request
+    held to this node's attachments.max_files and max_bytes, before any is read."""
+    stats = [(name, *_stat_relay_attachment(name, path_text)) for name, path_text in items]
+    limits = attachment_settings(cfg)
+    if len(stats) > limits["max_files"]:
+        raise AmailTooLargeError(
+            f"The post request names {len(stats)} files; this node accepts at most {limits['max_files']} "
+            "(attachments.max_files)."
+        )
+    total = sum(st.st_size for _, _, st in stats)
+    if total > limits["max_bytes"]:
+        raise AmailTooLargeError(
+            f"The post request's files hold {total} bytes; this node accepts at most {limits['max_bytes']} "
+            "(attachments.max_bytes)."
+        )
+    return [(name, path, _read_relay_attachment(name, path, st)) for name, path, st in stats]
 
 
 def relay_carried_attachments(
@@ -7029,6 +7121,9 @@ def relay_carried_attachments(
     is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
     message text and the (name, bytes) to file. A request file the header does not name is the
     adapter's input only."""
+    # The header is read one way: a key set twice, or with text around it, is refused here, before
+    # the rewrite, as `receive` refuses it.
+    check_inbound_frontmatter(text)
     meta, _ = parse_message_text(text)
     raw = meta.get("attachments")
     if raw is None or raw == "" or raw == []:
@@ -7058,10 +7153,13 @@ def relay_carried_attachments(
         if len(matches) > 1:
             raise AmailError(f"The post request carries {len(matches)} files named {name!r}.")
         path, data = matches[0]
-        _refuse_secret(path, name.rsplit("/", 1)[-1], name, allow, data)
+        # The file's own name counts as much as the name it is filed under: notes.txt read from .env is a secret.
+        for base in dict.fromkeys((name.rsplit("/", 1)[-1], path.name)):
+            _refuse_secret(path, base, name, allow, data)
         digest = hashlib.sha256(data).hexdigest()
-        if item.get("bytes") is not None and item.get("bytes") != len(data):
-            raise AmailError(f"Attachment {name!r} holds {len(data)} bytes; the relay message declares {item.get('bytes')!r}.")
+        declared = item.get("bytes")
+        if declared is not None and (isinstance(declared, bool) or declared != len(data)):
+            raise AmailError(f"Attachment {name!r} holds {len(data)} bytes; the relay message declares {declared!r}.")
         if item.get("sha256") is not None and str(item.get("sha256")).lower() != digest:
             raise AmailError(f"Attachment {name!r} does not match the digest the relay message declares.")
         entries.append({
@@ -7131,8 +7229,11 @@ def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[st
     body_bytes = body.encode("utf-8")
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
+    raw_items = data.get("attachments") or []
+    if not isinstance(raw_items, list):
+        raise AmailError("Relay request 'attachments' must be a list of {\"name\", \"path\"} objects.")
     items: List[Tuple[str, str]] = []
-    for entry in data.get("attachments") or []:
+    for entry in raw_items:
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(entry.get("path"), str):
             raise AmailError("Each relay request attachment needs a string 'name' and 'path'.")
         items.append((entry["name"], entry["path"]))
@@ -7162,7 +7263,7 @@ def post_relay_message(
         )
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
-    files = _relay_attachments(attachment_items)
+    files = _relay_attachments(attachment_items, cfg)
 
     if relay["adapter_command"]:
         try:
@@ -7175,7 +7276,11 @@ def post_relay_message(
                 "relay": relay["name"],
                 "params": params,
                 "body": body_text,
-                "attachments": [{"name": name, "path": str(path.resolve())} for name, path, _ in files],
+                # The bytes already read and checked, so the adapter never opens the carrier's path.
+                "attachments": [
+                    {"name": name, "content_base64": base64.b64encode(data).decode("ascii")}
+                    for name, _, data in files
+                ],
                 "max_bytes": MAX_MESSAGE_BYTES,
             },
         )
@@ -7255,7 +7360,7 @@ def list_relays(home: Path) -> Dict[str, Any]:
 
 
 CHAT_SKILLS_DIR = "chat-skills"
-CHAT_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+CHAT_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 
 
 def _skill_frontmatter_name(skill_md: Path) -> str:
@@ -7395,7 +7500,7 @@ def cmd_relays(args: argparse.Namespace) -> int:
 # A refused take writes nothing, so a lower-ranked transport may retry it on every interval.
 # The token fences; it is not a secret, and the lease is not a permission. Receiving needs no lease.
 
-TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 TRANSPORT_LEASE_DEFAULT_TTL = 90
 TRANSPORT_LEASE_MIN_TTL = 15
 TRANSPORT_LEASE_MAX_TTL = 1800
@@ -7867,7 +7972,7 @@ CLEANUP_INBOX_STATUS = "rejected"
 # An origin is written before its message (deliver_inbound), and a worker log can be opened before
 # its job record is read back, so a young orphan may still be in flight.
 CLEANUP_ORPHAN_GRACE_SECONDS = 3600
-ARCHIVE_MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+ARCHIVE_MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])\Z")
 _INVOCATION_DONE = ("succeeded", "failed", "stopped")
 _ENDORSEMENT_ENDED = ("revoked", "expired", "spent")
 # Events that never concern one message: a gap on one of them cannot hide a message's history.
@@ -9893,7 +9998,7 @@ def _wait_loop(
 # visit. The minter's bus is the one authority: tickets are never copied anywhere.
 # ---------------------------------------------------------------------------
 
-ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}$")
+ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}\Z")
 ENDORSEMENT_MAX_SECONDS = 7 * 24 * 3600
 ENDORSEMENT_MIN_SECONDS = 60
 ENDORSEMENT_MAX_TICKETS = 100

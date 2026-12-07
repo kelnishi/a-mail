@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -2967,7 +2968,7 @@ print(json.dumps(answer))
             {
                 "params": {"subject": "claude Claimed", "message_id": "msg-1"},
                 "body": body,
-                "attachments": [{"name": "brief.md", "path": str(att)}],
+                "attachments": [{"name": "brief.md", "content_base64": base64.b64encode(att.read_bytes()).decode()}],
             }
         )
         msg_id = re.search(rb"(?m)^id: (\S+)", message).group(1).decode()
