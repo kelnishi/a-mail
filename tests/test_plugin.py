@@ -41,13 +41,18 @@ class PluginBundleTests(unittest.TestCase):
         logo = json.loads((PLUGIN / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))["logo"]
         self.assertTrue((PLUGIN / logo).is_file(), logo)
 
-    def test_the_skill_body_fits_antigravitys_limit(self) -> None:
+    def test_every_skill_body_fits_antigravitys_limit(self) -> None:
         # Antigravity loads only the first 24,000 bytes of a skill's body (after the frontmatter), and
-        # `agy plugin validate --strict` fails past it. Detail belongs in references/. The file is read
+        # `agy plugin validate --strict` fails past it. Detail belongs in references/. Each file is read
         # as bytes, so a CRLF checkout is measured with its carriage returns, as Antigravity sees it.
-        data = (REPO_ROOT / "skills" / "a-mail" / "SKILL.md").read_bytes()
-        body = re.split(rb"\r?\n---\r?\n", data, maxsplit=1)[1]
-        self.assertLessEqual(len(body), 24000)
+        skills = sorted(p for p in REPO_ROOT.rglob("SKILL.md")
+                        if not any(part.startswith(".") for part in p.relative_to(REPO_ROOT).parts))
+        for required in ("skills/a-mail/SKILL.md", "relays/gmail/a-mail-relay/SKILL.md"):
+            self.assertIn(REPO_ROOT / required, skills)
+        for path in skills:
+            with self.subTest(path=str(path.relative_to(REPO_ROOT))):
+                body = re.split(rb"\r?\n---\r?\n", path.read_bytes(), maxsplit=1)[1]
+                self.assertLessEqual(len(body), 24000)
 
     def test_every_command_runs_a_file_inside_the_plugin(self) -> None:
         for name, root_var in MCP_FILES.items():
