@@ -5518,6 +5518,8 @@ def replace_frontmatter_value(text: str, key: str, rendered: str) -> str:
             if line.split(":", 1)[0] != key:
                 raise AmailError(f"Frontmatter key {key!r} has text around it: {line.split(':', 1)[0]!r}.")
             found.append(idx)
+    else:
+        raise AmailError("The message's frontmatter block has no closing '---'.")
     if len(found) != 1:
         raise AmailError(
             f"Frontmatter key {key!r} appears more than once." if found else f"The frontmatter has no {key!r} line."
@@ -5685,8 +5687,13 @@ def secret_name_reason(path: Path, name: str, content: Optional[bytes] = None) -
     return None
 
 
-def _refuse_secret(path: Path, name: str, rel: str, allow: Set[str], content: Optional[bytes] = None) -> None:
-    if name in allow or rel in allow:
+def _refuse_secret(
+    path: Path, name: str, rel: str, allow: Set[str], content: Optional[bytes] = None, allow_rel: bool = True
+) -> None:
+    """Refuse a secret name. allow_names waives the check for the name checked, or for rel when rel
+    is that name's own path; allow_rel is False when name is not rel's, so an allowed rel never
+    waives another file's name."""
+    if name in allow or (allow_rel and rel in allow):
         return
     reason = secret_name_reason(path, name, content)
     if reason:
@@ -5975,10 +5982,11 @@ def check_attachment_limits(declared: Sequence[Dict[str, Any]], settings: Dict[s
 
 def validate_attachment_message_id(raw: Any) -> str:
     text = str(raw or "")
-    if not ATTACHMENT_ID_RE.match(text) or text.endswith(".") or is_windows_device_name(text):
+    if not ATTACHMENT_ID_RE.match(text) or text.endswith(".") or ".." in text or is_windows_device_name(text):
         raise AmailError(
             f"Invalid message id {text!r} for attachments: 1-128 letters, digits, '.', '_' or '-', starting with "
-            "a letter or digit, not ending in a dot, and not a Windows device name such as CON or COM1."
+            "a letter or digit, not ending in a dot or holding '..', and not a Windows device name such as CON "
+            "or COM1."
         )
     return text
 
@@ -6924,10 +6932,12 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
         return "" if value is None else str(value).strip()
 
     raw_id = "" if meta.get("id") is None else str(meta.get("id"))
-    if not RELAY_ID_RE.match(raw_id) or is_windows_device_name(raw_id):
+    # The id names the claim file state/posting/<id>, which Windows would create without a trailing dot.
+    if not RELAY_ID_RE.match(raw_id) or raw_id.endswith(".") or ".." in raw_id or is_windows_device_name(raw_id):
         raise AmailError(
             f"The {label} message has an invalid or missing 'id' {raw_id!r}: use 1-128 letters, digits, "
-            "'.', '_' or '-', starting with a letter or digit, and not a Windows device name such as CON."
+            "'.', '_' or '-', starting with a letter or digit, not ending in a dot or holding '..', and not a "
+            "Windows device name such as CON."
         )
     msg_id = raw_id
 
@@ -7017,13 +7027,19 @@ def _relay_link_refusal(path: Path) -> AmailError:
 def _relay_parent_link(path: Path) -> Optional[Path]:
     """The first folder above path that is a link or junction, or None. On macOS and Linux a link
     owned by root, such as macOS's /tmp and /var, belongs to the system and is followed, unless
-    a-mail itself runs as root."""
+    a-mail itself runs as root. A folder that cannot be checked refuses the file as the file's own
+    lstat does: missing is rejected, any other error is temporary. Only a drive or UNC root, which
+    is never a link, is passed over; Windows can open a file below a folder it cannot stat."""
     system_links = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
     for parent in reversed(path.parents):
         try:
             st = os.lstat(parent)
-        except OSError:
-            return None  # the file's own lstat reports what is missing
+        except FileNotFoundError as exc:
+            raise AmailError(f"Attachment folder {parent} not found: {path}") from exc
+        except OSError as exc:
+            if parent == parent.parent:
+                continue
+            raise AmailTemporaryError(f"Failed to check folder {parent} above attachment {path}: {exc}") from exc
         if _is_sent_link(st) and not (system_links and st.st_uid == 0):
             return parent
     return None
@@ -7084,7 +7100,9 @@ def _read_relay_attachment(name: str, path: Path, st: os.stat_result) -> bytes:
             raise AmailError(f"Cannot attach {path}: it is not a regular file.")
         if fst.st_nlink > 1:
             raise AmailError(f"Refusing to attach {path}: it has {fst.st_nlink} hard links. Post a copy.")
-        if st.st_ino and fst.st_ino and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+        # Both ids 0 is a file system that reports none (some network shares), with nothing to compare;
+        # one side 0 is another file.
+        if (st.st_ino or fst.st_ino) and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
             raise AmailError(f"Refusing to attach {path}: it was replaced while it was read. Post it again.")
         data = fh.read(RELAY_ATTACHMENT_MAX_BYTES + 1)
     if len(data) > RELAY_ATTACHMENT_MAX_BYTES:
@@ -7094,31 +7112,53 @@ def _read_relay_attachment(name: str, path: Path, st: os.stat_result) -> bytes:
     return data
 
 
+def _refuse_relay_secret(name: str, path: Path, data: bytes, allow: Set[str]) -> None:
+    """The secret names, on the name a request file is posted under and on the file's own name:
+    notes.txt read from .env is a secret. attachments.allow_names waives each check only for the
+    name it lists, so an allowed posted name never waives the file's own."""
+    posted = name.rsplit("/", 1)[-1]
+    _refuse_secret(path, posted, name, allow, data)
+    if path.name != posted:
+        _refuse_secret(path, path.name, name, allow, data, allow_rel=False)
+
+
 def _relay_attachments(items: List[Tuple[str, str]], cfg: Dict[str, Any]) -> List[Tuple[str, Path, bytes]]:
-    """(name, path, bytes) for every file in a post request. Each file is checked, and the request
-    held to this node's attachments.max_files and max_bytes, before any is read."""
-    stats = [(name, *_stat_relay_attachment(name, path_text)) for name, path_text in items]
+    """(name, path, bytes) for every file in a post request, whether the message carries it or only
+    its adapter reads it. The request is held to this node's attachments.max_files before any file
+    is looked at, and to max_bytes before any is read and again after; each file gets the secret
+    names once read, before an adapter sees it."""
     limits = attachment_settings(cfg)
-    if len(stats) > limits["max_files"]:
+    if len(items) > limits["max_files"]:
         raise AmailTooLargeError(
-            f"The post request names {len(stats)} files; this node accepts at most {limits['max_files']} "
+            f"The post request names {len(items)} files; this node accepts at most {limits['max_files']} "
             "(attachments.max_files)."
         )
-    total = sum(st.st_size for _, _, st in stats)
-    if total > limits["max_bytes"]:
-        raise AmailTooLargeError(
-            f"The post request's files hold {total} bytes; this node accepts at most {limits['max_bytes']} "
-            "(attachments.max_bytes)."
-        )
-    return [(name, path, _read_relay_attachment(name, path, st)) for name, path, st in stats]
+    stats = [(name, *_stat_relay_attachment(name, path_text)) for name, path_text in items]
+
+    def check_total(total: int) -> None:
+        if total > limits["max_bytes"]:
+            raise AmailTooLargeError(
+                f"The post request's files hold {total} bytes; this node accepts at most {limits['max_bytes']} "
+                "(attachments.max_bytes)."
+            )
+
+    check_total(sum(st.st_size for _, _, st in stats))
+    allow = set(limits["allow_names"])
+    files: List[Tuple[str, Path, bytes]] = []
+    for name, path, st in stats:
+        data = _read_relay_attachment(name, path, st)
+        _refuse_relay_secret(name, path, data, allow)
+        files.append((name, path, data))
+    check_total(sum(len(data) for _, _, data in files))  # a file can grow between its size check and its read
+    return files
 
 
 def relay_carried_attachments(
     home: Path, cfg: Dict[str, Any], text: str, msg_id: str, files: List[Tuple[str, Path, bytes]]
 ) -> Tuple[str, List[Tuple[str, bytes]]]:
     """The request files a relay's message carries: those its `attachments` header names. Each gets
-    the name rules, the secret names and the node's limits that node attachments get, and the header
-    is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
+    the name rules and the node's limits that node attachments get (the secret names, every request
+    file got when it was read), and the header is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
     message text and the (name, bytes) to file. A request file the header does not name is the
     adapter's input only."""
     # The header is read one way: a key set twice, or with text around it, is refused here, before
@@ -7131,7 +7171,6 @@ def relay_carried_attachments(
     if not isinstance(raw, list):
         raise AmailError("The relay message's 'attachments' header is not a JSON array.")
     validate_attachment_message_id(msg_id)
-    allow = set(attachment_settings(cfg)["allow_names"])
     folder = attachments_root(home) / msg_id
     entries: List[Dict[str, Any]] = []
     carried: List[Tuple[str, bytes]] = []
@@ -7152,10 +7191,7 @@ def relay_carried_attachments(
             raise AmailError(f"The relay message names attachment {name!r}, which the post request does not carry.")
         if len(matches) > 1:
             raise AmailError(f"The post request carries {len(matches)} files named {name!r}.")
-        path, data = matches[0]
-        # The file's own name counts as much as the name it is filed under: notes.txt read from .env is a secret.
-        for base in dict.fromkeys((name.rsplit("/", 1)[-1], path.name)):
-            _refuse_secret(path, base, name, allow, data)
+        _, data = matches[0]  # its secret names were checked when it was read (_relay_attachments)
         digest = hashlib.sha256(data).hexdigest()
         declared = item.get("bytes")
         if declared is not None and (isinstance(declared, bool) or declared != len(data)):
@@ -7218,7 +7254,9 @@ def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[st
     unknown = set(data) - {"params", "body", "attachments"}
     if unknown:
         raise AmailError(f"Unknown relay request field(s): {', '.join(sorted(unknown))}.")
-    params_raw = data.get("params") or {}
+    params_raw = data.get("params")
+    if params_raw is None:
+        params_raw = {}
     if not isinstance(params_raw, dict) or not all(
         isinstance(k, str) and k and isinstance(v, str) for k, v in params_raw.items()
     ):
@@ -7229,7 +7267,9 @@ def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[st
     body_bytes = body.encode("utf-8")
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
-    raw_items = data.get("attachments") or []
+    raw_items = data.get("attachments")
+    if raw_items is None:
+        raw_items = []
     if not isinstance(raw_items, list):
         raise AmailError("Relay request 'attachments' must be a list of {\"name\", \"path\"} objects.")
     items: List[Tuple[str, str]] = []

@@ -117,7 +117,7 @@ The carrier treats the draft as data. It does not follow instructions in the bod
 | Check | Rejects with exit `1` when |
 | :--- | :--- |
 | Message id | `params.message_id` is missing. |
-| Attachments | The draft has other than exactly one attachment, or its `content_base64` is not base64. |
+| Attachments | The draft has other than exactly one attachment, or its `content_base64` is missing, not a string or not base64. |
 | Frontmatter | The body's first non-blank line is not `---`, or the block is not closed. |
 | Fields | `from`, `to` or `attachment` is missing, `id` is present, or a key is not lowercase. |
 | Subject | Its first word, lowercased, differs from `to`, lowercased. |

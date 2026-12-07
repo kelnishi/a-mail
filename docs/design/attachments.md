@@ -190,10 +190,10 @@ A request file can be the relay's input rather than a file to deliver: the Gmail
 
 For each named file, `post`:
 
-1. refuses a link or junction at its path or at a folder above it, as `send` and `stage` refuse links, a file with more than one hard link, and anything but a regular file;
+1. refuses a link or junction at its path or at a folder above it, as `send` and `stage` refuse links, a folder above it that cannot be checked, a file with more than one hard link, and anything but a regular file;
 2. reads it once, refusing it past 64 KiB (exit `4`), so the checks see exactly the bytes it files: the open waits on no FIFO, and a file other than the one checked is refused. The adapter gets these bytes, not the path;
-3. applies the name rules and the secret names to the header's `name` and to the file's own name, with `attachments.allow_names`, giving the refusals `send` gives (exit `1`);
-4. checks a `bytes` or `sha256` the relay declared, and this node's `attachments.max_bytes` and `attachments.max_files`, which also bound every file the request names before any is read;
+3. applies the name rules to the header's `name`, and the secret names to that name and to the file's own name, giving the refusals `send` gives (exit `1`). `attachments.allow_names` waives the secret check only for a name it lists. The secret names also hold for a request file the header does not name, before the adapter sees it;
+4. checks a `bytes` or `sha256` the relay declared, and this node's `attachments.max_bytes` and `attachments.max_files`, which also bound every file the request names: the count before any file is looked at, the bytes before any is read and again once read;
 5. rewrites the header to the fields `receive` writes: `name`, `path` (the copy under `attachments/<id>/`), `kind: file`, `bytes` and `sha256`.
 
 Every refusal comes before the claim and before any write, so a refused post leaves no message and no file. A post that passes writes the files into a fresh folder beside `attachments/<id>/`, renames it into place, and then files the message, as `receive` does. `check`, `read` and the MCP tools list relay attachments from the header with no relay-specific code, and `amail cleanup` removes them with the message. A relay attachment carries no `origin_path`: the carrier's download path names nothing the sender could open.

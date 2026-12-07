@@ -794,7 +794,8 @@ class TestRelayAttachments(AttachmentTestBase):
         text = "---\r\nid: x\r\nattachments: []\r\n---\r\n"
         self.assertEqual(core.replace_frontmatter_value(text, "attachments", "[1]"), "---\r\nid: x\r\nattachments: [1]\r\n---\r\n")
         for bad in ("---\nattachments: []\nattachments: []\n---\n", "---\n attachments: []\n---\n",
-                    "---\nattachments : []\n---\n", "---\nid: x\n---\n", "no frontmatter\n"):
+                    "---\nattachments : []\n---\n", "---\nid: x\n---\n", "no frontmatter\n",
+                    "---\nattachments: []\nno closing line\n"):
             with self.assertRaises(core.AmailError, msg=bad):
                 core.replace_frontmatter_value(bad, "attachments", "[]")
 
@@ -956,6 +957,110 @@ class TestRelayAttachments(AttachmentTestBase):
             with self.assertRaises(core.AmailError) as caught:
                 self.mcp_post({"via": "partner", "body": self.message(), "attachments": attachments})
             self.assertTrue(str(caught.exception).startswith("rejected:"), str(caught.exception))
+        # A falsy value of the wrong type is refused as any other wrong type is, not read as empty.
+        for n, (field, value, says) in enumerate((
+            ("attachments", False, "must be a list"), ("attachments", "", "must be a list"),
+            ("attachments", {}, "must be a list"), ("attachments", 0, "must be a list"),
+            ("params", False, "must map names to strings"), ("params", [], "must map names to strings"),
+            ("params", "", "must map names to strings"),
+        )):
+            req = self.tmp / f"falsy-{n}.json"
+            req.write_text(json.dumps({"body": self.message(), field: value}), encoding="utf-8")
+            err = self.amail(self.box, "post", "--via", "partner", "--request", str(req), expect=1).stderr.decode("utf-8")
+            self.assertIn(says, err, f"{field}={value!r}")
+        self.assert_nothing_filed()
+
+    def test_allow_names_waives_only_the_name_it_lists(self) -> None:
+        # An allowed name posted from a secret file: the file's own name is still checked.
+        self.amail(self.box, "config", "set", "attachments.allow_names", '[".env.test"]')
+        for i, secret in enumerate(("id_rsa", ".env", ".netrc", "server.key")):
+            path = self.write(f"allow{i}/{secret}", b"secret\n")
+            self.refused(self.message([{"name": ".env.test"}]), [(".env.test", path)], 1, "Refusing to attach .env.test")
+            self.refused(self.message(), [(".env.test", path)], 1, "Refusing to attach .env.test")
+        # The allowed name itself passes, and so does a secret file whose own name the owner lists.
+        allowed = self.write("allowed/.env.test", b"TEST=1\n")
+        self.js(self.post(self.message([{"name": ".env.test"}]), [(".env.test", allowed)]))
+        self.amail(self.box, "config", "set", "attachments.allow_names", '["id_rsa"]')
+        key = self.write("allowed/id_rsa", b"key\n")
+        self.js(self.post(self.message([{"name": "notes.txt"}], msg_id="rel-2"), [("notes.txt", key)]))
+
+    def test_adapter_input_gets_the_secret_names(self) -> None:
+        # A request file the header does not name still reaches an adapter, so its names are checked too.
+        env = self.write("ai/.env", b"TOKEN=1\n")
+        self.refused(self.message(), [("brief.md", env)], 1, "Refusing to attach brief.md")
+        notes = self.write("ai/notes.md", b"notes\n")
+        self.refused(self.message(), [(".git-credentials", notes)], 1, "Refusing to attach .git-credentials")
+
+    def test_ids_ending_in_a_dot_or_holding_two_dots_are_refused_without_attachments(self) -> None:
+        # The id names the claim file, which Windows would create without the trailing dot.
+        for raw_id in ("rel-1.", "a..b"):
+            self.refused(self.message(msg_id=raw_id), [], 1, "nvalid")
+        with self.assertRaises(core.AmailError):
+            core.validate_attachment_message_id("a..b")
+
+    def test_a_folder_that_cannot_be_checked_refuses_the_file(self) -> None:
+        target = self.write("deep/sub/a.txt", b"a\n")
+        real_lstat = os.lstat
+
+        def failing(at: Path, exc: OSError) -> Any:
+            def fake_lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                if os.fspath(p) == str(at):
+                    raise exc
+                return real_lstat(p, *args, **kwargs)
+            return mock.patch.object(core.os, "lstat", fake_lstat)
+
+        with failing(self.src / "deep", PermissionError(13, "Permission denied")):
+            with self.assertRaises(core.AmailTemporaryError) as caught:
+                self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", target)])
+        self.assertIn(str(self.src / "deep"), str(caught.exception))
+        with failing(self.src / "deep", FileNotFoundError(2, "No such file or directory")):
+            with self.assertRaises(core.AmailError) as caught:
+                self.post_in_process(self.message(), [("a.txt", target)])
+        self.assertNotIsInstance(caught.exception, core.AmailTemporaryError)
+        self.assert_nothing_filed()
+        # A drive or UNC root is the one folder that may fail its check.
+        anchor = Path(target.anchor)
+        with failing(anchor, PermissionError(13, "Permission denied")):
+            self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", target)])
+        self.assertEqual((self.box / "attachments" / "rel-1" / "a.txt").read_bytes(), b"a\n")
+
+    def _with_lstat_fields(self, path: Path, **fields: int) -> Any:
+        """Patch lstat to report path with some fields changed, as a file changed after its check."""
+        real_lstat = os.lstat
+        index = {"st_ino": 1, "st_size": 6}
+
+        def fake_lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            st = real_lstat(p, *args, **kwargs)
+            if os.fspath(p) != str(path):
+                return st
+            values = list(st[:10])
+            for key, value in fields.items():
+                values[index[key]] = value
+            return os.stat_result(values)
+
+        return mock.patch.object(core.os, "lstat", fake_lstat)
+
+    def test_request_limits_hold_before_the_stat_and_after_the_read(self) -> None:
+        # max_files is checked before any file is looked at, so a missing file in a long list is not reached.
+        self.amail(self.box, "config", "set", "attachments.max_files", "2")
+        three = [(f"f{i}.txt", self.write(f"lim/f{i}.txt", b"x")) for i in range(2)] + [("gone.txt", self.src / "gone.txt")]
+        self.refused(self.message(), three, 4, "attachments.max_files")
+        # A file that grew past max_bytes after its size was checked is refused once read.
+        self.amail(self.box, "config", "set", "attachments.max_files", "10")
+        self.amail(self.box, "config", "set", "attachments.max_bytes", "10")
+        grown = self.write("lim/grown.txt", b"x" * 11)
+        with self._with_lstat_fields(grown, st_size=5):
+            with self.assertRaises(core.AmailTooLargeError) as caught:
+                self.post_in_process(self.message(), [("grown.txt", grown)])
+        self.assertIn("attachments.max_bytes", str(caught.exception))
+        self.assert_nothing_filed()
+
+    def test_a_file_id_on_one_side_only_is_a_different_file(self) -> None:
+        checked = self.write("ino/a.txt", b"a\n")
+        with self._with_lstat_fields(checked, st_ino=0):
+            with self.assertRaises(core.AmailError) as caught:
+                self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", checked)])
+        self.assertIn("replaced while it was read", str(caught.exception))
         self.assert_nothing_filed()
 
     def test_declared_sizes_folder_case_and_request_limits(self) -> None:

@@ -2990,6 +2990,35 @@ print(json.dumps(answer))
         res = self.post_relay("claude Again", body, b"again\n", expect_ok=False)
         self.assertNotEqual(res.returncode, 0)
 
+    def test_gmail_adapter_needs_the_attachment_bytes(self) -> None:
+        """An entry without a content_base64 string is rejected, not read as an empty body."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "gmail_relay_adapter", str(AMAIL_BIN.parent.parent / "relays" / "gmail" / "adapter.py")
+        )
+        assert spec is not None and spec.loader is not None
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        body = "---\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\n"
+        params = {"subject": "claude Hi", "message_id": "msg-1"}
+        for entry in (
+            {"name": "brief.md", "path": "/tmp/brief.md"},
+            {"name": "brief.md", "content_base64": None},
+            {"name": "brief.md", "content_base64": 123},
+            ["brief.md"],
+            "brief.md",
+        ):
+            with self.assertRaises(adapter.Reject, msg=repr(entry)):
+                adapter.build_message({"params": params, "body": body, "attachments": [entry]})
+        with self.assertRaises(adapter.Reject):
+            adapter.build_message({"params": params, "body": body, "attachments": {"name": "brief.md"}})
+        # An explicit empty string is an empty attachment.
+        message = adapter.build_message(
+            {"params": params, "body": body, "attachments": [{"name": "brief.md", "content_base64": ""}]}
+        )
+        self.assertTrue(message.endswith(b"---\n"))
+
     def test_relay_modules(self) -> None:
         """Relays are modules: a manifest, an optional external adapter, and rules the core enforces."""
         self.run_amail("init")

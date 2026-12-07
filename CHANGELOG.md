@@ -21,6 +21,13 @@ All notable changes to **a-mail** are documented in this file.
 - A NUL byte in a request path, and a request `attachments` that is not a list, ended `post` with a traceback; both are refused (`rejected:` from MCP `amail_post`).
 - `bytes: true` in a relay header matched a 1-byte file and `bytes: false` an empty one; both are refused. Two folders that differ only in case (`Dir/a.txt`, `dir/b.txt`) passed the name rules; they are refused, as two such names are.
 - `post` read every request file before it checked this node's `attachments.max_files` and `attachments.max_bytes`. Every file the request names counts against them, checked from its size before any is read.
+- With `attachments.allow_names` set to `[".env.test"]`, a request file posted as `.env.test` from a file named `id_rsa` (or `.env`, `.netrc`, `server.key`) was filed: an allowed posted name waived the check on the file's own name too. Each listed name waives only its own check.
+- A request file the message's header does not name, which only the adapter reads, skipped the secret names, so `brief.md` read from `.env` reached the adapter and the filed body. Every request file gets them once read, before the adapter runs.
+- A folder above a request file that could not be checked ended the check for links, so a junction below it was followed (Windows opens a file below a folder it cannot stat). The file is refused as its own failed check refuses it: a missing folder is `rejected:` (exit `1`), any other error `retry:` (exit `3`). Only a drive or UNC root is passed over.
+- A relay message id ending in a dot (`rel-1.`) passed without attachments, though Windows creates its claim file without the dot, as `rel-1`'s; it is refused, as an id holding `..` is before its claim. An attachment message id holding `..` is refused too.
+- The Gmail Relay adapter read an entry without a `content_base64` string as an empty attachment, and failed with a traceback on an entry that is not an object; both are rejected.
+- `attachments.max_files` was checked after every request file was looked at, so a long list walked every path first; it is checked first. A file that grew past `attachments.max_bytes` after its size check was read and passed when the message did not carry it; the bytes read are checked too.
+- A request `attachments` or `params` of `false`, `0` or `""` was read as empty; it is refused as a wrong type. A file whose check reported no file id while its open reported one was not compared; it is refused as another file.
 
 ## [0.16.4] - 2026-12-07
 
