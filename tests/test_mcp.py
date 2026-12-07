@@ -1389,16 +1389,16 @@ sys.exit(1)
         # amail_list and amail_read show a session its own scope plus unscoped mail, as amail_check does.
         ids: Dict[str, str] = {}
         for name, sender, to in (
-            ("t-popui", "codex", "claude/popui"),
-            ("t-wacs", "codex", "claude/wacs"),
+            ("t-web", "codex", "claude/web"),
+            ("t-api", "codex", "claude/api"),
             ("t-bare", "codex", "claude"),
-            ("o-popui", "cli.claude/popui", "codex@remote"),
-            ("o-wacs", "cli.claude/wacs", "codex@remote"),
+            ("o-web", "cli.claude/web", "codex@remote"),
+            ("o-api", "cli.claude/api", "codex@remote"),
         ):
             ids[name] = self.call_tool(
                 "amail_send", {"from": sender, "to": to, "subject": name, "thread_name": name, "body": "b"}
             )["id"]
-        env = dict(self.env, AMAIL_AGENT="cli.claude/popui", AMAIL_NO_PROC_DETECT="1")
+        env = dict(self.env, AMAIL_AGENT="cli.claude/web", AMAIL_NO_PROC_DETECT="1")
         proc = subprocess.Popen(
             [sys.executable, str(AMAIL_BIN), "mcp"],
             stdin=subprocess.PIPE,
@@ -1425,26 +1425,26 @@ sys.exit(1)
                 self.assertFalse(result.get("isError"), result)
                 return {m["subject"] for m in json.loads(result["content"][0]["text"])["messages"]}
 
-            self.assertEqual(subjects({}), {"t-popui", "t-bare"})
-            self.assertEqual(subjects({"all": True}), {"t-popui", "t-wacs", "t-bare"})
-            self.assertEqual(subjects({"agent": "claude/wacs"}), {"t-wacs", "t-bare"})
-            self.assertEqual(subjects({"agent": "claude"}), {"t-popui", "t-wacs", "t-bare"})
-            self.assertEqual(subjects({"state": "outbox"}), {"o-popui"})
-            self.assertEqual(subjects({"state": "outbox", "all": True}), {"o-popui", "o-wacs"})
+            self.assertEqual(subjects({}), {"t-web", "t-bare"})
+            self.assertEqual(subjects({"all": True}), {"t-web", "t-api", "t-bare"})
+            self.assertEqual(subjects({"agent": "claude/api"}), {"t-api", "t-bare"})
+            self.assertEqual(subjects({"agent": "claude"}), {"t-web", "t-api", "t-bare"})
+            self.assertEqual(subjects({"state": "outbox"}), {"o-web"})
+            self.assertEqual(subjects({"state": "outbox", "all": True}), {"o-web", "o-api"})
             listed = json.loads(call("amail_list", {})["content"][0]["text"])
-            self.assertEqual(listed["agent"], "cli.claude/popui")
-            both = call("amail_list", {"agent": "claude/wacs", "all": True})
+            self.assertEqual(listed["agent"], "cli.claude/web")
+            both = call("amail_list", {"agent": "claude/api", "all": True})
             self.assertTrue(both.get("isError"), both)
 
-            refused = call("amail_read", {"id": ids["t-wacs"]})
+            refused = call("amail_read", {"id": ids["t-api"]})
             self.assertTrue(refused.get("isError"), refused)
             self.assertIn("all: true", refused["content"][0]["text"])
-            self.assertTrue(call("amail_read", {"id": "o-wacs"}).get("isError"))
-            for opt_in in ({"all": True}, {"agent": "claude/wacs"}):
-                opened = call("amail_read", dict({"id": ids["t-wacs"]}, **opt_in))
+            self.assertTrue(call("amail_read", {"id": "o-api"}).get("isError"))
+            for opt_in in ({"all": True}, {"agent": "claude/api"}):
+                opened = call("amail_read", dict({"id": ids["t-api"]}, **opt_in))
                 self.assertFalse(opened.get("isError"), opened)
-                self.assertEqual(json.loads(opened["content"][0]["text"])["frontmatter"]["to"], "claude/wacs")
-            for own in ("t-popui", "t-bare", "o-popui"):
+                self.assertEqual(json.loads(opened["content"][0]["text"])["frontmatter"]["to"], "claude/api")
+            for own in ("t-web", "t-bare", "o-web"):
                 got = call("amail_read", {"id": ids[own]})
                 self.assertFalse(got.get("isError"), got)
                 self.assertEqual(json.loads(got["content"][0]["text"])["frontmatter"]["subject"], own)
@@ -1454,6 +1454,120 @@ sys.exit(1)
             proc.wait(timeout=10)
             if proc.stdout:
                 proc.stdout.close()
+
+    def _server(self, env: Dict[str, str]):
+        """An `amail mcp` server with env; returns call(name, arguments) -> the tool result."""
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+
+        def stop() -> None:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+            if proc.stdout:
+                proc.stdout.close()
+
+        self.addCleanup(stop)
+        counter = [0]
+
+        def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+            assert proc.stdin is not None and proc.stdout is not None
+            counter[0] += 1
+            req = {"jsonrpc": "2.0", "id": counter[0], "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}}
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())["result"]
+
+        return call
+
+    def _subjects(self, call: Any, arguments: Dict[str, Any]) -> set:
+        result = call("amail_list", arguments)
+        self.assertFalse(result.get("isError"), result)
+        return {m["subject"] for m in json.loads(result["content"][0]["text"])["messages"]}
+
+    def _send(self, sender: str, to: str, name: str, *extra: str) -> Dict[str, Any]:
+        out = subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "send", "--from", sender, "--to", to, "--subject", name,
+             "--thread-name", name, "--body", "b", "--json", *extra],
+            env=self.env, check=True, capture_output=True, text=True, encoding="utf-8",
+        )
+        return json.loads(out.stdout)
+
+    def test_list_and_read_keep_to_this_node_this_ui_and_a_given_scope(self) -> None:
+        self.env["AMAIL_NODE"] = "mac"
+        away = self._send("cli.codex/api", "claude@gpu-box", "away", "--broadcast")
+        self.assertEqual(away["from"], "cli.codex/api@mac")
+        web = self._send("codex", "claude/web", "t-web")
+        api = self._send("codex", "claude/api", "t-api")
+        self._send("codex", "t3.claude/web", "t3-only")
+        subprocess.run([sys.executable, str(AMAIL_BIN), "move", api["id"], "processing"], env=self.env, check=True,
+                       capture_output=True)
+        subprocess.run([sys.executable, str(AMAIL_BIN), "move", web["id"], "archive", "--status", "completed"],
+                       env=self.env, check=True, capture_output=True)
+        call = self._server(dict(self.env, AMAIL_AGENT="cli.claude/web", AMAIL_NO_PROC_DETECT="1"))
+
+        # Mail to another node is not this node's claude's, in any state or on read.
+        self.assertEqual(self._subjects(call, {"state": "outbox"}), set())
+        self.assertEqual(self._subjects(call, {"state": "all"}), {"t-web"})
+        self.assertTrue(call("amail_read", {"id": away["id"]}).get("isError"))
+        self.assertEqual(self._subjects(call, {"state": "all", "agent": "claude@gpu-box"}), {"away"})
+        # processing and archive keep to the caller's scope; a bare /<scope>, spaces and all, names another.
+        self.assertEqual(self._subjects(call, {"state": "processing"}), set())
+        self.assertEqual(self._subjects(call, {"state": "archive"}), {"t-web"})
+        for given in ("/api", " /api"):
+            self.assertEqual(self._subjects(call, {"state": "processing", "agent": given}), {"t-api"}, given)
+            opened = call("amail_read", {"id": api["id"], "agent": given})
+            self.assertFalse(opened.get("isError"), opened)
+        conflict = call("amail_read", {"id": api["id"], "agent": "claude/api", "all": True})
+        self.assertTrue(conflict.get("isError"))
+        # The listed agent is the normalized address.
+        listed = json.loads(call("amail_list", {"agent": "CLAUDE/API"})["content"][0]["text"])
+        self.assertEqual(listed["agent"], "claude/api")
+        # Another UI's mail is hidden, and with receive_unqualified_ui false, UI-unqualified mail too.
+        self.assertTrue(call("amail_read", {"id": "t3-only"}).get("isError"))
+        self.assertEqual(self._subjects(call, {"state": "archive", "agent": "t3.claude/web"}), {"t-web"})
+        subprocess.run([sys.executable, str(AMAIL_BIN), "config", "set", "routing.receive_unqualified_ui", "false"],
+                       env=self.env, check=True, capture_output=True)
+        self.assertEqual(self._subjects(call, {"state": "archive"}), set())
+        self.assertTrue(call("amail_read", {"id": web["id"]}).get("isError"))
+
+    def test_list_and_read_derive_the_caller_from_cwd_and_refuse_without_one(self) -> None:
+        self._send("codex", "claude/api", "t-api")
+        self._send("codex", "claude/web", "t-web")
+        repo = (Path(self._tmpdir.name) / "api").resolve()
+        (repo / ".git").mkdir(parents=True)
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})
+        self.assertEqual(
+            {m["subject"] for m in self.call_tool("amail_list", {"cwd": str(repo)})["messages"]}, {"t-api"}
+        )
+        self.assertEqual(self.call_tool("amail_read", {"id": "t-api", "cwd": str(repo)})["frontmatter"]["to"], "claude/api")
+        refused = self.rpc("tools/call", {"name": "amail_read", "arguments": {"id": "t-web", "cwd": str(repo)}})
+        self.assertTrue(refused["result"].get("isError"))
+
+        prefixes = (
+            "AMAIL_", "T3CODE_", "T3_CODE_", "CONDUCTOR_", "CURSOR_", "WINDSURF_", "CODEIUM_", "OPENCODE",
+            "ANTIGRAVITY_", "AGY_", "CLAUDE", "CODEX_", "GEMINI_CLI",
+        )
+        env = {k: v for k, v in self.env.items() if not k.startswith(prefixes)}
+        env.update(AMAIL_HOME=str(self.home), AMAIL_NO_PROC_DETECT="1")
+        call = self._server(env)
+        for name, arguments in (("amail_list", {}), ("amail_list", {"state": "archive"}), ("amail_read", {"id": "t-api"})):
+            result = call(name, arguments)
+            self.assertTrue(result.get("isError"), (name, result))
+            self.assertIn("all=true", result["content"][0]["text"], name)
+        # The identifier is checked before the caller, as the CLI does.
+        bad = call("amail_read", {"id": "../../etc/passwd"})
+        self.assertTrue(bad.get("isError"))
+        self.assertIn("Invalid message identifier", bad["content"][0]["text"])
+        self.assertEqual(self._subjects(call, {"all": True}), {"t-api", "t-web"})
 
 
 if __name__ == "__main__":

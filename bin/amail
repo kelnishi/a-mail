@@ -745,6 +745,21 @@ def address_scope(address: Any) -> Optional[str]:
     return None
 
 
+def address_node(address: Any) -> Optional[str]:
+    text = str(address or "").strip().lower()
+    if "@" in text:
+        return text.split("@", 1)[1].strip() or None
+    return None
+
+
+def node_matches(address: Any, target_node: Optional[str], local_node: Optional[str]) -> bool:
+    """An address without '@<node>' is on local_node. With local_node None the node is not checked,
+    which is `check`'s rule: an inbox holds only this node's mail."""
+    if local_node is None:
+        return True
+    return (address_node(address) or local_node) == (target_node or local_node)
+
+
 def matches_address_filter(
     address: Any,
     target_harness: str,
@@ -753,10 +768,16 @@ def matches_address_filter(
     target_ui: Optional[str] = None,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    target_node: Optional[str] = None,
+    local_node: Optional[str] = None,
 ) -> bool:
-    """Match an address against [<ui>.]<harness>[.<model>][/<scope>] using scope-like semantics."""
+    """Match an address against [<ui>.]<harness>[.<model>][/<scope>][@<node>] using scope-like semantics.
+
+    With local_node given, an address on another node matches only a target naming that node."""
     msg_harness, msg_ui, msg_model = resolve_agent_routing(address, registered_agents=registered_agents)
     if msg_harness != target_harness:
+        return False
+    if not node_matches(address, target_node, local_node):
         return False
     if target_ui:
         if msg_ui is None:
@@ -781,8 +802,13 @@ def matches_inbox_filter(
     target_ui: Optional[str] = None,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    target_node: Optional[str] = None,
+    local_node: Optional[str] = None,
 ) -> bool:
-    """When checking '[<ui>.]<harness>[/<scope>]', match UI (optionally including bare harness), model, and scope."""
+    """When checking '[<ui>.]<harness>[/<scope>]', match UI (optionally including bare harness), model, and scope;
+    with local_node given, the node as matches_address_filter does."""
+    if not node_matches(meta.get("to"), target_node, local_node):
+        return False
     _, msg_ui, msg_model = resolve_agent_routing(meta.get("to"), registered_agents=registered_agents)
     if target_ui:
         if msg_ui is None:
@@ -805,12 +831,28 @@ def message_is_for_address(
     address: str,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    local_node: Optional[str] = None,
+    in_inbox: bool = False,
 ) -> bool:
     """True when a message's `to` or `from` matches address under `check`'s rule: the address's own
     scope or unscoped mail, and its own UI or (when routing allows) UI-unqualified mail. A bare
-    harness address matches every scope of that harness."""
-    agent, scope, _ = parse_address(str(address), field="agent")
+    harness address matches every scope of that harness.
+
+    With local_node given, an address on another node is not the caller's unless address names that
+    node. With in_inbox, only `to` counts, as `check` reads an inbox (the caller reads inbox/<harness>/)."""
+    agent, scope, node = parse_address(str(address), field="agent")
     harness, ui, model = resolve_agent_routing(agent, registered_agents=registered_agents)
+    if in_inbox:
+        return matches_inbox_filter(
+            meta,
+            scope,
+            target_model=model,
+            target_ui=ui,
+            registered_agents=registered_agents,
+            include_unqualified_ui=include_unqualified_ui,
+            target_node=node,
+            local_node=local_node,
+        )
     return any(
         matches_address_filter(
             meta.get(field),
@@ -820,6 +862,8 @@ def message_is_for_address(
             target_ui=ui,
             registered_agents=registered_agents,
             include_unqualified_ui=include_unqualified_ui,
+            target_node=node,
+            local_node=local_node,
         )
         for field in ("to", "from")
     )
@@ -830,8 +874,8 @@ def caller_view_address(home: Path, agent_raw: Optional[str], command: str) -> s
 
     With neither they refuse, because falling back to every message would show a session the mail
     of every other session."""
-    if agent_raw:
-        text = str(agent_raw)
+    text = str(agent_raw or "").strip()
+    if text:
         if text.startswith("/"):
             return str(expand_bare_scope(text, _self_address(home)) or text)
         return text
@@ -2046,11 +2090,43 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def list_view_filter(
+    cfg: Dict[str, Any], address: str
+) -> Tuple[str, str, Callable[[str, Dict[str, Any]], bool]]:
+    """`list`'s view of address: the harness whose inbox it reads, the address as listed, and its row rule.
+
+    A row in an inbox is the caller's when its `to` passes `check`'s inbox rule; a row in any other state
+    when its `to` or `from` is the caller's. An address on another node is the caller's only when the
+    caller's address names that node, so a session never lists mail between other machines."""
+    registered = set((cfg.get("agents") or {}).keys())
+    include_unqualified_ui = load_routing_config(cfg)["receive_unqualified_ui"]
+    local_node = get_local_node(cfg)
+    agent, scope, node = parse_address(address, field="agent")
+    harness, _, _ = resolve_agent_routing(agent, registered_agents=registered)
+
+    def visible(state_label: str, meta: Dict[str, Any]) -> bool:
+        return message_is_for_address(
+            meta,
+            address,
+            registered_agents=registered,
+            include_unqualified_ui=include_unqualified_ui,
+            local_node=local_node,
+            in_inbox=state_label.split("/", 1)[0] == "inbox",
+        )
+
+    return harness, format_address(agent, scope, node), visible
+
+
 def _view_agent_arg(args: argparse.Namespace) -> Optional[str]:
     """The address given to `list` or `read`, positionally or as --agent, checked against --all."""
     positional = getattr(args, "agent", None)
     flagged = getattr(args, "agent_opt", None)
-    if positional and flagged and str(positional) != str(flagged):
+    for value, label in ((positional, "The address"), (flagged, "--agent")):
+        if value is not None and not str(value).strip():
+            raise AmailError(f"{label} is empty; pass an address such as claude/my-repo, or leave it out.")
+    positional = str(positional).strip() if positional is not None else None
+    flagged = str(flagged).strip() if flagged is not None else None
+    if positional and flagged and positional != flagged:
         raise AmailError(f"Two addresses given ({positional!r} and --agent {flagged!r}); pass one.")
     given = positional or flagged
     if given and getattr(args, "all", False):
@@ -2067,21 +2143,16 @@ def cmd_list(args: argparse.Namespace) -> int:
         except AmailLeaseError as exc:
             return _lease_refusal(exc, args.json)
     cfg = load_config(home)
-    registered = set((cfg.get("agents") or {}).keys())
-    routing = load_routing_config(cfg)
-    agent: Optional[str] = None
+    state = args.state
     harness: Optional[str] = None
-    ui: Optional[str] = None
-    model: Optional[str] = None
-    scope: Optional[str] = None
+    listed_as: Optional[str] = None
+    visible: Optional[Callable[[str, Dict[str, Any]], bool]] = None
     agent_raw = _view_agent_arg(args)
     # A transport holding the lease carries the whole outbox, and --all is the owner's explicit
     # opt-in; every other list shows the caller's own mail.
-    if agent_raw or not (leased or getattr(args, "all", False)):
+    if agent_raw or not ((leased and state == "outbox") or getattr(args, "all", False)):
         agent_raw = caller_view_address(home, agent_raw, "list")
-        agent, scope, _ = parse_address(agent_raw, field="agent")
-        harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
-    state = args.state
+        harness, listed_as, visible = list_view_filter(cfg, agent_raw)
 
     files = iter_state_files(home, state=state, agent=harness)
     origins = load_origins(home)
@@ -2093,37 +2164,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if state == "inbox" and not matches_inbox_filter(
-            meta,
-            scope,
-            target_model=model,
-            target_ui=ui,
-            registered_agents=registered,
-            include_unqualified_ui=routing["receive_unqualified_ui"],
-        ):
+        if visible is not None and not visible(state_label, meta):
             continue
-        if harness and state != "inbox":
-            # Filter outbox/processing/archive by recipient or sender matching harness (and ui/model/scope if given)
-            to_match = matches_address_filter(
-                meta.get("to"),
-                harness,
-                target_model=model,
-                target_scope=scope,
-                target_ui=ui,
-                registered_agents=registered,
-                include_unqualified_ui=routing["receive_unqualified_ui"],
-            )
-            from_match = matches_address_filter(
-                meta.get("from"),
-                harness,
-                target_model=model,
-                target_scope=scope,
-                target_ui=ui,
-                registered_agents=registered,
-                include_unqualified_ui=routing["receive_unqualified_ui"],
-            )
-            if not (to_match or from_match):
-                continue
         created_dt = parse_created_at(meta, path)
         msg_id = meta.get("id") or path.stem
         target_node: Optional[str] = None
@@ -2171,7 +2213,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
 
     if not rows:
-        target_desc = f"{state} for {format_address(agent, scope)}" if agent else state
+        target_desc = f"{state} for {listed_as}" if listed_as else state
         print(f"No messages in {target_desc}.")
         return 0
 
@@ -2217,12 +2259,17 @@ def find_message_for_caller(
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     include_unqualified_ui = load_routing_config(cfg)["receive_unqualified_ui"]
+    local_node = get_local_node(cfg)
     parse_address(address, field="agent")  # a malformed address is refused before any message is matched
     return find_message(
         home,
         identifier,
         visible=lambda meta: message_is_for_address(
-            meta, address, registered_agents=registered, include_unqualified_ui=include_unqualified_ui
+            meta,
+            address,
+            registered_agents=registered,
+            include_unqualified_ui=include_unqualified_ui,
+            local_node=local_node,
         ),
         hidden_error=read_scope_refusal(identifier, address, opt_in),
     )
@@ -15502,7 +15549,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             _check_read_only_session(refused)
         if args.func is not cmd_monitor:
             # Only `amail monitor` acts as the bus administrator.
-            for attr, label in (("sender", "--from"), ("agent", "agent"), ("minter", "--minter")):
+            for attr, label in (
+                ("sender", "--from"),
+                ("agent", "agent"),
+                ("agent_opt", "--agent"),
+                ("minter", "--minter"),
+            ):
                 refuse_admin_identity(getattr(args, attr, None), label)
             refuse_admin_identity(os.environ.get("AMAIL_AGENT"), "AMAIL_AGENT")
         return args.func(args)

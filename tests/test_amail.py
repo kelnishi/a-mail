@@ -6234,7 +6234,7 @@ emit({"status": "SUCCESS", "response": "too late"})
     # list and read show a session its own mail: its own scope plus unscoped mail, as check does.
 
     def _seed_sessions_mail(self) -> dict:
-        """Mail for two Claude sessions (popui, wacs) and unscoped mail, in the inbox, outbox and archive."""
+        """Mail for two Claude sessions (web, api) and unscoped mail, in the inbox, outbox and archive."""
         self.run_amail("init")
 
         def send(name: str, sender: str, to: str) -> str:
@@ -6244,16 +6244,16 @@ emit({"status": "SUCCESS", "response": "too late"})
             return json.loads(out.stdout)["id"]
 
         ids = {
-            "t-popui": send("t-popui", "codex", "claude/popui"),
-            "t-wacs": send("t-wacs", "codex", "claude/wacs"),
+            "t-web": send("t-web", "codex", "claude/web"),
+            "t-api": send("t-api", "codex", "claude/api"),
             "t-bare": send("t-bare", "codex", "claude"),
-            "o-popui": send("o-popui", "cli.claude/popui", "codex@remote"),
-            "o-wacs": send("o-wacs", "cli.claude/wacs", "codex@remote"),
+            "o-web": send("o-web", "cli.claude/web", "codex@remote"),
+            "o-api": send("o-api", "cli.claude/api", "codex@remote"),
             "o-bare": send("o-bare", "claude", "codex@remote"),
-            "a-popui": send("a-popui", "codex", "claude/popui"),
-            "a-wacs": send("a-wacs", "codex", "claude/wacs"),
+            "a-web": send("a-web", "codex", "claude/web"),
+            "a-api": send("a-api", "codex", "claude/api"),
         }
-        for name in ("a-popui", "a-wacs"):
+        for name in ("a-web", "a-api"):
             self.run_amail("move", ids[name], "archive", "--status", "completed")
         return ids
 
@@ -6273,29 +6273,29 @@ emit({"status": "SUCCESS", "response": "too late"})
 
     def test_list_shows_a_scoped_session_its_own_scope_and_unscoped_mail(self) -> None:
         self._seed_sessions_mail()
-        self.assertEqual(self._listed("cli.claude/popui"), {"t-popui", "t-bare"})
-        self.assertEqual(self._listed("cli.claude/popui", "--all"), {"t-popui", "t-wacs", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/web"), {"t-web", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/web", "--all"), {"t-web", "t-api", "t-bare"})
         # An explicit address lists that address's mail, as check does; a bare harness lists its whole inbox.
-        self.assertEqual(self._listed("cli.claude/popui", "claude/wacs"), {"t-wacs", "t-bare"})
-        self.assertEqual(self._listed("cli.claude/popui", "--agent", "claude/wacs"), {"t-wacs", "t-bare"})
-        self.assertEqual(self._listed("cli.claude/popui", "claude"), {"t-popui", "t-wacs", "t-bare"})
-        both = self._as("cli.claude/popui", "list", "claude/wacs", "--all", expect_ok=False)
+        self.assertEqual(self._listed("cli.claude/web", "claude/api"), {"t-api", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/web", "--agent", "claude/api"), {"t-api", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/web", "claude"), {"t-web", "t-api", "t-bare"})
+        both = self._as("cli.claude/web", "list", "claude/api", "--all", expect_ok=False)
         self.assertEqual(both.returncode, 1)
         self.assertIn("--all", both.stderr)
-        text = self._as("cli.claude/popui", "list").stdout
-        self.assertIn("t-popui", text)
-        self.assertNotIn("t-wacs", text)
+        text = self._as("cli.claude/web", "list").stdout
+        self.assertIn("t-web", text)
+        self.assertNotIn("t-api", text)
 
     def test_list_outside_the_inbox_shows_mail_to_or_from_the_caller(self) -> None:
         self._seed_sessions_mail()
-        self.assertEqual(self._listed("cli.claude/popui", "--state", "outbox"), {"o-popui", "o-bare"})
-        self.assertEqual(self._listed("cli.claude/popui", "--state", "archive"), {"a-popui"})
+        self.assertEqual(self._listed("cli.claude/web", "--state", "outbox"), {"o-web", "o-bare"})
+        self.assertEqual(self._listed("cli.claude/web", "--state", "archive"), {"a-web"})
         self.assertEqual(
-            self._listed("cli.claude/popui", "--state", "all"),
-            {"t-popui", "t-bare", "o-popui", "o-bare", "a-popui"},
+            self._listed("cli.claude/web", "--state", "all"),
+            {"t-web", "t-bare", "o-web", "o-bare", "a-web"},
         )
         self.assertEqual(
-            self._listed("cli.claude/popui", "--state", "outbox", "--all"), {"o-popui", "o-wacs", "o-bare"}
+            self._listed("cli.claude/web", "--state", "outbox", "--all"), {"o-web", "o-api", "o-bare"}
         )
 
     def test_list_with_the_transport_lease_lists_the_whole_outbox(self) -> None:
@@ -6304,36 +6304,36 @@ emit({"status": "SUCCESS", "response": "too late"})
         rows = json.loads(
             self.run_amail("list", "--state", "outbox", "--lease", token, "--json").stdout
         )
-        self.assertEqual({r["subject"] for r in rows}, {"o-popui", "o-wacs", "o-bare"})
+        self.assertEqual({r["subject"] for r in rows}, {"o-web", "o-api", "o-bare"})
         # The same holds for a transport running inside a scoped session's environment.
-        rows = json.loads(self._as("cli.claude/popui", "list", "--state", "outbox", "--lease", token, "--json").stdout)
-        self.assertEqual({r["subject"] for r in rows}, {"o-popui", "o-wacs", "o-bare"})
+        rows = json.loads(self._as("cli.claude/web", "list", "--state", "outbox", "--lease", token, "--json").stdout)
+        self.assertEqual({r["subject"] for r in rows}, {"o-web", "o-api", "o-bare"})
 
     def test_read_opens_only_the_callers_own_mail_without_an_opt_in(self) -> None:
         ids = self._seed_sessions_mail()
-        refused = self._as("cli.claude/popui", "read", ids["t-wacs"], expect_ok=False)
+        refused = self._as("cli.claude/web", "read", ids["t-api"], expect_ok=False)
         self.assertEqual(refused.returncode, 1)
-        self.assertIn("is not to or from cli.claude/popui", refused.stderr)
+        self.assertIn("is not to or from cli.claude/web", refused.stderr)
         self.assertIn("--all", refused.stderr)
         self.assertEqual(refused.stdout, "")
         # By thread_name too, and for another session's sent mail.
-        self.assertEqual(self._as("cli.claude/popui", "read", "t-wacs", expect_ok=False).returncode, 1)
-        self.assertEqual(self._as("cli.claude/popui", "read", ids["o-wacs"], expect_ok=False).returncode, 1)
-        self.assertEqual(self._as("cli.claude/popui", "read", ids["a-wacs"], expect_ok=False).returncode, 1)
+        self.assertEqual(self._as("cli.claude/web", "read", "t-api", expect_ok=False).returncode, 1)
+        self.assertEqual(self._as("cli.claude/web", "read", ids["o-api"], expect_ok=False).returncode, 1)
+        self.assertEqual(self._as("cli.claude/web", "read", ids["a-api"], expect_ok=False).returncode, 1)
 
-        opened = json.loads(self._as("cli.claude/popui", "read", ids["t-wacs"], "--all", "--json").stdout)
-        self.assertEqual(opened["frontmatter"]["to"], "claude/wacs")
-        as_wacs = json.loads(
-            self._as("cli.claude/popui", "read", ids["t-wacs"], "--agent", "claude/wacs", "--json").stdout
+        opened = json.loads(self._as("cli.claude/web", "read", ids["t-api"], "--all", "--json").stdout)
+        self.assertEqual(opened["frontmatter"]["to"], "claude/api")
+        as_api = json.loads(
+            self._as("cli.claude/web", "read", ids["t-api"], "--agent", "claude/api", "--json").stdout
         )
-        self.assertEqual(as_wacs["frontmatter"]["id"], ids["t-wacs"])
+        self.assertEqual(as_api["frontmatter"]["id"], ids["t-api"])
 
-        for own in ("t-popui", "t-bare", "o-popui", "o-bare", "a-popui"):
-            got = json.loads(self._as("cli.claude/popui", "read", ids[own], "--json").stdout)
+        for own in ("t-web", "t-bare", "o-web", "o-bare", "a-web"):
+            got = json.loads(self._as("cli.claude/web", "read", ids[own], "--json").stdout)
             self.assertEqual(got["frontmatter"]["subject"], own)
-        self.assertIn("t-bare", self._as("cli.claude/popui", "read", "t-bare").stdout)
+        self.assertIn("t-bare", self._as("cli.claude/web", "read", "t-bare").stdout)
         # A message that does not exist is still reported as missing.
-        self.assertIn("Message not found", self._as("cli.claude/popui", "read", "nope", expect_ok=False).stderr)
+        self.assertIn("Message not found", self._as("cli.claude/web", "read", "nope", expect_ok=False).stderr)
 
     def test_list_and_read_refuse_when_the_caller_cannot_be_determined(self) -> None:
         ids = self._seed_sessions_mail()
@@ -6348,15 +6348,181 @@ emit({"status": "SUCCESS", "response": "too late"})
                 self.assertEqual(out.stdout, "", args)
             self.assertEqual(
                 {r["subject"] for r in json.loads(self.run_amail("list", "--all", "--json").stdout)},
-                {"t-popui", "t-wacs", "t-bare"},
+                {"t-web", "t-api", "t-bare"},
             )
             self.assertEqual(
-                {r["subject"] for r in json.loads(self.run_amail("list", "--agent", "claude/popui", "--json").stdout)},
-                {"t-popui", "t-bare"},
+                {r["subject"] for r in json.loads(self.run_amail("list", "--agent", "claude/web", "--json").stdout)},
+                {"t-web", "t-bare"},
             )
             self.assertIn("t-bare", self.run_amail("read", ids["t-bare"], "--all").stdout)
+            # A lease covers only the outbox, so any other state still needs a caller.
+            token = json.loads(self.run_amail("transport", "take", "--name", "ssh", "--json").stdout)["token"]
+            for state in ("inbox", "archive"):
+                out = self.run_amail("list", "--state", state, "--lease", token, expect_ok=False)
+                self.assertEqual(out.returncode, 1, state)
+                self.assertIn("--agent", out.stderr, state)
         finally:
             self.env = saved
+
+    def test_list_with_the_lease_keeps_the_caller_scope_outside_the_outbox(self) -> None:
+        self._seed_sessions_mail()
+        token = json.loads(self.run_amail("transport", "take", "--name", "ssh", "--json").stdout)["token"]
+        self.assertEqual(self._listed("cli.claude/web", "--lease", token), {"t-web", "t-bare"})
+        self.assertEqual(self._listed("cli.claude/web", "--state", "archive", "--lease", token), {"a-web"})
+        self.assertEqual(
+            self._listed("cli.claude/web", "--state", "all", "--lease", token),
+            {"t-web", "t-bare", "o-web", "o-bare", "a-web"},
+        )
+
+    def _receive_remote(self, msg_id: str, sender: str, to: str, subject: str) -> None:
+        self.run_amail("receive", "--file", "-", "--via", "gateway:gpu-box", stdin_text=(
+            "---\n"
+            f'id: "{msg_id}"\n'
+            f'from: "{sender}"\n'
+            f'to: "{to}"\n'
+            f'subject: "{subject}"\n'
+            f'thread_name: "{subject}"\n'
+            'created_at: "2026-12-07T10:00:00-08:00"\n'
+            "---\n\nBody.\n"
+        ))
+
+    def test_list_and_read_hide_mail_on_another_node_unless_the_address_names_it(self) -> None:
+        self.env["AMAIL_NODE"] = "mac"
+        self.run_amail("init")
+        sent = json.loads(self._as(
+            "cli.codex/api", "send", "--to", "claude@gpu-box", "--broadcast", "--subject", "away",
+            "--thread-name", "away", "--body", "b", "--json",
+        ).stdout)
+        self._receive_remote("amail_from_gpu_box", "claude@gpu-box", "codex/api@mac", "inbound")
+        self._receive_remote("amail_scoped_gpu_box", "claude/web@gpu-box", "codex/api@mac", "inbound-scoped")
+
+        # Mail to claude@gpu-box, or from a claude session on gpu-box, is not this node's claude's.
+        for state in ("outbox", "all"):
+            self.assertEqual(self._listed("cli.claude/web", "--state", state), set(), state)
+        for ident in (sent["id"], "amail_from_gpu_box", "amail_scoped_gpu_box"):
+            refused = self._as("cli.claude/web", "read", ident, expect_ok=False)
+            self.assertEqual(refused.returncode, 1, ident)
+            self.assertIn("is not to or from cli.claude/web", refused.stderr, ident)
+        # The local sender keeps its outbox mail, and the local recipient its inbound mail.
+        self.assertEqual(self._listed("cli.codex/api", "--state", "outbox"), {"away"})
+        self.assertEqual(self._listed("cli.codex/api"), {"inbound", "inbound-scoped"})
+        for ident in (sent["id"], "amail_from_gpu_box"):
+            got = json.loads(self._as("cli.codex/api", "read", ident, "--json").stdout)
+            self.assertEqual(got["frontmatter"]["id"], ident)
+        self.assertEqual(got["frontmatter"]["to"], "codex/api@mac")
+        # check is unchanged: the recipient on this node sees both.
+        shown = json.loads(self._as("cli.codex/api", "check", "--json").stdout)["shown"]
+        self.assertEqual({e["frontmatter"]["subject"] for e in shown}, {"inbound", "inbound-scoped"})
+        # Once archived, the remote sender's mail stays hidden from local claude sessions.
+        self.run_amail("move", "amail_from_gpu_box", "archive", "--status", "completed")
+        self.assertEqual(self._listed("cli.claude/web", "--state", "archive"), set())
+        self.assertEqual(self._listed("cli.codex/api", "--state", "archive"), {"inbound"})
+        # An address naming the node shows that node's mail; naming this node is the same as naming none.
+        self.assertEqual(self._listed("cli.claude/web", "--agent", "claude@gpu-box", "--state", "all"), {"away", "inbound"})
+        self.assertEqual(
+            self._listed("cli.claude/web", "--agent", "claude/web@gpu-box", "--state", "all"), {"away", "inbound"}
+        )
+        opened = json.loads(self._as("cli.claude/web", "read", sent["id"], "--agent", "claude@gpu-box", "--json").stdout)
+        self.assertEqual(opened["frontmatter"]["to"], "claude@gpu-box")
+        self.assertEqual(self._listed("cli.codex/api", "--agent", "cli.codex/api@mac", "--state", "outbox"), {"away"})
+        self.assertEqual(self._listed("cli.codex/api", "--agent", "cli.codex/api@gpu-box", "--state", "all"), set())
+
+    def test_list_and_read_refuse_the_admin_address_given_as_agent(self) -> None:
+        ids = self._seed_sessions_mail()
+        for args in (("list", "--agent", "admin"), ("list", "admin"), ("read", ids["t-bare"], "--agent", "admin"),
+                     ("list", "--agent", "cli.admin/x")):
+            out = self._as("cli.claude/web", *args, expect_ok=False)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn("bus administrator", out.stderr, args)
+            self.assertEqual(out.stdout, "", args)
+
+    def test_list_state_all_applies_the_inbox_rule_to_inbox_rows(self) -> None:
+        self.run_amail("init")
+        ids = {}
+        for name, sender, to in (
+            ("from-bare", "claude", "claude/api"),
+            ("sent-local", "cli.claude/web", "codex/web"),
+            ("own", "codex", "claude/web"),
+        ):
+            out = self.run_amail(
+                "send", "--from", sender, "--to", to, "--subject", name, "--thread-name", name, "--body", "b", "--json"
+            )
+            ids[name] = json.loads(out.stdout)["id"]
+        # Unscoped mail from bare `claude` to claude/api is api's inbox mail, in --state all as in the inbox.
+        self.assertEqual(self._listed("cli.claude/web"), {"own"})
+        self.assertEqual(self._listed("cli.claude/web", "--state", "all"), {"own"})
+        self.assertIn("from-bare", self._listed("cli.claude/api", "--state", "all"))
+        # --state all is the four states together. Mail the caller sent to another harness's inbox is not
+        # the caller's inbox mail, so it appears once the recipient moves it; read opens it meanwhile.
+        got = json.loads(self._as("cli.claude/web", "read", ids["sent-local"], "--json").stdout)
+        self.assertEqual(got["frontmatter"]["subject"], "sent-local")
+        self.run_amail("move", ids["sent-local"], "processing")
+        self.assertEqual(self._listed("cli.claude/web", "--state", "all"), {"own", "sent-local"})
+
+    def test_list_and_read_cover_the_processing_state(self) -> None:
+        ids = self._seed_sessions_mail()
+        self.run_amail("move", ids["t-web"], "processing")
+        self.run_amail("move", ids["t-api"], "processing")
+        self.assertEqual(self._listed("cli.claude/web", "--state", "processing"), {"t-web"})
+        self.assertEqual(self._listed("cli.claude/api", "--state", "processing"), {"t-api"})
+        got = json.loads(self._as("cli.claude/web", "read", ids["t-web"], "--json").stdout)
+        self.assertEqual(got["state"], "processing")
+        self.assertEqual(self._as("cli.claude/web", "read", ids["t-api"], expect_ok=False).returncode, 1)
+
+    def test_read_resolves_a_thread_name_among_the_callers_own_mail(self) -> None:
+        self.run_amail("init")
+        sent = {}
+        for to in ("claude/web", "claude/api"):
+            out = self.run_amail(
+                "send", "--from", "codex", "--to", to, "--subject", to, "--thread-name", "dup", "--body", "b", "--json"
+            )
+            sent[to] = json.loads(out.stdout)
+        for addr, to in (("cli.claude/web", "claude/web"), ("cli.claude/api", "claude/api")):
+            got = json.loads(self._as(addr, "read", "dup", "--json").stdout)
+            self.assertEqual(got["frontmatter"]["to"], to)
+        ambiguous = self._as("cli.claude/web", "read", "dup", "--all", expect_ok=False)
+        self.assertIn("Ambiguous thread_name", ambiguous.stderr)
+        # By filename and by stem too: the caller's own opens, another session's is refused.
+        own = Path(sent["claude/web"]["path"])
+        other = Path(sent["claude/api"]["path"])
+        for ident in (own.name, own.stem):
+            self.assertEqual(json.loads(self._as("cli.claude/web", "read", ident, "--json").stdout)["path"], str(own))
+        for ident in (other.name, other.stem):
+            self.assertIn("is not to or from", self._as("cli.claude/web", "read", ident, expect_ok=False).stderr)
+
+    def test_list_and_read_keep_ui_isolation(self) -> None:
+        self.run_amail("init")
+        for name, to in (("t3-only", "t3.claude/web"), ("cli-only", "cli.claude/web"), ("any-ui", "claude/web")):
+            self.run_amail("send", "--from", "codex", "--to", to, "--subject", name, "--thread-name", name, "--body", "b")
+        self.assertEqual(self._listed("cli.claude/web"), {"cli-only", "any-ui"})
+        self.assertEqual(self._listed("t3.claude/web"), {"t3-only", "any-ui"})
+        self.assertEqual(self._as("cli.claude/web", "read", "t3-only", expect_ok=False).returncode, 1)
+        self.run_amail("config", "set", "routing.receive_unqualified_ui", "false")
+        self.assertEqual(self._listed("cli.claude/web"), {"cli-only"})
+        self.assertEqual(self._listed("cli.claude/web", "--state", "all"), {"cli-only"})
+        self.assertEqual(self._as("cli.claude/web", "read", "any-ui", expect_ok=False).returncode, 1)
+        self.assertIn("cli-only", self._as("cli.claude/web", "read", "cli-only").stdout)
+
+    def test_list_and_read_take_a_bare_scope_and_refuse_empty_or_conflicting_addresses(self) -> None:
+        ids = self._seed_sessions_mail()
+        # A bare /<scope> names the caller's harness in that scope, with or without surrounding spaces.
+        for given in ("/api", " /api", "/api "):
+            self.assertEqual(self._listed("cli.claude/web", given), {"t-api", "t-bare"}, given)
+            self.assertEqual(self._listed("cli.claude/web", "--agent", given), {"t-api", "t-bare"}, given)
+            opened = json.loads(self._as("cli.claude/web", "read", ids["t-api"], "--agent", given, "--json").stdout)
+            self.assertEqual(opened["frontmatter"]["id"], ids["t-api"])
+        # The same address twice is one address; two different ones are refused.
+        self.assertEqual(self._listed("cli.claude/web", "claude/api", "--agent", "claude/api"), {"t-api", "t-bare"})
+        both = self._as("cli.claude/web", "list", "claude/api", "--agent", "claude/web", expect_ok=False)
+        self.assertEqual(both.returncode, 1)
+        self.assertIn("Two addresses", both.stderr)
+        # An empty address is an error, not a missing one.
+        for args in (("list", "--agent", ""), ("list", "--agent", "", "--all"), ("list", "  "),
+                     ("read", ids["t-bare"], "--agent", ""), ("read", ids["t-bare"], "--agent", " ", "--all")):
+            out = self._as("cli.claude/web", *args, expect_ok=False)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn("is empty", out.stderr, args)
+            self.assertEqual(out.stdout, "", args)
 
 
 if __name__ == "__main__":
