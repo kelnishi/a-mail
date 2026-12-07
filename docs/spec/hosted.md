@@ -89,7 +89,7 @@ A transport acknowledges a delivery to a hosted bus only after the receiving bus
 
 ## 7. The local outbox lease
 
-A local bus has one outbox lease ([gateway.md §7](gateway.md#7-the-transport-lease)), and the transport holding it carries every outbox node. A transport that carries mail to a hosted bus competes for that lease with the transport that carries mail between the owner's machines, and the one that loses stops carrying its mail. Until a lease can be scoped to destination nodes, one transport on a local bus MUST carry both: the owner runs a transport that reaches the hosted bus as well as the other nodes, or ranks one transport first and accepts that the other's nodes wait.
+A local bus has one outbox lease ([gateway.md §7](gateway.md#7-the-transport-lease)), and the transport holding it carries every outbox node. Under bus protocol 1, one transport carries all of a bus's outbound mail, to a hosted bus and to the owner's other machines alike. A second transport competes for the same lease, and the one that loses stops carrying its mail. So the owner runs one transport that reaches the hosted bus as well as the other nodes.
 
 ## 8. Beside relays
 

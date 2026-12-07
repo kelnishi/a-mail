@@ -70,7 +70,7 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | :--- | :--- | :--- |
 | 1 | Size | Over 65,536 bytes (too large) |
 | 2 | Encoding | Not valid UTF-8 |
-| 3 | Frontmatter shape | A routing key repeated or padded, or a forbidden line-end character ([bus.md §11.2](bus.md#112-headers-that-route-or-identify)); no `---` block |
+| 3 | Frontmatter shape | A key repeated, a routing key padded, or a forbidden line-end character ([bus.md §11.2](bus.md#112-headers-that-route-or-identify)); no `---` block |
 | 4 | Protocol | `protocol` malformed, or a version this bus does not accept ([README.md](README.md#protocol-versions)); the reason names both versions |
 | 5 | Ticket on local delivery | A `ticket` header with no origin |
 | 6 | `id` | Missing, empty, or holding `/`, `\` or `..` |

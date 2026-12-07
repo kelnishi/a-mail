@@ -151,12 +151,12 @@ Result: `reply` (send's result), `archived` (the parent's move, or null), and `a
 
 | Tool | Parameters | Does ([bus.md §5.1](bus.md#51-transitions)) |
 | :--- | :--- | :--- |
-| `amail_close` | `target`*, `status` (`completed` default, or `rejected`), `note` | Archives without a reply; refused for archived mail; records `<self>` as `archived_by` |
+| `amail_close` | `target`*, `status` (`completed` default, or `rejected`), `note` | Archives without a reply; records `<self>` as `archived_by` |
 | `amail_reject` | `target`*, `reason`* | Archives as `rejected` with the reason |
 | `amail_retract` | `target`*, `reason`, `from` | Archives the caller's own unread or unsent message as `retracted` |
-| `amail_move` | `id`*, `destination`* (`processing` or `archive`), `status`, `reason` | Picks a message up, or archives it with a status |
+| `amail_move` | `id`*, `destination`* (`processing` or `archive`), `status`, `reason` | Picks up an inbox message, or archives a message with a status |
 
-Each returns: `id`, `thread_id`, `thread_name`, `from_state`, `to_state`, `status`, and the `close_note`, `rejection_reason` or `retraction_reason` it wrote. A move another session made first is refused with the state the message is in.
+Each returns: `id`, `thread_id`, `thread_name`, `from_state`, `to_state`, `status`, and the `close_note`, `rejection_reason` or `retraction_reason` it wrote. Every tool here refuses a message already in the archive, naming its status ([bus.md §5.1](bus.md#51-transitions)); `amail_move` to processing refuses any message outside an inbox. A move another session made first is refused with the state the message is in.
 
 A hosted bus MAY refuse `forwarded` and `undeliverable` from sessions, since those statuses report a transport's outcome.
 

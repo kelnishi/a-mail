@@ -84,7 +84,7 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}`, plus `spend_code_bound` when the message carried a code and `attachments_dir` when it carried attachments | — |
 | `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
-| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, a bus protocol this bus does not accept, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
+| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a frontmatter key written twice, a routing key padded, a forbidden line-end character, a bus protocol this bus does not accept, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
 | `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |

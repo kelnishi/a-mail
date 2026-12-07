@@ -15,6 +15,14 @@ All notable changes to **a-mail** are documented in this file.
 - `docs/RECEIVE-CONTRACT.md` is the command line's binding of `docs/spec/gateway.md`, and `docs/ADDRESSING.md` explains `docs/spec/bus.md`'s addressing rules; each links to the spec for the rules it no longer restates (the message format's parsing rules, the address patterns, the origin label table, who holds the lease).
 - The hosted-relay design note (`docs/design/hosted-relay.md`) is retired: a hosted bus that peers through the gateway protocol and serves the standard MCP tools takes the place of a separate relay server. Its decisions that hold, on authentication, the local side's credential, retention, privacy and passive opt-in carrying, are requirements in `docs/spec/hosted.md`.
 
+### Fixed
+
+- **`retract` removes a `spend_code` from the archived copy**, as every other move into the archive does. A retracted request to another node kept its unspent code in the archive, which every session on the bus can read.
+- **The archive is final.** `reject` and `move <id> archive` (CLI and MCP) refuse a message already in the archive with exit `1` and `Message <id> is already archived (status=…)`, as `close` does, instead of rewriting its status and reason.
+- **`move <id> processing` takes only an unread inbox message.** It took mail from the outbox, which then never reached its node, and from the archive. Mail outside an inbox is refused with exit `1`.
+- **`receive`, `stage open` and `post` refuse any frontmatter key written twice**, not only the routing keys, since parsers disagree on which copy wins. Comment lines are not keys. **Upgrade:** a peer or relay adapter that repeats a header is refused until it writes each once.
+- **Thread ids carry 32 random bits** (`thr_<8 hex digits>`) instead of 24. Thread ids are opaque, and existing six-digit ids still match.
+
 ## [0.17.2] - 2026-12-07
 
 ### Added

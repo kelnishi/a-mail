@@ -47,7 +47,7 @@ A reader MUST parse the frontmatter as follows, because a peer that splits lines
 5. A header in the JSON-valued set (bus protocol 1: `attachments` only) whose value starts with `[` is read as one JSON array on that line.
 6. The body is everything after the closing `---` line, with leading blank lines removed.
 
-A key written twice is malformed for the keys in [§11.2](#112-headers-that-route-or-identify), and a receiving bus refuses it. For any other key the result is implementation-defined (the reference implementation keeps the last value), and a writer MUST NOT write a key twice.
+A writer MUST NOT write a key twice, and a receiving bus MUST refuse a message that does ([§11.2](#112-headers-that-route-or-identify)): parsers disagree on which copy wins. Comment lines are not keys.
 
 ### 1.2 Writing a message
 
@@ -113,7 +113,7 @@ A thread groups a request with its replies, so a sender waiting on a request als
 
 - A new message starts a thread: its bus writes a new `thread_id` and a `thread_name`.
 - A reply MUST carry its parent's `thread_id` and `thread_name`, and the parent's `id` in `in_reply_to`.
-- A `thread_id` is opaque and SHOULD hold at least 32 random bits. The reference implementation writes `thr_<6 hex digits>` (24 bits), which is implementation-defined.
+- A `thread_id` is opaque and SHOULD hold at least 32 random bits. The reference implementation writes `thr_<8 hex digits>`; a reader MUST NOT parse it, and accepts thread ids of any length that other buses wrote.
 - A `thread_name` is a handle a person can type. It is lowercase letters, digits and `-`, at most 40 characters. The reference implementation derives it from the subject (at most 4 words and 28 characters, after removing `Re:`, `Fwd:` and `Fw:`), or takes one the sender gives. Thread names are not unique: a lookup by thread name that matches several messages prefers the one not archived, and otherwise refuses as ambiguous.
 
 ## 4. Addressing
@@ -213,32 +213,28 @@ Reading a message does not change its state. Unread mail is mail in an inbox.
 | send | — → inbox (local) or outbox (another node) | — | Any session, as itself |
 | receive, post | — → inbox | — | A transport or a relay carrier ([gateway.md](gateway.md)) |
 | pick up | inbox → processing | `picked_up_at`, `picked_up_by: move` | A session taking the work |
+| archive | inbox, processing or outbox → archive | the status given | A session or transport, with `move` |
 | claim | inbox → processing | `picked_up_by: claim` | The minter of an endorsement ([§9](#9-endorsements-and-tickets)) |
 | invoke | inbox → processing | `picked_up_by: invoke` | A local subagent run (reference only; [mcp.md](mcp.md#amail_invoke)) |
 | release | processing → inbox | `picked_up_at` and `picked_up_by` removed | The minter, for a request it claimed without a ticket |
 | run failed or stopped | processing → inbox | — | The bus, when a subagent run ends without a reply |
 | reply | inbox or processing → archive (the parent) | `completed` | A session answering; the reply itself is a send |
 | close | inbox, processing or outbox → archive | `completed` or `rejected`, with `close_note` or `rejection_reason` | A session finishing without a reply |
-| reject | any → archive | `rejected`, `rejection_reason` | A session refusing the request |
+| reject | inbox, processing or outbox → archive | `rejected`, `rejection_reason` | A session refusing the request |
 | retract | inbox or outbox → archive | `retracted`, `retraction_reason` | The message's sender, before anyone takes it |
 | forward | outbox → archive | `forwarded` | The transport, once the receiving bus filed it |
 | undeliverable | outbox → archive | `undeliverable`, `undeliverable_reason` | The transport, when the receiving bus refused it for good |
 
-Every move into the archive writes `archived_at` with a status, and `archived_by` when the actor is known. A move into the archive also removes a `spend_code` header from the sender's copy ([§9.5](#95-spend-codes)), except as noted for retract below.
+Every move into the archive writes `archived_at` with a status, and `archived_by` when the actor is known. Every move into the archive, retract included, also removes a `spend_code` header from the sender's copy ([§9.5](#95-spend-codes)).
 
 Rules on the transitions:
 
 - **Retract** is refused for a message in processing or the archive, and for a message that arrived from another bus or a relay (it has an origin, [§8](#8-origins)). Unless forced by the owner, the caller's address MUST match the message's `from` on this node. A retract from the outbox cannot recall a copy a transport has already carried.
-- **Close** is refused for a message already in the archive, so its status and note are never overwritten.
+- **The archive is final.** Close, reject and every move are refused for a message already in the archive, so its status and note are never overwritten. The refusal is a permanent error that names the message's status and, where recorded, who archived it.
 - **Reply** archives the parent as `completed` unless the replier keeps it open. When another session archived the parent first, the reply is sent anyway and the parent is left as it was; the result says who archived it ([mcp.md](mcp.md#amail_reply)).
-- **Claim and invoke** take a message only from an inbox. A message that has left the inbox is refused, so two takers never both run it.
+- **Only inbox mail is picked up.** Pick up, claim and invoke take a message only from an inbox. Mail in the outbox waits for a transport, and mail in processing has a taker, so a move to processing from any other state is refused and two takers never both run one message.
 - The rename out of the source folder is the move. When two sessions move one message at once, the first wins and the second is refused with "already moved" or "already archived"; nothing is overwritten.
 
-These are implementation-defined in the reference implementation, and a peer MUST NOT depend on them:
-
-- `reject` and a plain move to the archive also act on a message already in the archive, and rewrite its status. Recommended: refuse, as close does.
-- A plain move to processing also takes a message from the outbox or the archive. Recommended: accept only an inbox message.
-- `retract` from the outbox keeps a `spend_code` header in the archived copy. Recommended: remove it, as every other move into the archive does.
 
 ### 5.2 Example: a request and its reply
 
@@ -454,7 +450,7 @@ The lookup is by `id` only, never by file name or thread. Because the origin is 
 
 ### 11.2 Headers that route or identify
 
-A receiving bus MUST refuse a message in which any of `protocol`, `id`, `from`, `to`, `reply_to`, `ticket`, `spend_code` or `attachments` appears more than once, or is written with text around its key (` from:`, `from :`). A transport that checks the first copy while a parser keeps the last would otherwise let a message claim one sender and be stored as another.
+A receiving bus MUST refuse a message in which any key appears more than once. A transport that checks the first copy while a parser keeps the last would otherwise let a message claim one sender and be stored as another. It MUST also refuse a message in which any of `protocol`, `id`, `from`, `to`, `reply_to`, `ticket`, `spend_code` or `attachments` is written with text around its key (` from:`, `from :`).
 
 For the same reason a receiving bus MUST refuse frontmatter holding a character that another line splitter treats as a line end: a carriage return not followed by a line feed, vertical tab, form feed, U+001C–U+001E, U+0085, U+2028 or U+2029.
 
