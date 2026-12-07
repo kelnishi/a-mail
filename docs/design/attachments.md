@@ -1,6 +1,6 @@
 # Design note: attachments between nodes
 
-**Status:** accepted design, built: §1–§9 in 0.16.0, and §10 (relays) in 0.17.0. It answers issue #67, the review on it, and the transport review on PR #69. [`docs/RECEIVE-CONTRACT.md`](../RECEIVE-CONTRACT.md) is the reference for transports.
+**Status:** accepted design, built: §1–§9 in 0.16.0, and §10 (relays) in 0.16.2. It answers issue #67, the review on it, and the transport review on PR #69. [`docs/RECEIVE-CONTRACT.md`](../RECEIVE-CONTRACT.md) is the reference for transports.
 
 On one machine a message names a file by its path, and the reader opens it. Addressed to another node, the same path names nothing there, so an agent that hands work across machines has to move the files some other way and then say where they went. A transport already carries the message. It can carry the files the message names, if a-mail says which files those are, checks them on arrival, and puts them where the reader will look.
 
