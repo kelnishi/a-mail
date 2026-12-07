@@ -18,6 +18,10 @@ A file attached on another machine is data from that machine, as a message body 
 
 `send` refuses files whose names mark them as secrets (`.env`, private keys, credential files), because an agent attaching a folder may never read each file in it. This is a name check with two small content checks, not a scan for secrets.
 
+## Scope Separates Mail, Not People
+
+A session works with its own mail, so `check`, `list` and `read` show it its own scope's mail and unscoped mail, and hide other scopes' mail unless it passes `--all` or names the address. That keeps one repository's session from acting on mail meant for another. It is a convenience, not isolation: every session runs as the same OS user and can read `~/.a-mail/` directly. Keeping one person's mail from another needs separate OS accounts, each with its own `~/.a-mail/`.
+
 ## Vendor Terms & Rationale (With Citations)
 
 > **Not legal advice.** This is the project's reading of each vendor's published terms at the time of writing. Terms change; read them yourself before enabling a runner, and turn it off (`subagent.allow_<harness> false`) if they change.

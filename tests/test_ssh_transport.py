@@ -73,7 +73,7 @@ class TestSshTransport(unittest.TestCase):
                                      "--body", "b", "--json").stdout)
         counts = json.loads(self.transport(self.mac, "forward").stdout)
         self.assertEqual(counts, {"forwarded": 1, "undeliverable": 0, "waiting": 0})
-        self.assertEqual(json.loads(self.amail(self.mac, "list", "--state", "outbox", "--json").stdout), [])
+        self.assertEqual(json.loads(self.amail(self.mac, "list", "--all", "--state", "outbox", "--json").stdout), [])
         arrived = json.loads(self.amail(self.box, "list", "claude", "--json").stdout)
         self.assertEqual([r["id"] for r in arrived], [sent["id"]])
         self.assertEqual(arrived[0]["via"], "ssh:mac")
@@ -116,7 +116,7 @@ class TestSshTransport(unittest.TestCase):
         self.amail(self.mac, "transport", "take", "--name", "izakaya")
         self.amail(self.mac, "send", "--to", "claude/a-mail@box", "--subject", "Wait", "--body", "b")
         self.assertIn("yielded; izakaya holds the lease", self.transport(self.mac, "forward").stdout)
-        self.assertEqual(len(json.loads(self.amail(self.mac, "list", "--state", "outbox", "--json").stdout)), 1)
+        self.assertEqual(len(json.loads(self.amail(self.mac, "list", "--all", "--state", "outbox", "--json").stdout)), 1)
 
         # A node with no peer is undeliverable at once.
         state = self.mac / "state" / "transport.json"
@@ -161,7 +161,7 @@ class TestSshTransport(unittest.TestCase):
         final = self.box / "attachments" / sent["id"]
         self.assertEqual((final / "big.bin").read_bytes(), big)
         self.assertEqual(len(list((final / "many").iterdir())), 1001)
-        read = json.loads(self.amail(self.box, "read", sent["id"], "--json").stdout)
+        read = json.loads(self.amail(self.box, "read", "--all", sent["id"], "--json").stdout)
         self.assertEqual(read["frontmatter"]["attachments"][0]["origin_path"], str(src / "big.bin"))
         self.assertEqual(read["via"], "ssh:mac")
         # The carry held the lease with a TTL of at least 300 s, renewed on its timer.
@@ -177,7 +177,7 @@ class TestSshTransport(unittest.TestCase):
         src.write_bytes(b"after!\n")
         counts = json.loads(self.transport(self.mac, "forward").stdout)
         self.assertEqual(counts["undeliverable"], 1)
-        archived = json.loads(self.amail(self.mac, "read", sent["id"], "--json").stdout)
+        archived = json.loads(self.amail(self.mac, "read", "--all", sent["id"], "--json").stdout)
         self.assertIn("changed since it was sent", archived["frontmatter"]["undeliverable_reason"])
         self.assertEqual(list((self.box / "state" / "staging").rglob("open.json")), [])
         self.assertEqual(json.loads(self.amail(self.box, "list", "claude", "--json").stdout), [])

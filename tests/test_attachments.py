@@ -95,7 +95,7 @@ class AttachmentTestBase(unittest.TestCase):
         return self.amail(home or self.mac, *args, expect=expect)
 
     def outbox_row(self, msg_id: str) -> Dict[str, Any]:
-        rows = self.js(self.amail(self.mac, "list", "--state", "outbox", "--json"))
+        rows = self.js(self.amail(self.mac, "list", "--all", "--state", "outbox", "--json"))
         return next(r for r in rows if r["id"] == msg_id)
 
     def stage(self, sub: str, msg_id: str, stdin: Optional[bytes] = None, expect: Optional[int] = 0,
@@ -189,11 +189,11 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
             self.assertEqual((final / "build.bin").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.staging_files(), ["mac"])  # the message's staging is gone
 
-        read = self.js(self.amail(self.box, "read", sent["id"], "--json"))
+        read = self.js(self.amail(self.box, "read", "--all", sent["id"], "--json"))
         atts = read["frontmatter"]["attachments"]
         self.assertEqual(atts[0]["path"], str(final / "build.bin"))
         self.assertEqual(atts[0]["origin_path"], str(a_file))
-        text = self.amail(self.box, "read", sent["id"]).stdout.decode("utf-8")
+        text = self.amail(self.box, "read", "--all", sent["id"]).stdout.decode("utf-8")
         begin, end = text.index("BEGIN UNTRUSTED"), text.index("END UNTRUSTED")
         self.assertIn(str(final / "fixtures"), text[begin:end])
         checked = self.amail(self.box, "check", "claude/a-mail").stdout.decode("utf-8")
@@ -221,7 +221,7 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
         a_file = self.write("notes.txt", b"local\n")
         sent = self.js(self.send(a_file, self.src, to="claude/a-mail"))
         self.assertEqual(sent["delivery"], "local")
-        read = self.js(self.amail(self.mac, "read", sent["id"], "--json"))
+        read = self.js(self.amail(self.mac, "read", "--all", sent["id"], "--json"))
         self.assertEqual(read["frontmatter"]["attachments"][0]["path"], str(a_file))
         self.assertFalse((self.mac / "attachments").exists())
         self.assertEqual(list((self.mac / "outbox").rglob("*.jsonl")), [])
@@ -237,7 +237,7 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
             sent = amail_mcp.amail_send(core, self.mac, {"to": "claude/a-mail@box", "subject": "s", "body": "b",
                                                          "attachments": [str(a_file)]}, sess, None)
             self.assertEqual(sent["attachments"][0]["name"], "m.txt")
-            listed = amail_mcp.amail_list(core, self.mac, {"state": "outbox"}, sess, None)
+            listed = amail_mcp.amail_list(core, self.mac, {"state": "outbox", "all": True}, sess, None)
             self.assertEqual(listed["messages"][0]["attachments"][0]["sha256"], hashlib.sha256(b"mcp\n").hexdigest())
             with self.assertRaises(core.AmailError):
                 amail_mcp.amail_send(core, self.mac, {"to": "claude/a-mail@box", "subject": "s", "body": "b",

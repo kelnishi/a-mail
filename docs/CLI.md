@@ -32,8 +32,10 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ~/.a-mail/bin/amail reject api-schema --reason "Out of scope"
 
 # Low-level commands
-~/.a-mail/bin/amail list claude
-~/.a-mail/bin/amail read api-schema
+~/.a-mail/bin/amail list                     # this session's own scope + unscoped mail
+~/.a-mail/bin/amail list claude              # the whole claude inbox, every scope
+~/.a-mail/bin/amail list --all --state all   # every session's mail
+~/.a-mail/bin/amail read api-schema          # refuses another session's mail; --all opens it
 ~/.a-mail/bin/amail move api-schema processing
 ~/.a-mail/bin/amail move api-schema archive --status completed
 ~/.a-mail/bin/amail agents

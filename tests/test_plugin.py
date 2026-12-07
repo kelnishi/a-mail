@@ -149,7 +149,7 @@ class PluginTransportTests(unittest.TestCase):
     def test_an_unchanged_record_is_not_rewritten(self) -> None:
         self.send_remote()
         first = (self.home / "state" / "install.json").read_text(encoding="utf-8")
-        self.run_amail("list")
+        self.run_amail("list", "--all")
         self.assertEqual((self.home / "state" / "install.json").read_text(encoding="utf-8"), first)
 
     def test_a_stale_plugin_path_is_refreshed(self) -> None:
@@ -157,7 +157,7 @@ class PluginTransportTests(unittest.TestCase):
         old = {"source": "plugin", "python": "/gone/python", "cli": "/plugins/a-mail/0.13.0/lib/amail",
                "version": "0.13.0", "launcher": None}
         (self.home / "state" / "install.json").write_text(json.dumps(old), encoding="utf-8")
-        self.run_amail("list")
+        self.run_amail("list", "--all")
         self.assertEqual(Path(self.record()["cli"]), (PLUGIN / "lib" / "amail").resolve())
 
     def test_update_sends_the_user_to_the_plugin_manager(self) -> None:
