@@ -1,6 +1,6 @@
 # Design note: attachments between nodes
 
-**Status:** accepted design, built in 0.16.0 except §10 (relays): relay `post` refuses mail that declares attachments until §10 is built. It answers issue #67, the review on it, and the transport review on PR #69. [`docs/RECEIVE-CONTRACT.md`](../RECEIVE-CONTRACT.md) is the reference for transports.
+**Status:** accepted design, built: §1–§9 in 0.16.0, and §10 (relays) in 0.17.0. It answers issue #67, the review on it, and the transport review on PR #69. [`docs/RECEIVE-CONTRACT.md`](../RECEIVE-CONTRACT.md) is the reference for transports.
 
 On one machine a message names a file by its path, and the reader opens it. Addressed to another node, the same path names nothing there, so an agent that hands work across machines has to move the files some other way and then say where they went. A transport already carries the message. It can carry the files the message names, if a-mail says which files those are, checks them on arrival, and puts them where the reader will look.
 
@@ -184,7 +184,19 @@ It validates the id with the same rule as `receive`, and passes everything else 
 
 ## 10. Relays
 
-A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, such as a Gmail attachment, each at most 64 KiB. Relay mail is external, so it keeps that cap. It adopts the [name rules](#names) and the [secret names](#secret-names), and the frontmatter gains `bytes` and `sha256`, so relay attachments and node attachments are one field with one set of rules. Until then `post` refuses mail that declares attachments, with the reason, so the sender learns at once that the route cannot carry its files.
+A relay's `post` takes `attachments: [{name, path}]` for files a relay fetched, such as a Gmail attachment, each at most 64 KiB. Relay mail is external, so it keeps that cap. It adopts the [name rules](#names) and the [secret names](#secret-names), and the frontmatter gains `bytes` and `sha256`, so relay attachments and node attachments are one field with one set of rules.
+
+A request file can be the relay's input rather than a file to deliver: the Gmail Relay's one attachment is the message body itself. So the message the relay produces says which files it carries. Its `attachments` header names them, as `[{"name": "report.pdf"}]`, and a request file it does not name stays the adapter's input.
+
+For each named file, `post`:
+
+1. refuses a link or junction at its path, as `send` and `stage` refuse links, and anything but a regular file;
+2. reads it once, refusing it past 64 KiB (exit `4`), so the checks see exactly the bytes it files;
+3. applies the name rules and the secret names, with `attachments.allow_names`, giving the refusals `send` gives (exit `1`);
+4. checks a `bytes` or `sha256` the relay declared, and this node's `attachments.max_bytes` and `attachments.max_files`;
+5. rewrites the header to the fields `receive` writes: `name`, `path` (the copy under `attachments/<id>/`), `kind: file`, `bytes` and `sha256`.
+
+Every refusal comes before the claim and before any write, so a refused post leaves no message and no file. A post that passes writes the files into a fresh folder beside `attachments/<id>/`, renames it into place, and then files the message, as `receive` does. `check`, `read` and the MCP tools list relay attachments from the header with no relay-specific code, and `amail cleanup` removes them with the message. A relay attachment carries no `origin_path`: the carrier's download path names nothing the sender could open.
 
 ## Out of scope
 

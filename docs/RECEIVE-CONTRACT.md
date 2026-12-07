@@ -49,7 +49,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `created_at` | No | No | Its digits are used for the filename stamp when 14 digits are present |
 | `ticket` | No | Refused with `--local` | The endorsement a request spends; the minter's `claim` checks it (`docs/ENDORSEMENTS.md`) |
 | `spend_code` | No | At most once | Never filed: the line is removed before the message is written. With a `ticket` and an authenticated origin (`gateway:<node>` or `ssh:<node>`), the code is first bound to that ticket on this bus; a wrong code is dropped, and the request is then held at claim |
-| `attachments` | No | Names, sizes and digests against the staged files ([Attachments](#attachments)) | A one-line JSON array. Refused from a relay's `post`. With it, `receive` files the message only once the files are staged and verified, and rewrites each `path` to the received copy |
+| `attachments` | No | Names, sizes and digests against the staged files ([Attachments](#attachments)) | A one-line JSON array. From a relay's `post` it names the request files the message delivers ([From a relay](#from-a-relay)). With it, `receive` files the message only once the files are staged and verified, and rewrites each `path` to the received copy |
 | `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
 ### Address Patterns (lowercased before matching)
@@ -219,6 +219,10 @@ Every subcommand takes the origin and sender node that `receive` will get, so a 
 A crash between the move and the filing leaves `attachments/<id>/` complete and the message unfiled; the transport's retry finds the files in place, checks them again and files the message. A delivery of a message already on the bus drops its staging. Received files have mode `0600` and no execute bit, so running one is always a separate step.
 
 Local delivery moves nothing: the recipient reads the sender's path, and the declared sizes and digests tell it whether a file changed after it was sent.
+
+### From a relay
+
+A relay's `amail post` (MCP `amail_post`) delivers files that a carrier downloaded, with no staging: the request lists each file as `{name, path}`, and the message's `attachments` header names the ones it delivers. Relay mail is external, so each file is at most 64 KiB. `post` refuses a link or junction at a file's path, and applies the name rules, the secret names and these limits, all before it writes anything. A refused attachment refuses the whole post: exit `1`, or `4` for a file over 64 KiB or past a limit, with no message and no file left behind. A post that passes copies the files to `~/.a-mail/attachments/<id>/<name>` and writes the header fields above for each (`name`, `path`, `kind`, `bytes`, `sha256`), so a reader sees relay and node attachments the same way. [RELAYS.md](RELAYS.md#attachments) has the request and the refusals.
 
 ### Limits
 
