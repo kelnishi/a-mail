@@ -2,6 +2,17 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.2] - 2026-12-07
+
+### Added
+
+- Relay attachments ([docs/RELAYS.md](docs/RELAYS.md#attachments), `docs/design/attachments.md` §10). `amail post` and MCP `amail_post` deliver the request files that the relay's message names in its `attachments` header, as `[{"name": "report.pdf"}]`, each at most 64 KiB. They get the name rules, the secret names with `attachments.allow_names`, and this node's `attachments.max_bytes` and `attachments.max_files`, as node attachments do. `post` copies them to `~/.a-mail/attachments/<id>/` and writes `name`, `path`, `kind`, `bytes` and `sha256` into the header, so `check`, `read` and the MCP tools list them, and `amail cleanup` removes them, like attachments carried between nodes.
+
+### Changed
+
+- `post` accepts relay mail that declares attachments, which 0.16.0 refused. A refused attachment refuses the whole post before anything is written: exit `1` (MCP `rejected:`), or `4` (`too_large:`) for a file over 64 KiB or past a limit.
+- `post` refuses a link or junction at any request file's path, and anything but a regular file, where it followed a link before. A request file the message does not name stays the adapter's input only, so the Gmail Relay's drafts post as they did.
+
 ## [0.16.1] - 2026-12-06
 
 ### Changed

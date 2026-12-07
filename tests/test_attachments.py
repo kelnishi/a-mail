@@ -578,5 +578,179 @@ class TestAttachmentCleanup(AttachmentTestBase):
         self.assertFalse(skipped["categories"]["attachments"]["selected"])
 
 
+class TestRelayAttachments(AttachmentTestBase):
+    """A relay's `post` carries the files a relay fetched (docs/RELAYS.md, "Attachments"): the request
+    names them, the message's `attachments` header says which it carries, and each gets the node
+    attachment rules plus the 64 KiB cap."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        relay = self.box / "relays" / "partner"
+        relay.mkdir(parents=True)
+        (relay / "relay.json").write_text(
+            json.dumps({"name": "partner", "nodes": ["partner"], "direction": "inbound"}), encoding="utf-8"
+        )
+        self.amail(self.box, "config", "set", "relays.partner.enabled", "true")
+        self._requests = 0
+
+    @staticmethod
+    def message(attachments: Optional[List[Dict[str, Any]]] = None, msg_id: str = "rel-1") -> str:
+        head = f"---\nid: {msg_id}\nfrom: codex@partner\nto: claude/a-mail\nsubject: Files\n"
+        if attachments is not None:
+            head += "attachments: " + json.dumps(attachments) + "\n"
+        return head + "---\n\nHere are the files.\n"
+
+    def post(self, message: str, files: List[tuple], expect: Optional[int] = 0) -> subprocess.CompletedProcess:
+        """Post the way a carrier does: one --request JSON file, files as {name, path}."""
+        self._requests += 1
+        req = self.tmp / f"req-{self._requests}.json"
+        req.write_text(
+            json.dumps({"body": message, "attachments": [{"name": n, "path": str(p)} for n, p in files]}),
+            encoding="utf-8",
+        )
+        return self.amail(self.box, "post", "--via", "partner", "--request", str(req), "--json", expect=expect)
+
+    def assert_nothing_filed(self) -> None:
+        self.assertEqual(sorted((self.box / "inbox").rglob("*.md")), [])
+        for rel in ("attachments", "state/posting"):
+            folder = self.box / rel
+            self.assertEqual(sorted(folder.iterdir()) if folder.is_dir() else [], [], rel)
+
+    def refused(self, message: str, files: List[tuple], expect: int, says: str) -> None:
+        err = self.post(message, files, expect=expect).stderr.decode("utf-8")
+        self.assertIn(says, err)
+        self.assert_nothing_filed()
+
+    def test_post_with_a_file_round_trips_into_check_and_read(self) -> None:
+        data = bytes(range(256)) * 4 + b"\r\n\n\r\x1a\x00"
+        fetched = self.write("download/report.bin", data)
+        digest = hashlib.sha256(data).hexdigest()
+        delivered = self.js(self.post(self.message([{"name": "report.bin"}]), [("report.bin", fetched)]))
+        final = self.box / "attachments" / "rel-1"
+        self.assertEqual(delivered["attachments_dir"], str(final))
+        self.assertEqual((final / "report.bin").read_bytes(), data)
+        if os.name != "nt":
+            self.assertEqual((final / "report.bin").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in (self.box / "attachments").iterdir()), ["rel-1"])
+
+        read = self.js(self.amail(self.box, "read", "--all", "rel-1", "--json"))
+        self.assertEqual(read["frontmatter"]["attachments"], [{
+            "name": "report.bin", "path": str(final / "report.bin"), "kind": "file", "bytes": len(data), "sha256": digest,
+        }])
+        text = self.amail(self.box, "read", "--all", "rel-1").stdout.decode("utf-8")
+        begin, end = text.index("BEGIN UNTRUSTED"), text.index("END UNTRUSTED")
+        self.assertIn(f"report.bin (file, {len(data)} bytes): {final / 'report.bin'}", text[begin:end])
+        checked = self.amail(self.box, "check", "claude/a-mail").stdout.decode("utf-8")
+        self.assertLess(checked.index("BEGIN UNTRUSTED"), checked.index("Attachments ("))
+
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            sess = amail_mcp.SessionIdentity()
+            via_mcp = amail_mcp.amail_read(core, self.box, {"id": "rel-1", "all": True}, sess, None)
+            self.assertEqual(via_mcp["frontmatter"]["attachments"][0]["sha256"], digest)
+            self.assertIn("Attachments (", via_mcp["untrusted_body"])
+            # amail_post takes the same request and applies the same rules.
+            with self.assertRaises(core.AmailError) as caught:
+                amail_mcp.amail_post(core, self.box, {
+                    "via": "partner", "body": self.message([{"name": ".env"}], msg_id="rel-mcp"),
+                    "attachments": [{"name": ".env", "path": str(self.write("e/.env", b"TOKEN=1\n"))}],
+                }, sess, None)
+            self.assertIn("Refusing to attach .env", str(caught.exception))
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+        self.assertFalse((self.box / "attachments" / "rel-mcp").exists())
+
+        records = [json.loads(line) for p in sorted((self.box / "journal").rglob("*.jsonl"))
+                   for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rec = next(r for r in records if r.get("event") == "delivered")
+        self.assertEqual(rec["extra"]["attachments"],
+                         [{"name": "report.bin", "kind": "file", "bytes": len(data), "sha256": digest}])
+
+        # Posting it again is a duplicate and leaves the filed copy as it was.
+        again = self.js(self.post(self.message([{"name": "report.bin"}]), [("report.bin", fetched)]))
+        self.assertTrue(again["duplicate"])
+        self.assertEqual((final / "report.bin").read_bytes(), data)
+
+    def test_the_64_kib_cap(self) -> None:
+        exact = self.write("cap/exact.bin", b"x" * 65536)
+        self.js(self.post(self.message([{"name": "exact.bin"}]), [("exact.bin", exact)]))
+        self.assertEqual((self.box / "attachments" / "rel-1" / "exact.bin").stat().st_size, 65536)
+        over = self.write("cap/over.bin", b"x" * 65537)
+        err = self.post(self.message([{"name": "over.bin"}], msg_id="rel-2"), [("over.bin", over)], expect=4)
+        self.assertIn("exceeds maximum allowed size (65536 bytes)", err.stderr.decode())
+        self.assertFalse((self.box / "attachments" / "rel-2").exists())
+        self.assertEqual([p.name for p in (self.box / "attachments").iterdir()], ["rel-1"])
+
+    def test_every_name_rule(self) -> None:
+        fetched = self.write("n/file.txt", b"n\n")
+        for name in ("/abs", "a//b", "a/./b", "../escape", "colon:name", "q?", "back\\slash", "trail.", "trail ",
+                     "CON", "con.txt", "COM1", "x" * 201, "é-accent"):
+            self.refused(self.message([{"name": name}]), [(name, fetched)], 1, "breaks the attachment name rules")
+        # Unique ignoring case, and never both a file and a folder.
+        self.refused(self.message([{"name": "A.txt"}, {"name": "a.txt"}]),
+                     [("A.txt", fetched), ("a.txt", fetched)], 1, "differ only in case")
+        self.refused(self.message([{"name": "a"}, {"name": "a/b"}]),
+                     [("a", fetched), ("a/b", fetched)], 1, "also a folder")
+        # A name the request does not carry, and a folder, are refused too.
+        self.refused(self.message([{"name": "missing.txt"}]), [("file.txt", fetched)], 1, "does not carry")
+        self.refused(self.message([{"name": "file.txt", "kind": "dir"}]), [("file.txt", fetched)], 1, "files only")
+        # A declared size or digest that does not match the file is refused.
+        self.refused(self.message([{"name": "file.txt", "bytes": 3}]), [("file.txt", fetched)], 1, "declares 3")
+        self.refused(self.message([{"name": "file.txt", "sha256": "0" * 64}]), [("file.txt", fetched)], 1, "digest")
+        # A portable name with folders is filed under them.
+        self.js(self.post(self.message([{"name": "sub dir/file.txt"}]), [("sub dir/file.txt", fetched)]))
+        self.assertEqual((self.box / "attachments" / "rel-1" / "sub dir" / "file.txt").read_bytes(), b"n\n")
+
+    def test_secret_names_the_npmrc_content_check_and_allow_names(self) -> None:
+        for name in (".env", "server.pem", "id_ed25519", "credentials.json"):
+            path = self.write(f"s/{name}", b"x")
+            self.refused(self.message([{"name": name}]), [(name, path)], 1, f"Refusing to attach {name}")
+        plain = self.write("n1/.npmrc", b"registry=https://registry.npmjs.org/\n")
+        token = self.write("n2/.npmrc", b"//registry.npmjs.org/:_authToken=abc\n")
+        self.refused(self.message([{"name": ".npmrc"}]), [(".npmrc", token)], 1, "an .npmrc holding a credential line")
+        self.refused(self.message([{"name": ".pypirc"}]), [(".pypirc", self.write("p/.pypirc", b"password = x\n"))],
+                     1, "a .pypirc holding a password line")
+        self.js(self.post(self.message([{"name": ".npmrc"}], msg_id="rel-plain"), [(".npmrc", plain)]))
+        # The owner's allow_names lets a secret name through.
+        self.amail(self.box, "config", "set", "attachments.allow_names", '[".npmrc"]')
+        self.js(self.post(self.message([{"name": ".npmrc"}], msg_id="rel-token"), [(".npmrc", token)]))
+        self.assertEqual((self.box / "attachments" / "rel-token" / ".npmrc").read_bytes(), token.read_bytes())
+
+    def test_a_link_at_the_path_is_refused(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        link = self.src / "fetched.txt"
+        if os.name == "nt":
+            made = _make_dir_link(link, outside)  # a junction, which Windows makes without privilege
+        else:
+            target = outside / "secret.txt"
+            target.write_bytes(b"not for the relay\n")
+            try:
+                os.symlink(target, link)
+                made = True
+            except (OSError, NotImplementedError):
+                made = False
+        if not made:
+            self.skipTest("this OS cannot make a link here")
+        self.refused(self.message([{"name": "fetched.txt"}]), [("fetched.txt", link)], 1, "is a link")
+        # A link the message does not carry is refused too: post reads every file a request names.
+        self.refused(self.message(), [("fetched.txt", link)], 1, "is a link")
+
+    def test_a_post_without_attachments_is_unchanged(self) -> None:
+        # A request file the header does not name is the adapter's input only, and is never filed.
+        fetched = self.write("adapter-input.md", b"# input\n")
+        message = self.message()
+        delivered = self.js(self.post(message, [("adapter-input.md", fetched)]))
+        self.assertNotIn("attachments_dir", delivered)
+        self.assertFalse((self.box / "attachments").exists())
+        stored = Path(delivered["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("attachments", stored)
+        self.assertTrue(stored.endswith("---\n\nHere are the files.\n"))
+        self.js(self.post(self.message(msg_id="rel-none"), []))
+
+
 if __name__ == "__main__":
     unittest.main()

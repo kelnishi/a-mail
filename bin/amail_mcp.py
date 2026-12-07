@@ -972,7 +972,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         },
                         "required": ["name", "path"],
                     },
-                    "description": "Downloaded attachments.",
+                    "description": (
+                        "Downloaded attachments, each at most 64 KiB. Those the message's 'attachments' header "
+                        "names are filed with it under ~/.a-mail/attachments/<id>/; links and secret names are refused."
+                    ),
                 },
             },
             "required": ["via", "body"],

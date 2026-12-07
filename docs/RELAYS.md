@@ -74,6 +74,36 @@ A carrier posts one message with the MCP tool `amail_post` (`via`, `params`, `bo
 
 The adapter has 30 seconds. Without an adapter, the `--file` input is the message itself.
 
+`amail post` exits with the codes `receive` uses ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#output-and-exit-codes)), and MCP `amail_post` prefixes its error with the same outcome:
+
+| Exit | `amail_post` error | Meaning | Carrier action |
+| :--- | :--- | :--- | :--- |
+| `0` | — | Filed, or already on the bus (`"duplicate": true`) | Remove the source |
+| `1` | `rejected:` | The request, the adapter or the message is refused, or an attachment breaks a rule below | **Do not retry**; keep the source and tell the user the reason |
+| `3` | `retry:` | A temporary failure, or another carrier is posting the same message | **Retry** on the next check |
+| `4` | `too_large:` | The message or an attachment is over 64 KiB, or the attachments pass this node's limits | **Do not retry**; keep the source and tell the user the reason |
+
+## Attachments
+
+A relay can deliver files with its message, such as the attachments of an email it fetched. The request's `attachments` lists every file the carrier downloaded, and the message the relay produces names the ones it delivers in its `attachments` header:
+
+```yaml
+attachments: [{"name": "report.pdf"}]
+```
+
+A request file the header does not name is the adapter's input only, as the Gmail Relay's one attachment, which holds the message body, is. Each named file must be in the request under that `name`. Relay mail is external, so each file keeps the 64 KiB message cap, and the files follow the rules node attachments follow ([`design/attachments.md`](design/attachments.md) §10):
+
+| Rule | Refused with |
+| :--- | :--- |
+| A link (macOS, Linux) or junction (Windows) at the file's path, or anything but a regular file | Exit `1` |
+| A file over 64 KiB (65,536 bytes) | Exit `4` |
+| A name that breaks the [name rules](RECEIVE-CONTRACT.md#what-the-message-declares), or two names that differ only in case | Exit `1` |
+| A secret name (`.env`, private keys, credential files, an `.npmrc` or `.pypirc` holding a credential), unless the owner lists it in `attachments.allow_names` | Exit `1` |
+| A `bytes` or `sha256` in the header that does not match the file, or a `kind` other than `file` | Exit `1` |
+| More than this node's `attachments.max_bytes` or `attachments.max_files` | Exit `4` |
+
+`post` checks every file before it writes anything, so a refused attachment refuses the whole post and leaves no message and no file. A post that passes copies the files to `~/.a-mail/attachments/<id>/<name>` (mode `0600`) and rewrites the header to `name`, `path` (the copy), `kind`, `bytes` and `sha256`, the fields a message carried between nodes has. `check`, `read` and the MCP tools list them inside the untrusted-content boundary, and `amail cleanup` removes them once the message leaves the bus.
+
 ## What the core enforces
 
 A relay cannot weaken these, whatever its adapter writes:
@@ -81,6 +111,7 @@ A relay cannot weaken these, whatever its adapter writes:
 - **Sender:** `from` is on one of the relay's `nodes`.
 - **Recipient:** `to` is a canonical local address, `[<ui>.]<harness>[/<scope>]`, with no `@<node>` and no alias, and its harness is registered. A `reply_to`, which replies follow, is on one of the relay's nodes.
 - **Message:** an `id` of 1-128 letters, digits, `.`, `_` or `-` starting with a letter or digit; UTF-8; at most 64 KiB after assembly.
+- **Attachments:** every file a request names is read without following a link and is at most 64 KiB; the ones the message delivers get the name rules and the secret names ([Attachments](#attachments)).
 - **Threading:** `created_at`, `thread_id` and `thread_name` (from the subject) are added when absent, so relay mail threads like any other mail.
 - **Once only:** an exclusive `state/posting/<id>` claim and the bus-wide `id` check file a message once, however many carriers post it. An `id` that already belongs to a message with other provenance is rejected, not treated as a duplicate.
 - **Provenance:** every message's `via` is recorded, under a lock and before the message is written, so `amail invoke` refuses it and the receiving session asks the user before acting on it.

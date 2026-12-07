@@ -53,7 +53,7 @@ Attachments live outside the message files ([RECEIVE-CONTRACT.md](RECEIVE-CONTRA
 
 | Leftover | Removed when | Kept when |
 | :--- | :--- | :--- |
-| `attachments/<id>/` | Its message is gone | It is under an hour old: `receive` moves the files before it files the message |
+| `attachments/<id>/` | Its message is gone | It is under an hour old: `receive` and a relay's `post` put the files in place before they file the message |
 | `state/staging/<node>/<id>/` | It was opened more than `attachments.staging_hours` ago (24 by default); its reservation goes with it | — |
 | `outbox/<node>/<id>.manifest.<name>.jsonl` | Its message has left the outbox | It is under an hour old: `send` writes the manifest before the message |
 
