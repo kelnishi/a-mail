@@ -13,6 +13,7 @@ All notable changes to **a-mail** are documented in this file.
 - A bare `/<scope>` with surrounding spaces (`list " /api"`, MCP `agent: " /api"`) was refused as an invalid address; it names the caller's harness in that scope.
 - `list --agent ""` was taken as no address, so `--agent "" --all` listed every session's mail; an empty address is an error on `list` and `read`. MCP `agent: "   "` is refused too; `agent: ""` means omitted.
 - MCP `amail_read` resolved the caller before checking the identifier, so a bad identifier without a caller reported the missing caller; it reports the identifier, as the CLI does. `amail_list` returned `agent` as given (`CLAUDE/Web`); it returns the normalized address.
+- On Windows, `amail invocation` (MCP `amail_invocation`) could report a background run `failed` after its reply had landed: a status check that found the worker gone and could not re-read the run's record, which the worker was replacing, marked the run from its stale copy. It leaves the record for a later read.
 
 ## [0.16.3] - 2026-12-07
 
