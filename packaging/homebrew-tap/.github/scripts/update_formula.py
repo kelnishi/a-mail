@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -29,7 +30,7 @@ PYPI_RELEASE_JSON = "https://pypi.org/pypi/a-mail-agents/{version}/json"
 
 # A release's version as a URL path segment: digits first, then PEP 440's characters, so a value
 # such as `../other` or `1.0?x` cannot reach another path or a query string.
-VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+!-]*$")
+VERSION_RE = re.compile(r"[0-9][0-9A-Za-z.+!-]*")
 
 # Failures that a later try can get past: the connection, the read, or a cut-off body.
 TRANSIENT = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError,
@@ -51,10 +52,15 @@ def fetch_release(version: str, wait: float, interval: float) -> dict:
     url = PYPI_RELEASE_JSON.format(version=urllib.parse.quote(version, safe=""))
     start = time.monotonic()
     deadline = start + wait
+    first = True
     while True:
+        # The first try always gets the full 30 s, so `--wait 0` makes one ordinary request; a retry
+        # gets no more than the time left.
         remaining = deadline - time.monotonic()
+        timeout = 30.0 if first else min(30.0, max(1.0, remaining))
+        first = False
         try:
-            data = fetch(url, timeout=min(30.0, max(1.0, remaining)))
+            data = fetch(url, timeout=timeout)
             if any(e.get("packagetype") == "sdist" for e in data.get("urls") or []):
                 return data
             reason = "has no sdist yet"
@@ -77,7 +83,7 @@ def release_version(raw: str) -> str:
     version = re.sub(r"^[vV]", "", raw.strip(), count=1)
     if not version:
         raise ValueError("--version is empty")
-    if not VERSION_RE.match(version) or ".." in version:
+    if not VERSION_RE.fullmatch(version) or ".." in version:
         raise ValueError(f"--version {raw!r} is not a release version")
     return version
 
@@ -108,10 +114,10 @@ def main(argv=None) -> int:
     parser.add_argument("--wait", type=float, default=600, help="Seconds to wait for --version (default 600).")
     parser.add_argument("--interval", type=float, default=30, help="Seconds between tries (default 30).")
     args = parser.parse_args(argv)
-    if not args.interval > 0:
-        parser.error("--interval must be more than 0")
-    if not args.wait >= 0:
-        parser.error("--wait must not be negative")
+    if not (math.isfinite(args.interval) and args.interval > 0):
+        parser.error("--interval must be a finite number of seconds more than 0")
+    if not (math.isfinite(args.wait) and args.wait >= 0):
+        parser.error("--wait must be a finite number of seconds, not negative")
     wanted = None
     if args.version is not None:
         try:

@@ -258,6 +258,23 @@ class FormulaUpdaterTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(sleeps), 2)
 
+    def test_a_zero_wait_makes_one_ordinary_request(self) -> None:
+        (monotonic, sleep), sleeps, _ = self._fake_clock()
+        timeouts = []
+
+        def urlopen(u, timeout=None):
+            timeouts.append(timeout)
+            return self._response({"info": {"version": "0.14.7"}, "urls": None})
+
+        with monotonic, sleep, self.assertRaises(SystemExit):
+            self._run_named(["--version", "0.14.7", "--wait", "0"], urlopen)
+        self.assertEqual(timeouts, [30.0])
+        self.assertEqual(sleeps, [])
+
+    def test_a_version_with_a_trailing_newline_does_not_match(self) -> None:
+        self.assertIsNone(update_formula.VERSION_RE.fullmatch("1.0\n"))
+        self.assertIsNotNone(update_formula.VERSION_RE.fullmatch("1!0.17.0rc1+local"))
+
     def test_a_version_is_quoted_into_the_url(self) -> None:
         calls = []
 
@@ -274,7 +291,8 @@ class FormulaUpdaterTests(unittest.TestCase):
 
         for args in (["--version", ""], ["--version", " "], ["--version", "v"], ["--version", "vv1.0"],
                      ["--version", "../x"], ["--version", "1.0?x"], ["--version", "1..0"], ["--version=-h"],
-                     ["--interval", "0"], ["--interval", "-1"], ["--wait", "-1"]):
+                     ["--interval", "0"], ["--interval", "-1"], ["--wait", "-1"], ["--interval", "inf"],
+                     ["--wait", "inf"], ["--wait", "nan"]):
             with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
                 self._run_named(args, urlopen)
             self.assertEqual(ctx.exception.code, 2, args)
