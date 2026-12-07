@@ -83,7 +83,7 @@ Each release:
 1. Merge the release's PR with `VERSION` in `bin/amail` and a `## [x.y.z]` section in `CHANGELOG.md`.
 2. Tag the merge commit and push the tag: `git tag vX.Y.Z <sha>` then `git push origin vX.Y.Z`.
 3. The workflow checks that the tag matches `VERSION`, is on `main` and has a CHANGELOG section, builds and checks the package, publishes it to PyPI through trusted publishing, and creates the GitHub Release.
-4. Run the tap's **Update a-mail** workflow by hand to pick the release up at once. Its daily schedule does the same, but GitHub turns a schedule off after 60 days without activity in the repository, so a release after a quiet stretch needs the manual run.
+4. Run the tap's **Update a-mail** workflow by hand with the release's version (`gh workflow run update-a-mail.yml -R kelnishi/homebrew-tap -f version=X.Y.Z`) to pick the release up at once. With the version named, the run waits for PyPI to serve that release; PyPI's CDN can answer with the previous version for some minutes after a release. The daily schedule reads the newest version, but GitHub turns a schedule off after 60 days without activity in the repository, so a release after a quiet stretch needs the manual run.
 
 The tap's files live in `packaging/homebrew-tap/`; copy a change there into the tap repository. `tests/test_release.py` covers the formula updater and the release-notes extraction.
 

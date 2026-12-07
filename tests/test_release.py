@@ -96,6 +96,64 @@ class FormulaUpdaterTests(unittest.TestCase):
         # Homebrew's ENV takes strings only; a Pathname there raised TypeError in `brew test`.
         self.assertNotIn("ENV[", self.formula.read_text(encoding="utf-8"))
 
+    def _response(self, data: dict):
+        import io
+        from unittest import mock
+
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = io.BytesIO(json.dumps(data).encode("utf-8"))
+        return resp
+
+    def test_a_named_version_waits_for_its_release_on_pypi(self) -> None:
+        import urllib.error
+        from unittest import mock
+
+        url = update_formula.PYPI_RELEASE_JSON.format(version="0.14.7")
+        missing = urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        no_sdist = {"info": {"version": "0.14.7"}, "urls": PYPI["urls"][:1]}
+        calls = []
+
+        def urlopen(u, timeout=None):
+            calls.append(u)
+            if len(calls) == 1:
+                raise missing
+            return self._response(no_sdist if len(calls) == 2 else PYPI)
+
+        self.output.write_text("", encoding="utf-8")
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen), \
+                mock.patch("time.sleep") as sleep, \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.output)}):
+            self.assertEqual(update_formula.main([str(self.formula), "--version", "v0.14.7"]), 0)
+        self.assertEqual(calls, [url] * 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertIn('url "https://files.example/a_mail-0.14.7.tar.gz"', self.formula.read_text(encoding="utf-8"))
+        self.assertIn("changed=true", self.output.read_text(encoding="utf-8"))
+
+    def test_a_named_version_that_never_appears_stops_with_the_formula_unchanged(self) -> None:
+        import urllib.error
+        from unittest import mock
+
+        before = self.formula.read_text(encoding="utf-8")
+        err = urllib.error.HTTPError(update_formula.PYPI_RELEASE_JSON, 404, "Not Found", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err), mock.patch("time.sleep"):
+            with self.assertRaises(SystemExit) as ctx:
+                update_formula.main([str(self.formula), "--version", "9.9.9", "--wait", "0"])
+        self.assertIn("9.9.9", str(ctx.exception))
+        self.assertEqual(self.formula.read_text(encoding="utf-8"), before)
+
+    def test_a_named_version_refuses_a_different_release(self) -> None:
+        from unittest import mock
+
+        with mock.patch("urllib.request.urlopen", return_value=self._response(PYPI)):
+            with self.assertRaises(SystemExit) as ctx:
+                update_formula.main([str(self.formula), "--version", "0.15.0"])
+        self.assertIn("0.15.0", str(ctx.exception))
+
+    def test_the_update_job_asks_for_the_version_the_check_found(self) -> None:
+        workflow = (TAP / ".github" / "workflows" / "update-a-mail.yml").read_text(encoding="utf-8")
+        self.assertIn("VERSION: ${{ needs.check.outputs.version }}", workflow)
+        self.assertIn('--version "$VERSION"', workflow)
+
     def test_the_formula_tests_the_version_it_installs(self) -> None:
         text = self.formula.read_text(encoding="utf-8")
         self.assertIn('assert_match "amail #{version}"', text)
