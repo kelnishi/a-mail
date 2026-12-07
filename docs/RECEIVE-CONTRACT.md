@@ -2,6 +2,8 @@
 
 What an external transport or gateway forwarder can rely on when it carries a-mail between machines: delivering into a bus, carrying a message's attachments, draining a bus's outbox, negotiating which transport does that, and answering ticket lookups. a-mail runs no transport of its own. Any program that carries files between machines and keeps this contract can carry mail; [`transports/ssh/`](../transports/ssh/README.md) is a reference implementation that nothing starts.
 
+This document is the `amail` command line's binding of the gateway protocol. The protocol itself, which a bus or transport not built from this repository follows, is specified in [spec/gateway.md](spec/gateway.md), with the message rules in [spec/bus.md](spec/bus.md); where this document and the specification cover the same rule, the specification is normative.
+
 ## Invocation
 
 ```text
@@ -16,32 +18,22 @@ amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expect
 
 ### Origin labels and what they prove
 
-A label is recorded as the message's origin and shown to the session that reads it. Two prefixes also say that the transport authenticated the sending node, and only mail with one of them can spend a ticket (`docs/ENDORSEMENTS.md`, Between nodes):
-
-| Label | What the transport verified | Spends a ticket |
-| :--- | :--- | :--- |
-| `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
-| `ssh:<node>` | The sender's SSH key is the one the receiving account's `authorized_keys` pins to `<node>` with a forced command | Yes |
-| anything else (`relay:…`, `guest:…`) | Whatever that transport states | No |
-
-A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node. A transport that cannot say what it verified uses another prefix.
+A label is recorded as the message's origin and shown to the session that reads it. Only `gateway:<node>` and `ssh:<node>` say that the transport authenticated the sending node, and only mail with one of them can spend a ticket; [spec/gateway.md §5](spec/gateway.md#5-origin-labels) has the table. For `ssh:<node>`, the receiving account's `authorized_keys` pins the sender's key to `<node>` with a forced command. A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 - `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
 ## Message format
 
-UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Markdown body.
+UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Markdown body. [spec/bus.md §1](spec/bus.md#1-the-message) states how it is read and written, and [§11.2](spec/bus.md#112-headers-that-route-or-identify) which headers `receive` refuses when repeated or padded, and which line-end characters it refuses in the frontmatter.
 
 - A leading UTF-8 byte-order mark (`U+FEFF`, commonly written by PowerShell and Windows editors) is stripped before parsing in `receive`, `read`/`list`/`check`, `config.json` loading, and `amail-notify.sh`.
 - CRLF is accepted for parsing. The message is stored **byte-for-byte as received**, except that a `spend_code` line is removed (see [Fields](#fields)).
-- Frontmatter is flat `key: value` lines (`null`/`~`, `true`/`false`, integers, `"double-quoted"`, `'single-quoted'`, or bare text). Lines without `:` and `#` comments are ignored.
-- Header lines end only at `\n` (after CRLF). `receive` refuses frontmatter holding a character that another line splitter treats as a line end (a carriage return not followed by a line feed, vertical tab, form feed, U+001C–U+001E, U+0085, U+2028, U+2029): a transport reading the same text with `str.splitlines()` or similar would otherwise see a header line a-mail does not.
-- `id`, `from`, `to`, `reply_to`, `ticket`, `spend_code` and `attachments` each appear at most once and start their line exactly (`from:`, never ` from:` or `from :`). A transport that checks the first copy while a parser keeps the last would let a message claim one sender and be stored as another, so `receive` refuses both forms.
 
 ## Fields
 
 | Field | Required by `receive` | Checked | Notes |
 | :--- | :--- | :--- | :--- |
+| `protocol` | No | A bare whole number from 1, one this bus accepts; otherwise exit `1`, naming both versions | Absent means bus protocol 1. `amail` 0.18.0 accepts protocol 1 ([spec/README.md](spec/README.md#protocol-versions)) |
 | `id` | **Yes** | Non-empty; no `/`, `\` or `..` | Duplicate key (matched against `id` only) |
 | `to` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Selects `inbox/<agent>/` |
 | `from` | **Yes** | `<agent>[/<project>][@<node>]` against the patterns below | Always validated regardless of `--file` source |
@@ -52,20 +44,9 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 | `attachments` | No | Names, sizes and digests against the staged files ([Attachments](#attachments)) | A one-line JSON array. From a relay's `post` it names the request files the message delivers ([From a relay](#from-a-relay)). With it, `receive` files the message only once the files are staged and verified, and rewrites each `path` to the received copy |
 | `thread_id`, `thread_name`, `in_reply_to`, `reply_to`, `priority`, `rsvp`, `model`, `tokens_*`, `status`, … | No | No | Stored byte-for-byte as sent |
 
-### Address Patterns (lowercased before matching)
+### Address Patterns
 
-Canonical format: `[<ui>.]<harness>[/<project>][@<node>]`. Requested models travel in the `requested_model` frontmatter header rather than in the address.
-
-- **`<harness>`** owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`.
-- **`<ui>.`** (e.g. `gemini.antigravity`, `desktop.claude`, `cli.claude`, `t3.claude`) scopes delivery within `inbox/<harness>/`: mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved; `amail check claude` sees it, `amail check t3.claude/my-repo` sees it, and `desktop.claude/my-repo` hides it.
-- `<harness>.<model>` addresses (the v0.2.0 format) are rejected by MCP `amail_send`/`amail_reply`; `receive` accepts messages from peers that use them.
-
-| Part | Pattern | Extra Rules |
-| :--- | :--- | :--- |
-| `<harness>` | `^[a-z0-9][a-z0-9_-]{0,31}$` | No dots (`agents add` enforces this) |
-| `<model>` *(after first `.`)* | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` (e.g. `fable-5-2`, `sonnet-4.6`) |
-| `<project>` (scope) | `^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
-| `<node>` | `^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$` | No `..`, no leading/trailing `.` |
+`to` and `from` follow [spec/bus.md §4](spec/bus.md#4-addressing): the grammar `[<ui>.]<harness>[/<project>][@<node>]`, each part's pattern, and how `<ui>.<harness>` is told from the v0.2.0 form `<harness>.<model>`, which `receive` accepts from peers and MCP `amail_send`/`amail_reply` refuse. `<harness>` owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`; mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved.
 
 ## Duplicates
 
@@ -103,7 +84,7 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | Delivered | Mark sent (`archive --status forwarded`) | `{"id", "duplicate": false, "state": "inbox/<agent>", "agent", "node", "via", "path"}`, plus `spend_code_bound` when the message carried a code and `attachments_dir` when it carried attachments | — |
 | `0` | Already on bus | Mark sent (idempotent retry) | `{"id", "duplicate": true, "state", "agent", "node", "via", "path"}` | — |
-| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
+| `1` | Rejected (malformed, bad `id`/`to`/`from`/`--via`, a routing key written twice or padded, a forbidden line-end character, a bus protocol this bus does not accept, wrong node, wrong sender node, unregistered agent, missing file) | **Do not retry** | nothing | `amail error: <reason>` |
 | `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
@@ -246,11 +227,11 @@ Two transports draining one outbox race to send and archive the same file, and t
 
 | Verb | Success (exit 0) | Refusal |
 | :--- | :--- | :--- |
-| `amail transport take --name <t> [--lookup '<argv JSON>'] [--ttl <s>] --json` | `{"granted": true, "name", "token", "epoch", "renew_every", "order", "holder"}` | exit `10`: `{"granted": false, "name", "order", "holder"}`, with no token |
+| `amail transport take --name <t> [--lookup '<argv JSON>'] [--ttl <s>] --json` | `{"granted": true, "name", "token", "epoch", "renew_every", "order", "holder", "protocol", "protocols"}` | exit `10`: `{"granted": false, "name", "order", "holder", "protocol", "protocols"}`, with no token |
 | `amail transport release --token <tok> --json` | `{"released": true, "name", "epoch"}` | exit `0`: `{"released": false, "reason"}` when the token is not current |
-| `amail transport status --json` | `{"holder", "order", "ticket_lookup": {"source", "argv"}, "history"}` | — |
+| `amail transport status --json` | `{"holder", "order", "ticket_lookup": {"source", "argv"}, "history", "protocol", "protocols"}` | — |
 
-`holder` is `{"name", "epoch", "since", "heartbeat_at", "expires_at", "ttl", "lookup", "fresh"}`, or `null` in `status` when no transport has held the lease.
+`holder` is `{"name", "epoch", "since", "heartbeat_at", "expires_at", "ttl", "lookup", "fresh"}`, or `null` in `status` when no transport has held the lease. `protocol` is the bus protocol this bus writes, and `protocols` the versions its `receive` accepts.
 
 - **Taking and renewing.** A take by the holder's own name renews the lease and keeps its token and epoch, so a restarted transport carries on; `--lookup` replaces the stored lookup when given. A refused take writes nothing, so a lower-ranked transport may repeat it at every interval.
 - **TTL.** `--ttl` is 15 to 1800 seconds (default 90). Renew every `renew_every` seconds (a third of the TTL, at least 5). Fencing, not the TTL, keeps delivery correct; the TTL sets how long mail waits after a holder stops without releasing.
@@ -259,13 +240,7 @@ Two transports draining one outbox race to send and archive the same file, and t
 
 ### Who holds it
 
-| Situation | Outcome |
-| :--- | :--- |
-| No holder, or the holder's heartbeat is older than its TTL | Any take is granted, with a new epoch and token |
-| The owner's `transport.order` ranks the taker above the holder | The taker pre-empts; the old holder's token stops working |
-| Otherwise | The holder keeps the lease; the take gets exit `10` |
-
-Names absent from `transport.order` rank after every name in it, in no order among themselves. The reference transport's name, `ssh`, ranks after every other name unless the order lists it.
+[spec/gateway.md §7.2](spec/gateway.md#72-who-holds-it) states who is granted the lease and who yields. The owner's order is `transport.order`, and a refused take exits `10`.
 
 ### Fencing
 
@@ -293,7 +268,7 @@ The keys a transport and its owner set. `amail config get <key> --json` prints `
 | `transport.ticket_lookup` | the owner, rarely | JSON argument array; overrides the holder's lookup. Without it, the fresh holder's `--lookup` is used, and a lapsed holder's never is |
 | `--lease`, `--lookup`, `--ttl` | the transport, per call | As above; a transport writes no config to negotiate |
 
-A transport gates on `amail --version` (`amail X.Y.Z`): the lease, `--lease`, ticket lookups and `ssh:` origins need 0.9.0 or later; `stage` and attachments need 0.16.0 or later.
+A transport gates on `amail --version` (`amail X.Y.Z`): the lease, `--lease`, ticket lookups and `ssh:` origins need 0.9.0 or later; `stage` and attachments need 0.16.0 or later; `protocol` in the lease handshake needs 0.18.0 or later. An `amail` that reports no `protocol` speaks bus protocol 1.
 
 ## Remaining Planned Work
 

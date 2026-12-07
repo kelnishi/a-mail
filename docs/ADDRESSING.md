@@ -2,6 +2,8 @@
 
 An address decides which sessions pick a message up, so it is the first thing to check when mail goes missing.
 
+This document explains the addressing rules that [spec/bus.md §4](spec/bus.md#4-addressing) states for every bus, and describes how `amail` derives a session's address and which routing settings it offers. Where the two cover the same rule, the specification is normative.
+
 ## Quick Reference
 
 An address names the harness whose sessions should pick a message up. You usually type just the harness, and a-mail adds the repository you are working in:
