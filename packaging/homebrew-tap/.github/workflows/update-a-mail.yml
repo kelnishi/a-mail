@@ -32,6 +32,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       changed: ${{ steps.formula.outputs.changed }}
       version: ${{ steps.formula.outputs.version }}
@@ -42,12 +43,13 @@ jobs:
         id: formula
         env:
           VERSION: ${{ inputs.version }}
-        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb ${VERSION:+--version "$VERSION"}
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb ${VERSION:+--version="$VERSION"}
 
   update:
     needs: check
     if: needs.check.outputs.changed == 'true'
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -55,7 +57,7 @@ jobs:
         id: formula
         env:
           VERSION: ${{ needs.check.outputs.version }}
-        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb --version "$VERSION"
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb --version="$VERSION"
 
       - name: Install, test and audit it
         if: steps.formula.outputs.changed == 'true'
