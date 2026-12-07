@@ -2,6 +2,27 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.16.3] - 2026-12-07
+
+### Changed
+
+- The README is reorganised for first-time users: the install commands come first, then a two-session round trip, Getting Started (set up, send, check, read the reply) with who sees mail on a shared repository, first-run troubleshooting, Going Further and a policy summary.
+- The README's reference lives in `docs/`. It moved there in 0.13.5, which had no entry for it:
+
+  | README section | Where it is |
+  | :--- | :--- |
+  | Requirements, setup details, Windows, installer options, updating, uninstalling | [docs/INSTALL.md](docs/INSTALL.md) |
+  | Addressing quick reference, routing rules, routing preferences and aliases | [docs/ADDRESSING.md](docs/ADDRESSING.md) |
+  | CLI usage, subagent runs | [docs/CLI.md](docs/CLI.md) |
+  | Invoking a subagent, approving work ahead of time, the Gmail Relay, multi-machine forwarding, T3 Code | [docs/GUIDE.md](docs/GUIDE.md) |
+  | The bus and its components | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+  | Policy, vendor terms, refusals | [docs/POLICY.md](docs/POLICY.md) |
+  | Running tests in CI | [CONTRIBUTING.md](CONTRIBUTING.md) |
+
+- First-run troubleshooting covers `amail` missing from `PATH` after pipx or uv, setup finding no harness, MCP tools that appear only after the app restarts, and Antigravity reaching Gmail only outside its sandbox, which [docs/GUIDE.md](docs/GUIDE.md#sending-from-a-chat-gmail-relay) also states.
+- Going Further links relays, attachments, endorsements and tickets, the gateway contract and `amail config`.
+- The policy summary adds that mail carries no secrets and that scope separates mail, not people.
+
 ## [0.16.2] - 2026-12-07
 
 ### Added
