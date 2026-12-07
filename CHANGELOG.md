@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.17.1] - 2026-12-07
+
+### Fixed
+
+- A standing endorsement's minter started its claim wait again only after replying, so requests sent together waited for the first to finish, and long work let the endorsement go stale. The skill has the minter drain queued requests (`amail_claim` with `timeout_ms: 0` until `timeout`) and start the background wait again before doing the work. The last step names `amail_close` beside `amail_reply`, for a request whose deliverable is on a PR.
+- `/a-mail` gated mail the session's own endorsement already covered. When `endorsements.holding` is non-empty, the check claims that mail first and works it under the endorsement; only what is left goes through the approval gate, always as the harness's multiple-choice dialog.
+- A PR-bound request sent `rsvp: no` without a ticket was never claimed, since a minter's claim skips untagged `rsvp: no` requests. Sending with a ticket says to pass `--ticket <id>` for such a request on a standing ticket.
+- The mint card did not say that requests outside the owner's words wait for approval. It says so, and a standing endorsement for one project-scoped address offers "Expect anything from <who>" as a second choice, never the default.
+- An Antigravity session tried its background `amail claim` inside the sandbox first, where it cannot run the CLI or write `~/.a-mail`. The skill starts it outside the sandbox on the first try, as one fixed command; `docs/INSTALL.md` covers Antigravity's single MCP grant, `mcp(a-mail/*)`, and the wait's own approval.
+- A session that carried the Gmail Relay without a connected Gmail connector skipped the relay without a word, so chat mail sat in Gmail with no sign of why. It tells the user once per check and says how to connect the connector; the carrier stops on a connection or sign-in error and leaves the drafts for the next check, and relay setup ends by confirming the code session's connector.
+- `AGENTS.md` sent reviewers to an extracted copy of each commit. Reviewers read with `git show` and `git diff`, and extract a copy only to run the tests.
+
 ## [0.17.0] - 2026-12-07
 
 ### Changed
