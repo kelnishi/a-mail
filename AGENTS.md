@@ -16,7 +16,12 @@ This guide applies to AI coding agents working in the **a-mail** repository.
 
 ## Multi-Agent Hygiene
 
-- **Keep working trees clean**: Only one agent should edit, stage, or commit in a given checkout at a time. When reviewing code in a shared checkout, read and test against an isolated snapshot rather than modifying the live working tree:
+- **Keep working trees clean**: Only one agent should edit, stage, or commit in a given checkout at a time. A reviewer reads the commit under review from git, which needs no copy and leaves the live working tree alone:
+  ```bash
+  git show <sha>:<path>      # a file as the commit has it
+  git diff <base> <sha>      # the change under review
+  ```
+  Extract a copy only to run the tests, into a fresh folder:
   ```bash
   git archive <sha> | tar -x -C "$(mktemp -d)"
   ```
