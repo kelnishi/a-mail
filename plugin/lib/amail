@@ -31,7 +31,7 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.16.1"
+VERSION = "0.17.0"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -5256,6 +5256,7 @@ def deliver_inbound(
     allow_unregistered: bool,
     expected_from_node: Optional[str] = None,
     carry_attachments: bool = False,
+    relay_files: Optional[List[Tuple[str, bytes]]] = None,
 ) -> Dict[str, Any]:
     """Validate an inbound message and write it byte-for-byte into inbox/<harness>/.
 
@@ -5264,6 +5265,8 @@ def deliver_inbound(
     returns `duplicate: True` and writes nothing. With carry_attachments (`receive`), a message
     from another node whose frontmatter has `attachments` needs them staged (`amail stage`); they
     are verified and moved to attachments/<id>/ and the header's paths rewritten before filing.
+    With relay_files (`post`), the header already names attachments/<id>/ and holds each file's
+    size and digest (relay_carried_attachments); the files are written there before filing.
     """
     local_node = get_local_node(cfg)
     checked = check_inbound_message(
@@ -5281,12 +5284,16 @@ def deliver_inbound(
     from_agent, from_scope, from_node = checked["from"]
     to_harness = checked["to_harness"]
     has_attachments = meta.get("attachments") not in (None, "", [])
-    if has_attachments and not carry_attachments:
+    if has_attachments and not carry_attachments and not relay_files:
         raise AmailError(
             "This path files no 'attachments' header: attachments arrive from another node through "
-            "`amail stage` and `amail receive`."
+            "`amail stage` and `amail receive`, and from a relay through `amail post`."
         )
-    staged_from = from_node if has_attachments and from_node and from_node != local_node else None
+    if relay_files and not has_attachments:
+        raise AmailError("The relay files name no attachment in the message's 'attachments' header.")
+    staged_from = (
+        from_node if carry_attachments and has_attachments and from_node and from_node != local_node else None
+    )
 
     # Idempotent delivery (id-only lookup; 1 or more matches count as duplicate). Provenance is
     # recorded before the message is written, so an existing message with this id and other
@@ -5329,6 +5336,9 @@ def deliver_inbound(
             home, cfg, staged_from, msg_id, raw_bytes, raw_content, meta
         )
         raw_bytes = raw_content.encode("utf-8")
+    elif relay_files:
+        attachments_dir = file_relay_attachments(home, msg_id, relay_files)
+        carried = attachment_summary(meta.get("attachments"))
     elif has_attachments:
         carried = attachment_summary(meta.get("attachments"))
 
@@ -5560,9 +5570,10 @@ def _is_staging_link(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def secret_name_reason(path: Path, name: str) -> Optional[str]:
+def secret_name_reason(path: Path, name: str, content: Optional[bytes] = None) -> Optional[str]:
     """What kind of secret a file's name says it holds, or None. A name check with two small content
-    checks (.npmrc and .pypirc), not a scan."""
+    checks (.npmrc and .pypirc), not a scan. content, when given, is the file's bytes already read,
+    so the check sees exactly what will be filed."""
     lower = name.lower()
     if lower == ".env" or (lower.startswith(".env.") and lower not in SECRET_ENV_ALLOWED):
         return "an environment file"
@@ -5571,11 +5582,14 @@ def secret_name_reason(path: Path, name: str) -> Optional[str]:
     if lower in SECRET_CREDENTIAL_NAMES:
         return "a credential file"
     if lower in (".npmrc", ".pypirc"):
-        try:
-            with open(path, "rb") as fh:
-                text = fh.read(1024 * 1024).decode("utf-8", errors="replace")
-        except OSError:
-            text = ""
+        if content is not None:
+            text = content[: 1024 * 1024].decode("utf-8", errors="replace")
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    text = fh.read(1024 * 1024).decode("utf-8", errors="replace")
+            except OSError:
+                text = ""
         if lower == ".npmrc" and NPMRC_CREDENTIAL_RE.search(text):
             return "an .npmrc holding a credential line (_authToken, _auth or _password)"
         if lower == ".pypirc" and PYPIRC_CREDENTIAL_RE.search(text):
@@ -5583,10 +5597,10 @@ def secret_name_reason(path: Path, name: str) -> Optional[str]:
     return None
 
 
-def _refuse_secret(path: Path, name: str, rel: str, allow: Set[str]) -> None:
+def _refuse_secret(path: Path, name: str, rel: str, allow: Set[str], content: Optional[bytes] = None) -> None:
     if name in allow or rel in allow:
         return
-    reason = secret_name_reason(path, name)
+    reason = secret_name_reason(path, name, content)
     if reason:
         raise AmailError(
             f"Refusing to attach {rel}: its name says it is {reason}. Leave it out, or have the owner add "
@@ -6901,24 +6915,148 @@ def _claim_relay_post(home: Path, msg_id: str) -> Optional[Path]:
     return None
 
 
-def _relay_attachments(items: List[Tuple[str, str]]) -> List[Dict[str, str]]:
-    attachments: List[Dict[str, str]] = []
-    for name, path_text in items:
-        if not name or any(ord(ch) < 32 for ch in name):
-            raise AmailError(f"Invalid attachment name {name!r}.")
-        path = Path(path_text).expanduser()
-        try:
-            size = path.stat().st_size
-        except FileNotFoundError as exc:
-            raise AmailError(f"Attachment {name!r} not found: {path}") from exc
-        except OSError as exc:
-            raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
-        if size > MAX_MESSAGE_BYTES:
-            raise AmailTooLargeError(
-                f"Attachment {name!r} exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)."
+# Relay mail is external, so each file a relay carries keeps the message's own cap.
+RELAY_ATTACHMENT_MAX_BYTES = MAX_MESSAGE_BYTES
+
+
+def _relay_link_refusal(path: Path) -> AmailError:
+    return AmailError(
+        f"Refusing to attach {path}: it is a link, and following it would send whatever it points at. "
+        "Post the file itself."
+    )
+
+
+def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
+    """One file a relay fetched, read once, so the checks see the bytes that are filed. A link or
+    junction at the path, anything but a regular file, and a file over 64 KiB are refused."""
+    if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise AmailError(f"Invalid attachment name {name!r}.")
+    path = Path(os.path.abspath(os.path.expanduser(path_text)))
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise AmailError(f"Attachment {name!r} not found: {path}") from exc
+    except OSError as exc:
+        raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
+    if _is_sent_link(st):
+        raise _relay_link_refusal(path)
+    if not _stat.S_ISREG(st.st_mode):
+        raise AmailError(f"Cannot attach {path}: it is not a regular file.")
+    too_large = AmailTooLargeError(
+        f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
+    )
+    if st.st_size > RELAY_ATTACHMENT_MAX_BYTES:
+        raise too_large
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _relay_link_refusal(path) from exc
+        raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as fh:
+        if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise AmailError(f"Cannot attach {path}: it is not a regular file.")
+        data = fh.read(RELAY_ATTACHMENT_MAX_BYTES + 1)
+    if len(data) > RELAY_ATTACHMENT_MAX_BYTES:
+        raise too_large
+    return path, data
+
+
+def _relay_attachments(items: List[Tuple[str, str]]) -> List[Tuple[str, Path, bytes]]:
+    """(name, path, bytes) for every file in a post request."""
+    return [(name, *_read_relay_attachment(name, path_text)) for name, path_text in items]
+
+
+def relay_carried_attachments(
+    home: Path, cfg: Dict[str, Any], text: str, msg_id: str, files: List[Tuple[str, Path, bytes]]
+) -> Tuple[str, List[Tuple[str, bytes]]]:
+    """The request files a relay's message carries: those its `attachments` header names. Each gets
+    the name rules, the secret names and the node's limits that node attachments get, and the header
+    is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
+    message text and the (name, bytes) to file. A request file the header does not name is the
+    adapter's input only."""
+    meta, _ = parse_message_text(text)
+    raw = meta.get("attachments")
+    if raw is None or raw == "" or raw == []:
+        return text, []
+    if not isinstance(raw, list):
+        raise AmailError("The relay message's 'attachments' header is not a JSON array.")
+    validate_attachment_message_id(msg_id)
+    allow = set(attachment_settings(cfg)["allow_names"])
+    folder = attachments_root(home) / msg_id
+    entries: List[Dict[str, Any]] = []
+    carried: List[Tuple[str, bytes]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise AmailError("Each attachment in the relay message's 'attachments' header needs a string 'name'.")
+        name = item["name"]
+        problem = attachment_path_problem(name)
+        if problem:
+            raise AmailError(
+                f"Cannot attach {name!r}: its name breaks the attachment name rules ({problem}). "
+                "Post it under a portable name."
             )
-        attachments.append({"name": name, "path": str(path.resolve())})
-    return attachments
+        if item.get("kind", "file") != "file":
+            raise AmailError(f"Attachment {name!r} has kind {item.get('kind')!r}; a relay carries files only.")
+        matches = [(path, data) for n, path, data in files if n == name]
+        if not matches:
+            raise AmailError(f"The relay message names attachment {name!r}, which the post request does not carry.")
+        if len(matches) > 1:
+            raise AmailError(f"The post request carries {len(matches)} files named {name!r}.")
+        path, data = matches[0]
+        _refuse_secret(path, name.rsplit("/", 1)[-1], name, allow, data)
+        digest = hashlib.sha256(data).hexdigest()
+        if item.get("bytes") is not None and item.get("bytes") != len(data):
+            raise AmailError(f"Attachment {name!r} holds {len(data)} bytes; the relay message declares {item.get('bytes')!r}.")
+        if item.get("sha256") is not None and str(item.get("sha256")).lower() != digest:
+            raise AmailError(f"Attachment {name!r} does not match the digest the relay message declares.")
+        entries.append({
+            "name": name,
+            "path": str(folder.joinpath(*name.split("/"))),
+            "kind": "file",
+            "bytes": len(data),
+            "sha256": digest,
+        })
+        carried.append((name, data))
+    conflict = attachment_conflict([e["name"] for e in entries])
+    if conflict:
+        raise AmailError(f"Attachment names must be unique in a message, ignoring case: {conflict}.")
+    check_attachment_limits(parse_declared_attachments({"attachments": entries}), attachment_settings(cfg))
+    return replace_frontmatter_value(text, "attachments", json.dumps(entries, ensure_ascii=False)), carried
+
+
+def file_relay_attachments(home: Path, msg_id: str, carried: List[Tuple[str, bytes]]) -> Path:
+    """Write a relay message's files to attachments/<id>/, as `receive` leaves a carried message's:
+    built in a fresh folder beside it, then renamed into place, so the folder is whole or absent.
+    Files are 0600, created exclusively and never through a link."""
+    root = safe_dirs(attachments_root(home), [], create=True)
+    assert root is not None
+    final = root / msg_id
+    build = root / f".post.{msg_id}.{secrets.token_hex(4)}"
+    try:
+        os.mkdir(build, 0o700)
+        for name, data in carried:
+            parts = name.split("/")
+            parent = safe_dirs(build, parts[:-1], create=True)
+            assert parent is not None
+            fd = _open_append_no_follow(build, parent, parts[-1])
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        if os.path.lexists(final):
+            remove_tree_no_follow(final)  # left by an earlier post of this id that never filed its message
+        _replace_with_retry(build, final)
+    except (OSError, AmailError) as exc:
+        try:
+            remove_tree_no_follow(build)
+        except OSError:
+            pass
+        if isinstance(exc, AmailError):
+            raise
+        raise AmailTemporaryError(f"Failed to write attachments to {final}: {exc}") from exc
+    return final
 
 
 def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[str, str]]]:
@@ -6971,7 +7109,7 @@ def post_relay_message(
         )
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
-    attachments = _relay_attachments(attachment_items)
+    files = _relay_attachments(attachment_items)
 
     if relay["adapter_command"]:
         try:
@@ -6984,7 +7122,7 @@ def post_relay_message(
                 "relay": relay["name"],
                 "params": params,
                 "body": body_text,
-                "attachments": attachments,
+                "attachments": [{"name": name, "path": str(path.resolve())} for name, path, _ in files],
                 "max_bytes": MAX_MESSAGE_BYTES,
             },
         )
@@ -6993,6 +7131,9 @@ def post_relay_message(
         raw = body_bytes
 
     raw_bytes, msg_id = finalize_relay_message(raw, relay, cfg)
+    # Every refusal happens here, before the claim and before anything is written.
+    text, carried = relay_carried_attachments(home, cfg, raw_bytes.decode("utf-8"), msg_id, files)
+    raw_bytes = text.encode("utf-8")
     if len(raw_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(
             f"The assembled relay message ({len(raw_bytes)} bytes) exceeds maximum allowed size "
@@ -7013,6 +7154,7 @@ def post_relay_message(
             via=relay["via"],
             expected_node=None,
             allow_unregistered=False,
+            relay_files=carried,
         )
     finally:
         if marker is not None:
@@ -14909,7 +15051,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--attachment",
         action="append",
         metavar="NAME=PATH",
-        help="An attachment as its file name and local path (repeatable).",
+        help=(
+            "A downloaded file as its name and local path (repeatable), at most 64 KiB. The files the "
+            "message's attachments header names are filed with it under attachments/<id>/."
+        ),
     )
     p_post.add_argument(
         "--file",

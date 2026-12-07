@@ -2,7 +2,7 @@
   "name": "a-mail",
   "displayName": "a-mail",
   "description": "Hand work between Claude Code, Codex and Antigravity sessions through a local mailbox. Every request waits for your approval, and nothing leaves your machine.",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "logo": "./assets/logo.png",
   "suggestedPrompts": [
     "Check my a-mail",
