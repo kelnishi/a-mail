@@ -2,7 +2,11 @@
 
 All notable changes to **a-mail** are documented in this file.
 
-## [0.16.5] - 2026-12-07
+## [0.17.0] - 2026-12-07
+
+### Changed
+
+- **Relay adapters get bytes, not paths.** Each request file reaches the adapter as `content_base64`, the bytes `post` read and checked; the request no longer carries `path`. An adapter that opened `path` read the file again after the check, when it could have changed. **Upgrade:** a relay adapter that reads `path` must decode `content_base64` instead, as the Gmail Relay's does.
 
 ### Fixed
 
@@ -11,7 +15,6 @@ All notable changes to **a-mail** are documented in this file.
 - A request file with more than one hard link was read and filed; it is refused.
 - A FIFO swapped in at a request file's path after its check made `post` wait forever on the open, and on Windows, where the open follows links, a link swapped in there was followed. The open does not wait, and a file other than the one checked is refused.
 - A request path through a linked folder or junction (`downloads/sub` pointing at `/etc`) was followed. It is refused, except a link root owns when a-mail does not run as root, such as macOS's `/tmp`.
-- An adapter got each request file as a path and opened it again after `post` had checked it. It gets the checked bytes as `content_base64`; a relay adapter that reads `path` must read `content_base64` instead, as the Gmail Relay's does.
 - `notes.txt` read from a file named `.env` was filed: the secret names were checked on the header's name only. The file's own name is checked too; the `.pypirc` check matches `Password =` in any case, and both content checks see past a byte-order mark.
 - A relay message id, or an attachment message id, that names a Windows device (`CON`, `nul.1`) passed, though Windows cannot create the claim file or the attachments folder under that name. It is refused.
 - `attachments/<id>/` stayed behind when filing a relay message failed after its files were written; it is removed.
