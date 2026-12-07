@@ -6,11 +6,21 @@ name: Update a-mail
 # ten times Linux minutes outside public repositories, so the daily check stays on Linux and macOS
 # runs once per release. It writes to this repository with its own GITHUB_TOKEN, so no credential is
 # stored anywhere.
+#
+# PyPI's CDN can answer with the version before a release for some minutes after it. A manual run
+# right after a release names it (`-f version=0.16.4`), and the check waits for that release's own
+# JSON instead of reading the newest. The macOS job then asks for the version the check found, so
+# a stale answer there cannot turn the update into a silent no-op.
 
 on:
   schedule:
     - cron: "23 7 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release to point the formula at (waits up to 10 minutes for PyPI); empty means the newest"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -30,7 +40,9 @@ jobs:
 
       - name: Compare the formula with the newest sdist
         id: formula
-        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb ${VERSION:+--version "$VERSION"}
 
   update:
     needs: check
@@ -39,9 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Point the formula at the newest sdist
+      - name: Point the formula at the version the check found
         id: formula
-        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: python3 .github/scripts/update_formula.py Formula/a-mail.rb --version "$VERSION"
 
       - name: Install, test and audit it
         if: steps.formula.outputs.changed == 'true'
