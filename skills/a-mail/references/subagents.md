@@ -18,8 +18,9 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
      summarized it and obtained explicit human approval via **Workflow 2**.
    - **Mail an endorsement holds is refused**: a request a minter released to
      the owner (even after the endorsement ends), mail that names a ticket
-     (`send --ticket --invoke` always), and mail to an address whose live
-     endorsement's session will see it. The refusal names `--even-if-held` /
+     (`send --ticket --invoke` always), and mail a live endorsement's claim
+     takes (its spender's untagged request to its minter, sent after the
+     mint, not a reply or `rsvp: no`). The refusal names `--even-if-held` /
      `even_if_held: true`; pass it only when the owner asks for the run anyway.
      It never replaces `--approved` / `human_approved`.
    - **Runs are asynchronous over MCP**: `amail_invoke` and

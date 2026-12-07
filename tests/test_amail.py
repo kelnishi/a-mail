@@ -6595,7 +6595,7 @@ emit({"status": "SUCCESS", "response": "Done."})
             "--tickets", "3", "--expires", "2h", "--json",
         ).stdout)["id"]
 
-    def test_invoke_refuses_mail_to_an_address_whose_live_endorsement_will_see_it(self) -> None:
+    def test_invoke_refuses_mail_a_live_endorsements_claim_takes(self) -> None:
         eid = self._held_setup()
         inbox = self.home / "inbox" / "antigravity"
         refused = self.run_amail(
@@ -6603,13 +6603,13 @@ emit({"status": "SUCCESS", "response": "Done."})
             "--body", "b", "--invoke", expect_ok=False,
         )
         self.assertEqual(refused.returncode, 1)
-        self.assertIn(f"holds live endorsement {eid}", refused.stderr)
+        self.assertIn(f"live endorsement {eid} (minted by cli.antigravity/my-repo for claude/my-repo) covers it", refused.stderr)
         self.assertIn("--even-if-held", refused.stderr)
         self.assertEqual(list(inbox.glob("*.md")), [], "a refused send --invoke writes nothing")
         # An existing message to that address is refused on invoke too, by its sender as by anyone.
         plain = self._send_to_agy("Plain")
         refused = self.run_amail("invoke", plain["id"], "--from", "cli.claude/my-repo", expect_ok=False)
-        self.assertIn(f"holds live endorsement {eid}", refused.stderr)
+        self.assertIn(f"live endorsement {eid} (minted by cli.antigravity/my-repo for claude/my-repo) covers it", refused.stderr)
         # The override runs it; it never stands in for the approval check.
         unapproved = self.run_amail("invoke", plain["id"], "--from", "cli.codex/x", "--even-if-held", expect_ok=False)
         self.assertIn("does not match message sender", unapproved.stderr)
@@ -6709,8 +6709,11 @@ emit({"status": "SUCCESS", "response": "Done."})
             return stale if len(calls) == 1 else real_find(home, ident, *a, **k)
 
         mod.find_message = find_once_stale
-        with self.assertRaises(mod.AmailAlreadyArchived) as caught:
-            mod._move_core(self.home, sent["id"], "archive", status="completed", archived_by="t3.claude/my-repo")
+        try:
+            with self.assertRaises(mod.AmailAlreadyArchived) as caught:
+                mod._move_core(self.home, sent["id"], "archive", status="completed", archived_by="t3.claude/my-repo")
+        finally:
+            mod.find_message = real_find
         self.assertEqual(caught.exception.info["archived_by"], "cli.claude/my-repo")
         self.assertIn('archived_by: "cli.claude/my-repo"', Path(moved["path"]).read_text(encoding="utf-8"))
 
@@ -6783,6 +6786,167 @@ emit({"status": "SUCCESS", "response": "Done."})
         self.assertIn("this session minted: claim first", text)
         self.assertLess(text.index("claim first"), text.index("unread message"))
         self.assertIn("amail claim --timeout 0 --json", text)
+
+    def test_an_archive_publishes_only_its_final_file(self) -> None:
+        from unittest import mock
+
+        self.run_amail("init")
+        mod = self._load_amail_module()
+        archive = self.home / "archive"
+
+        def send(subject: str) -> dict:
+            return json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", subject,
+                                       "--body", "b", "--json").stdout)
+
+        # A concurrent `wait` sees each file archive/ holds: only the rewritten one, never a spend code.
+        sent = send("Forward")
+        _, path, meta, body = mod.find_message(self.home, sent["id"])
+        meta["spend_code"] = "ABC-123"
+        mod.atomic_write_text(path, mod.render_message(meta, body))
+        real_replace = os.replace
+        published = []
+
+        def watching(src, dst):
+            real_replace(src, dst)
+            target = Path(dst)
+            if target.suffix == ".md" and archive in target.parents:
+                published.append(mod.parse_message_file(target)[0])
+
+        with mock.patch.object(os, "replace", watching):
+            mod._move_core(self.home, sent["id"], "archive", status="forwarded", archived_by="cli.claude/my-repo")
+        self.assertTrue(published)
+        for seen in published:
+            self.assertEqual((seen.get("status"), seen.get("archived_by")), ("forwarded", "cli.claude/my-repo"))
+            self.assertTrue(seen.get("archived_at"))
+            self.assertNotIn("spend_code", seen)
+
+        # A rewrite that fails leaves the message where it was, and nothing in archive/.
+        failed = send("Full disk")
+        real_write = mod.atomic_write_text
+
+        def full_disk(target, content, mode=0o600):
+            if archive in Path(target).parents:
+                raise OSError(28, "No space left on device")
+            return real_write(target, content, mode=mode)
+
+        with mock.patch.object(mod, "atomic_write_text", full_disk):
+            with self.assertRaises(OSError):
+                mod._move_core(self.home, failed["id"], "archive", status="completed", archived_by="cli.claude/my-repo")
+        self.assertTrue(mod.find_message(self.home, failed["id"])[0].startswith("inbox"))
+        self.assertEqual([p.name for p in archive.rglob("*") if p.is_file() and p.name != Path(sent["path"]).name], [])
+
+        # A file a reader holds open on Windows is renamed with retries, with or without a rewrite.
+        for status in (None, "completed"):
+            busy = send(f"Busy {status}")
+            name = Path(busy["path"]).name
+            refused_once = []
+
+            def held_open(src, dst):
+                if Path(src).name == name and not refused_once:
+                    refused_once.append(src)
+                    raise PermissionError(13, "The process cannot access the file")
+                real_replace(src, dst)
+
+            with mock.patch.object(mod, "_REPLACE_RETRY_ON_PERMISSION", True), \
+                    mock.patch.object(os, "replace", held_open):
+                moved = mod._move_core(self.home, busy["id"], "archive", status=status)
+            self.assertTrue(refused_once, status)
+            self.assertTrue(Path(moved["path"]).is_file(), status)
+
+    def test_send_invoke_resolves_the_recipient_as_send_does_before_writing(self) -> None:
+        eid = self._held_setup()
+        inbox = self.home / "inbox" / "antigravity"
+        # routing.inherit_scope (on by default) sends a bare harness to the sender's project.
+        refused = self.run_amail("send", "--from", "cli.claude/my-repo", "--to", "antigravity", "--subject", "Held",
+                                 "--body", "b", "--invoke", expect_ok=False)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn(f"endorsement {eid}", refused.stderr)
+        self.assertEqual(list(inbox.glob("*.md")), [], "a refused send --invoke writes nothing")
+        # routing.inherit_ui sends to the sender's UI, which is not the minter's.
+        self.run_amail("config", "set", "routing.inherit_ui", "true")
+        ran = json.loads(self.run_amail(
+            "send", "--from", "desktop.claude/my-repo", "--to", "antigravity/my-repo", "--subject", "Other UI",
+            "--body", "b", "--invoke", "--json").stdout)
+        self.assertEqual(ran["to"], "desktop.antigravity/my-repo")
+        self.assertTrue(ran["invocation"]["reply"])
+
+    def test_invoke_is_refused_only_for_mail_the_live_endorsement_would_claim(self) -> None:
+        self.env["AMAIL_SESSION_ID"] = "held-test-session"
+        self._enable_agy_mock("agy_held", 'read_brief()\nemit({"status": "SUCCESS", "response": "Done."})\n')
+
+        def mint(*extra: str) -> str:
+            return json.loads(self._as(
+                "cli.antigravity/my-repo", "endorse", *extra, "--words", "review the parser", "--tickets", "3",
+                "--expires", "2h", "--json").stdout)["id"]
+
+        def revoke(eid: str) -> None:
+            self._as("cli.antigravity/my-repo", "endorse", "--revoke", eid, "--json")
+
+        early = self._send_to_agy("Before the mint")
+        # Another spender's mail, and untagged mail to an endorsement that needs spend codes.
+        other = mint("--for", "codex/other")
+        self.assertTrue(self._send_to_agy("Not the spender", "--invoke")["invocation"]["reply"])
+        revoke(other)
+        coded = mint("--for", "claude/my-repo", "--spend-codes")
+        self.assertTrue(self._send_to_agy("No code", "--invoke")["invocation"]["reply"])
+        revoke(coded)
+        # A reply, rsvp: no, and mail from before the mint.
+        eid = mint("--for", "claude/my-repo")
+        self.assertTrue(self._send_to_agy("FYI", "--rsvp", "no", "--invoke")["invocation"]["reply"])
+        self.assertTrue(self._send_to_agy("Re", "--in-reply-to", early["id"], "--invoke")["invocation"]["reply"])
+        ran = json.loads(self.run_amail("invoke", early["id"], "--from", "cli.claude/my-repo", "--json").stdout)
+        self.assertEqual(ran["reply"]["from"], "cli.antigravity/my-repo")
+        # Mail the claim takes is refused; for an existing message the refusal does not say to send it.
+        plain = self._send_to_agy("Plain")
+        refused = self.run_amail("invoke", plain["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"endorsement {eid}", refused.stderr)
+        self.assertNotIn("Send it without --invoke", refused.stderr)
+        sending = self.run_amail("send", "--from", "cli.claude/my-repo", "--to", "antigravity/my-repo", "--subject",
+                                 "Plain too", "--body", "b", "--invoke", expect_ok=False)
+        self.assertIn("Send it without --invoke", sending.stderr)
+
+    def test_retract_records_who_archived_it_without_from(self) -> None:
+        self.run_amail("init")
+        for extra in ((), ("--force",)):
+            sent = json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", "Oops",
+                                       "--body", "b", "--json").stdout)
+            out = json.loads(self._as("cli.codex/x", "retract", sent["id"], *extra, "--json").stdout)
+            self.assertIn('archived_by: "cli.codex/x"', Path(out["path"]).read_text(encoding="utf-8"), extra)
+
+    def test_wait_from_takes_aliases_a_bare_scope_and_this_node_only(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        agy = json.loads(self._as("cli.antigravity/a-mail", "send", "--to", "cli.claude/a-mail", "--subject", "Agy",
+                                  "--body", "b", "--json").stdout)
+
+        def woke(*args: str) -> str:
+            return json.loads(self._as("cli.claude/a-mail", "wait", *args, "--timeout", "0", "--json").stdout)["message"]["id"]
+
+        for given in ("agy/a-mail", "agy", "Neon"):
+            self.assertEqual(woke("--from", given), agy["id"], given)
+        self._as("cli.claude/a-mail", "close", agy["id"])
+        other = json.loads(self._as("claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Other",
+                                    "--body", "b", "--json").stdout)
+        # A bare /<scope> names the waiter's harness in that project, on --from and --agent.
+        self.assertEqual(woke("--from", "/other"), other["id"])
+        self.assertEqual(woke("--from", "/other", "--agent", "/a-mail"), other["id"])
+        # This node's name, in any case, is this inbox; a waiter on another node is refused.
+        self.assertEqual(woke("--from", "claude/other", "--agent", "cli.claude/a-mail@MAC"), other["id"])
+        away = self._as("cli.claude/a-mail", "wait", "--from", "claude/other", "--agent", "cli.claude/a-mail@gpu-box",
+                        "--timeout", "0", expect_ok=False)
+        self.assertEqual(away.returncode, 1)
+        self.assertIn("gpu-box", away.stderr)
+
+    def test_invoke_does_not_start_on_a_message_a_claim_took_after_its_checks(self) -> None:
+        self._enable_agy_mock("agy_race", 'read_brief()\nemit({"status": "SUCCESS", "response": "Done."})\n')
+        sent = self._send_to_agy("Raced")
+        mod = self._load_amail_module()
+        job = mod._prepare_invocation(self.home, sent["id"], caller="cli.claude/my-repo")
+        mod._move_core(self.home, sent["id"], "processing", picked_up_by="claim")
+        with self.assertRaises(mod.AmailError):
+            mod._start_invocation_job(self.home, job, "foreground")
+        self.assertIsNone(mod._load_invocation_job(self.home, sent["id"]))
 
     # CLI gaps from the review of #79: node and address matching in list.
 

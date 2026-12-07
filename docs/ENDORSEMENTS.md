@@ -162,9 +162,9 @@ A subagent run (`amail invoke`, `send --invoke`, MCP `amail_invoke`, `amail_send
 | :--- | :--- |
 | Was released by a minter (`declined`) | It waits for the owner's approval in that session. The refusal holds after the endorsement ends, because the owner was already asked |
 | Names a ticket: `send --ticket` always, and an existing message while its endorsement is live or stale | Only the minter's `amail claim` spends a ticket |
-| Is addressed to the minter of a live endorsement whose session is not known to have ended | That session's claim wait sees the mail |
+| Is one a live endorsement's claim takes, while that endorsement's session is not known to have ended: sent without a ticket, from its spender to its minter, after the mint, not a reply or `rsvp: no`, under an endorsement minted without `--spend-codes` ([Requests sent without a ticket](#requests-sent-without-a-ticket)) | That session's claim wait takes it |
 
-`--even-if-held` (MCP `even_if_held: true`) runs it anyway, and each refusal names it. The override skips only these checks: mail another session sent needs `--approved` (`human_approved`) after the owner's approval ([SUBAGENT-POLICY.md](SUBAGENT-POLICY.md)). A stale endorsement, or one whose session has ended, holds no new mail, so a run on mail to an abandoned minter is not refused for that reason.
+`--even-if-held` (MCP `even_if_held: true`) runs it anyway, and each refusal names it. The override skips only these checks: mail another session sent needs `--approved` (`human_approved`) after the owner's approval ([SUBAGENT-POLICY.md](SUBAGENT-POLICY.md)). Mail to a minter that its claim would not take, such as another sender's request, a reply or an FYI, is not refused: that session handles it as ordinary mail, through the owner's approval. A stale endorsement, or one whose session has ended, holds no new mail, so a run on mail to an abandoned minter is not refused for that reason.
 
 ## Standing endorsements
 
@@ -211,7 +211,7 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | A request sent without a ticket spends one only when sent after the mint, under an endorsement without spend codes; only an untagged claim is released, by its minter, and is not claimed again | `amail claim`, `amail claim --release` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
-| No subagent run on a released request, on ticketed mail, or on mail to a live minter, without `--even-if-held` | `amail invoke`, `amail send --invoke` |
+| No subagent run on a released request, on ticketed mail, or on mail a live endorsement's claim takes, without `--even-if-held` | `amail invoke`, `amail send --invoke` |
 | Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
 | The asker's owner agrees before a ticket is spent; spend codes come only from the owner in chat | the asker's agent (`SKILL.md` Workflow 1, step 5) |
 | Spend codes are shown to the owner and never written into a message body; between nodes a code travels in the spooled file's frontmatter, and the minter's `receive` removes it before filing | the minter's agent (`SKILL.md` Workflow 6), `amail send`, `amail receive` |

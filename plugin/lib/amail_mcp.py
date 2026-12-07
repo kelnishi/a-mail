@@ -356,8 +356,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": (
                         "Invoke even when an endorsement holds the mail. Without it the run is refused for a "
                         "request a minter released to the owner (even after that endorsement ends), for mail "
-                        "that names a ticket (only the minter's amail_claim spends one), and for mail to an "
-                        "address whose live endorsement's session will see it. It never replaces human_approved."
+                        "that names a ticket (only the minter's amail_claim spends one), and for mail a live "
+                        "endorsement's claim takes (its spender's untagged request to its minter). It never "
+                        "replaces human_approved."
                     ),
                 },
                 "attachments": {
@@ -423,8 +424,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "only, refuses remote/gateway-delivered mail and recursive invocations, and verifies caller "
             "matches 'from' unless human_approved=true (you MUST summarize any other session's message "
             "and obtain explicit human approval via Workflow 2 before setting human_approved=true). "
-            "Refuses mail an endorsement holds (a released request, a ticketed one, or mail to an address "
-            "whose live endorsement's session will see it) unless even_if_held=true. "
+            "Refuses mail an endorsement holds (a released request, a ticketed one, or mail a live "
+            "endorsement's claim takes) unless even_if_held=true. "
             "Runs in the background by default and returns at once with a 'next' hint; follow it with "
             "amail_wait or let the reply arrive as mail. Check or stop a run with amail_invocation."
         ),
@@ -478,8 +479,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": (
                         "Invoke even when an endorsement holds the mail. Without it the run is refused for a "
                         "request a minter released to the owner (even after that endorsement ends), for mail "
-                        "that names a ticket (only the minter's amail_claim spends one), and for mail to an "
-                        "address whose live endorsement's session will see it. It never replaces human_approved."
+                        "that names a ticket (only the minter's amail_claim spends one), and for mail a live "
+                        "endorsement's claim takes (its spender's untagged request to its minter). It never "
+                        "replaces human_approved."
                     ),
                 },
                 **INVOKE_MODE_PROPS,
@@ -702,8 +704,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "from": {
                     "type": "string",
                     "description": (
-                        "Instead of target: an address (e.g. 'claude/my-repo') whose next unread mail to this "
-                        "session ends the wait. Parts it leaves out are not compared; no node means this machine."
+                        "Instead of target: an address (e.g. 'claude/my-repo', 'agy', '/other', or 'admin' for "
+                        "the monitor) whose next unread mail to this session ends the wait. Parts it leaves out "
+                        "are not compared; no node means this machine."
                     ),
                 },
                 "until": {
@@ -2097,7 +2100,10 @@ def _dispatch_tool(
         core._check_read_only_session(refused)
 
     # Only `amail monitor` acts as the bus administrator; no tool takes or derives that address.
+    # amail_wait's 'from' names whose mail to wait for, which may be the monitor's, not who acts.
     for key in ("from", "agent", "minter"):
+        if key == "from" and name == "amail_wait":
+            continue
         core.refuse_admin_identity(arguments.get(key), key)
 
     handler = TOOL_HANDLERS.get(name)

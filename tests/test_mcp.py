@@ -1602,7 +1602,7 @@ sys.exit(1)
             self.assertIn(said, result["content"][0]["text"])
 
         refused("amail_send", {"to": "antigravity/my-repo", "subject": "Held", "body": "b", "invoke": True},
-                f"holds live endorsement {eid}")
+                f"live endorsement {eid} (minted by cli.antigravity/my-repo")
         refused("amail_send", {"ticket": eid, "subject": "T", "body": "b", "invoke": True}, f"it names ticket {eid}")
         refused("amail_send", {"to": "codex", "subject": "x", "body": "b", "even_if_held": True},
                 "only applies with invoke=true")
@@ -1643,6 +1643,9 @@ sys.exit(1)
         self.assertIn("amail wait --from codex --json", miss["next"])
         for arguments in ({}, {"target": early["id"], "from": "claude/other"}):
             self.assertTrue(call("amail_wait", arguments).get("isError"), arguments)
+        # 'from' names whose mail to wait for, so the monitor's address is a filter; 'agent' is an identity.
+        self.assertEqual(result("amail_wait", {"from": "admin", "timeout_ms": 0})["event"], "timeout")
+        self.assertTrue(call("amail_wait", {"from": "claude/other", "agent": "admin", "timeout_ms": 0}).get("isError"))
 
         closed = result("amail_close", {"target": early["id"]})
         self.assertIn('archived_by: "cli.claude/a-mail"', Path(closed["path"]).read_text(encoding="utf-8"))
