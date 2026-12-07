@@ -2975,9 +2975,11 @@ print(json.dumps(answer))
         self.assertRegex(posted["id"], r"^gmail-[0-9a-f]{16}$")
         stored = Path(posted["path"]).read_bytes()
         # The adapter keeps the block (leading blanks and signature dropped), adds id and subject in the
-        # block's own line endings, then the attachment byte for byte; the core adds the threading fields.
+        # block's own line endings, then the attachment byte for byte; the core adds the bus protocol
+        # (first, in the block's line endings) and the threading fields.
         expected = (
             "---\r\n"
+            "protocol: 1\r\n"
             f"id: {posted['id']}\r\n"
             'subject: "Review the parser: now"\r\n'
             "from: chat.claude@cloud\r\n"
@@ -3230,7 +3232,7 @@ print(json.dumps(answer))
         )
         self.assertEqual(posted["via"], "partner")
         stored = Path(posted["path"]).read_bytes()
-        self.assertEqual(self.strip_thread_fields(stored), partner_mail.encode("utf-8"))
+        self.assertEqual(self.strip_thread_fields(stored), partner_mail.replace("---\n", "---\nprotocol: 1\n", 1).encode("utf-8"))
         self.assertIn(b"thread_name: from-a-partner\n", stored)
 
         # Mail to a node owned by an inbound-only relay is refused, and the name is reserved.
