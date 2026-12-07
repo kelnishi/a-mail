@@ -25,7 +25,7 @@ The terminal frame runs anywhere a-mail runs; the web page carries the same data
 | Processing | Mail a session has picked up, with the status of the subagent run that holds it |
 | Outbox | Mail for another node, waiting for a transport |
 | Subagent runs | Runs pending or running |
-| Waits | Every `amail wait` and `amail_wait` in progress: target, waiting address, `cli` or `mcp`, how long it has waited, and until when |
+| Waits | Every `amail wait` and `amail_wait` in progress: target (`from <address>` for a wait on the next mail from a session, which a poke cannot reach), waiting address, `cli` or `mcp`, how long it has waited, and until when |
 | Pokes | Pokes no wait has taken yet |
 | Tickets | Open endorsements: minter, spender, tickets left and expiry |
 | Recent events | The journal's last records |

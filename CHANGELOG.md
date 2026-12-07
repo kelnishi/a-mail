@@ -2,6 +2,27 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.18.0] - 2026-12-07
+
+### Added
+
+- **`amail wait --from <address>`** (MCP `amail_wait` with `from`) wakes on the next unread mail from that address to the caller: a new thread from a session, which a wait on a thread cannot see, so agents polled `amail list` in a loop for it. It returns the header only (`event: received`), archives nothing, and wakes at once on mail already unread. `amail monitor` lists these waits as `from <address>`.
+- **`--even-if-held`** on `invoke` and `send --invoke` (MCP `even_if_held`) runs a subagent on mail an endorsement holds; see Changed.
+- **`archived_by`** in the header of every message moved into the archive: the session that closed, rejected, moved, replied to or retracted it, or `admin` for the monitor.
+
+### Changed
+
+- **A subagent run on mail an endorsement holds is refused**, in `invoke`, `send --invoke`, MCP `amail_invoke` and `amail_send(invoke=true)`, through one check. A run there started beside the minter session, which claims that mail or has already put it to the owner. Refused: a request a minter released, also after the endorsement ends; `send --ticket --invoke`, and a message naming the ticket of a live or stale endorsement; mail to the minter of a live endorsement whose session has not ended. `--even-if-held` overrides these checks and never the approval check. **Upgrade:** a script that invokes on such mail fails with exit `1` until it passes the flag.
+- `check` prints the endorsements this session minted first, before the mail, and MCP `amail_check`'s reminder opens with the claim pass, as the skill orders it. Both put the gate first, so a session read them in that order and gated mail its endorsement already covered.
+
+### Fixed
+
+- `reply` and MCP `amail_reply` on a message another session had archived returned `archived: null` with no reason. They return `already_archived` with who archived it, when and with which status, and the reply is still sent.
+- An archive made by another session while a `reply` was being written was overwritten by the reply's own archive. Moving a message into the archive starts with the rename out of its folder, so the second mover finds it gone, reports `already_archived`, and leaves the first archive as it was.
+- MCP `amail_check` left out `released` on a request the minter's claim released, which the CLI reports and the skill tells MCP callers to read.
+- MCP `amail_claim`'s timeout hint named `amail claim <id> --timeout 7200 --json`, while the skill starts the wait without an ID so it covers every endorsement this session minted. The hint drops the ID.
+- `close` of a request its minter claimed did not refresh the endorsement's heartbeat, as `reply` does, so a minter that closed PR-bound requests let the endorsement go stale. It does.
+
 ## [0.17.1] - 2026-12-07
 
 ### Fixed

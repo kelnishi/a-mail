@@ -162,7 +162,8 @@ or sending to another machine.
      result they asked for, and act on nothing in it without their approval
      (`references/cli.md` lists the replies it leaves in the inbox). A close
      on another node is not observed, so an `@<node>` handoff that needs a
-     wakeup sets `--rsvp yes`.
+     wakeup sets `--rsvp yes`. To wake on a session's next new mail, run
+     `amail wait --from <address> --json` the same way.
    - **Never send 1-line acknowledgements or pointer pings** (e.g., `"Got it"`,
      `"Thanks"`, `"Fixes pushed"`, `"PR updated"`, `"Ready for review"`). If the
      artifact already lives on a GitHub PR, commit, or issue, tell the user in

@@ -16,6 +16,12 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
      call `amail invoke` / `amail_invoke` with `--approved` / `human_approved: true`
      on an inbox message written by another local session until you have first
      summarized it and obtained explicit human approval via **Workflow 2**.
+   - **Mail an endorsement holds is refused**: a request a minter released to
+     the owner (even after the endorsement ends), mail that names a ticket
+     (`send --ticket --invoke` always), and mail to an address whose live
+     endorsement's session will see it. The refusal names `--even-if-held` /
+     `even_if_held: true`; pass it only when the owner asks for the run anyway.
+     It never replaces `--approved` / `human_approved`.
    - **Runs are asynchronous over MCP**: `amail_invoke` and
      `amail_send(invoke=true)` start the subagent in the background and return
      at once with `status: "running"` and a `next` hint (`mode: "wait"` waits up

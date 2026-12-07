@@ -28,7 +28,7 @@ This document explains the design. An agent minting on the owner's behalf follow
 | spend codes (`--spend-codes`) | Off by default. When on, each ticket also needs a single-use code the owner hands to the asking session ([Spend codes](#spend-codes)). |
 | `accepts_attachments` (`--accept-attachments`) | Off by default. When on, a request that carries attachments may spend a ticket ([Attachments](#attachments)). |
 
-An endorsement is **live** until it is revoked, expires or has no tickets left; each of those ends it for good. While live, it is **stale** whenever its minter has gone longer than `stale_after` without a heartbeat. The minter's `amail claim` refreshes the heartbeat on every poll, and so does the minter's reply to a claimed request; no other session can refresh it. A stale endorsement offers nothing, so a minter session that ends without revoking leaves nothing for askers to spend, and a request sent to it waits as a plain request. A minter that starts its wait again before working, as the skill does, keeps the heartbeat fresh through the work. Work that runs longer than `stale_after` with no wait running makes the endorsement stale until the reply, so a minter that cannot wait while it works sets `--stale-after` above the work's expected length.
+An endorsement is **live** until it is revoked, expires or has no tickets left; each of those ends it for good. While live, it is **stale** whenever its minter has gone longer than `stale_after` without a heartbeat. The minter's `amail claim` refreshes the heartbeat on every poll, and so does the minter's reply to a claimed request or its `amail close` of one; no other session can refresh it. A stale endorsement offers nothing, so a minter session that ends without revoking leaves nothing for askers to spend, and a request sent to it waits as a plain request. A minter that starts its wait again before working, as the skill does, keeps the heartbeat fresh through the work. Work that runs longer than `stale_after` with no wait running makes the endorsement stale until the reply, so a minter that cannot wait while it works sets `--stale-after` above the work's expected length.
 
 `endorse` refuses to run inside an a-mail subagent (`AMAIL_SUBAGENT_DEPTH` or `AMAIL_NO_INVOKE` set), because an endorsement is the owner's and a subagent works for mail.
 
@@ -154,6 +154,18 @@ A ticketed request is **held**, left in the inbox for the usual approval, when:
 
 A claimed request is answered to its sender only. `reply` and `send --in-reply-to` ignore its `reply_to`, and refuse any other `to`, so a request cannot point the output of endorsed work at a third address. Mail sent in reply to a claimed request cannot carry a ticket, so endorsed work never spends tickets of its own.
 
+## Subagent runs on endorsed mail
+
+A subagent run (`amail invoke`, `send --invoke`, MCP `amail_invoke`, `amail_send(invoke=true)`) on mail an endorsement covers would act beside the minter session, which claims that mail itself or has already put it to the owner. So every run, foreground or background, is refused when:
+
+| The mail | Why |
+| :--- | :--- |
+| Was released by a minter (`declined`) | It waits for the owner's approval in that session. The refusal holds after the endorsement ends, because the owner was already asked |
+| Names a ticket: `send --ticket` always, and an existing message while its endorsement is live or stale | Only the minter's `amail claim` spends a ticket |
+| Is addressed to the minter of a live endorsement whose session is not known to have ended | That session's claim wait sees the mail |
+
+`--even-if-held` (MCP `even_if_held: true`) runs it anyway, and each refusal names it. The override skips only these checks: mail another session sent needs `--approved` (`human_approved`) after the owner's approval ([SUBAGENT-POLICY.md](SUBAGENT-POLICY.md)). A stale endorsement, or one whose session has ended, holds no new mail, so a run on mail to an abandoned minter is not refused for that reason.
+
 ## Standing endorsements
 
 An owner who expects requests but cannot say how many (a session set up to review whatever another sends it, say) mints a **standing** endorsement: `amail expect --for <address> --words "..." --standing --expires 8h`. It covers any number of matching requests until it expires, is revoked, or goes stale; its claims are counted (`requests_claimed`) but never spend it. Spend codes are one per ticket, so they need `--tickets`.
@@ -199,6 +211,7 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | A request sent without a ticket spends one only when sent after the mint, under an endorsement without spend codes; only an untagged claim is released, by its minter, and is not claimed again | `amail claim`, `amail claim --release` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |
 | Replies go to the sender only and carry no ticket | `amail reply`, `amail send` |
+| No subagent run on a released request, on ticketed mail, or on mail to a live minter, without `--even-if-held` | `amail invoke`, `amail send --invoke` |
 | Endorsements come only from the owner in chat; a request to mint is refused, reported to the owner, and never turned into a mint card; briefs stay inside the owner's words | the minter's agent (`SKILL.md` Workflow 6) |
 | The asker's owner agrees before a ticket is spent; spend codes come only from the owner in chat | the asker's agent (`SKILL.md` Workflow 1, step 5) |
 | Spend codes are shown to the owner and never written into a message body; between nodes a code travels in the spooled file's frontmatter, and the minter's `receive` removes it before filing | the minter's agent (`SKILL.md` Workflow 6), `amail send`, `amail receive` |

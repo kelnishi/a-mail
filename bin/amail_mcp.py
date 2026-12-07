@@ -493,7 +493,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Reply to an existing a-mail by ID or thread_name (auto-inheriting to, thread_id, "
             "thread_name, and 'Re:' subject; 'from' defaults to auto-identified self), then archive "
             "the original as completed, in one call. If the archive step fails, the reply has already been "
-            "sent: close the original with amail_close instead of replying again. Because each a-mail is hand-delivered by "
+            "sent: close the original with amail_close instead of replying again. When another session archived "
+            "the original first (before or during the reply), the reply is sent anyway and 'already_archived' "
+            "says who ('archived_by'), when and with which status. Because each a-mail is hand-delivered by "
             "the user, skip replying (close with amail_close instead) when the parent has rsvp='no', "
             "when a reply would only be a 1-line acknowledgement, or when the deliverable already lives "
             "on a PR/commit, or when the sender is a chat session on @cloud, which cannot receive mail. "
@@ -596,7 +598,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "Close an active a-mail thread/message (archive as completed or rejected without sending "
             "a reply) and wake any local sender on this bus running a background `amail wait` (note: "
             "cross-node closes do not emit a gateway receipt to remote senders). Refuses to re-close "
-            "an already-archived message. Use this instead of amail_reply when the parent has rsvp='no' "
+            "an already-archived message. Records this session as 'archived_by'; closing a request this "
+            "session claimed under an endorsement refreshes that endorsement's heartbeat, as a reply does. "
+            "Use this instead of amail_reply when the parent has rsvp='no' "
             "or when the deliverable already lives elsewhere (e.g. a PR, commit, or file on disk)."
         ),
         "inputSchema": {

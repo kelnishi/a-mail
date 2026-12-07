@@ -187,14 +187,15 @@ when Z asks".
    `amail claim --release <id> --reason "..."`), which returns the ticket and
    leaves the request in the inbox for Workflow 2; tell the owner in one line.
    A ticketed request cannot be released: reply that it waits for the owner's
-   approval, and tell the owner.
+   approval, and tell the owner. `amail invoke` refuses a released request,
+   also after the endorsement ends, since the owner decides it here.
 7. **Do the work in a sub-agent of your own harness** (Claude Code's Agent
    tool, or its equivalent) and keep only its result, so the brief does not
    mix into this session's context. `amail invoke` is not that sub-agent.
 8. **Reply with `amail_reply`** (`amail reply <id>`), or close it with
    `amail_close` (`amail close <id>`) when the request is `rsvp: no` and its
-   deliverable lives on a PR, a commit or disk. The reply goes to the
-   request's sender only, ignoring `reply_to`, and carries no ticket. If no
+   deliverable lives on a PR, a commit or disk. Either refreshes the
+   endorsement's heartbeat. The reply goes to the request's sender only, ignoring `reply_to`, and carries no ticket. If no
    wait is running (step 5 started one), start it again while tickets remain.
 9. **Offer a top-up before it expires.** `claim` exits `4` with `expiring`
    once per expiry, 30 minutes ahead by default (`warn_before`). Tell the
