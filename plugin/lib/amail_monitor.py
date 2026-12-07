@@ -139,6 +139,11 @@ def _run_row(core: Any, msg_id: str, job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _wait_label(row: Dict[str, Any]) -> str:
+    """The message a wait is on, or, for `amail wait --from`, the sender whose next mail it waits for."""
+    return str(row.get("target_id") or f"from {row.get('from')}")
+
+
 def _pokes(core: Any, home: Path) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     folder = home / "state" / "pokes"
@@ -260,7 +265,8 @@ def snapshot(core: Any, home: Path, *, events: int = EVENTS_DEFAULT) -> Dict[str
     waits = []
     for rec in core.list_waits(home):
         waits.append({
-            "target_id": rec.get("target_id"), "thread_name": rec.get("thread_name"), "subject": rec.get("subject"),
+            "target_id": rec.get("target_id"), "from": rec.get("from"),
+            "thread_name": rec.get("thread_name"), "subject": rec.get("subject"),
             "waiter": rec.get("waiter"), "front": rec.get("front"), "until": rec.get("until"), "pid": rec.get("pid"),
             "started_at": rec.get("started_at"), "started_ms": int(float(rec.get("started_ts") or 0) * 1000) or None,
         })
@@ -398,7 +404,7 @@ def render_text(snap: Dict[str, Any], core: Any, width: int = 100) -> str:
         f"{r.get('status')}{'' if r.get('worker_alive') is not False else ' (worker gone)'}"
     ))
     section("WAITS", snap["waits"], lambda r: (
-        f"  {_age(core, r.get('started_ms'), now_ms):>6}  {r['target_id']}  {r.get('waiter') or '(unknown)'} "
+        f"  {_age(core, r.get('started_ms'), now_ms):>6}  {_wait_label(r)}  {r.get('waiter') or '(unknown)'} "
         f"via {r.get('front') or '?'}, until {r.get('until')}  {r.get('subject') or ''}"
     ))
     section("POKES: not yet delivered", snap["pokes"], lambda r: (
@@ -738,6 +744,7 @@ def admin_archive(
         meta["status"] = status
         meta["archived_at"] = core.format_iso_timestamp(core.now_local())
         meta["closed_by"] = ADMIN
+        meta["archived_by"] = ADMIN
         if status == "rejected":
             meta["rejection_reason"] = note or "Archived by the bus administrator."
         elif note:
@@ -996,12 +1003,15 @@ def render_sections(snap: Dict[str, Any]) -> Dict[str, str]:
          f"<td>{_e(r.get('status'))}{'' if r.get('worker_alive') is not False else worker_gone}</td></tr>"
          for r in snap["runs"]],
     )
-    out["s-waits"] = _h2("Waits", c["waits"], "Sessions blocked in amail wait, and the message each waits on") + _table(
+    out["s-waits"] = _h2(
+        "Waits", c["waits"], "Sessions blocked in amail wait, and the message or sender each waits on"
+    ) + _table(
         ["Age", "Message", "Waiter", "Until", "Subject", ""],
-        [f"<tr data-id=\"{_e(r['target_id'])}\" data-subject=\"{_e(r.get('subject'))}\">{_age_cell(r.get('started_ms'))}"
-         f"<td class=\"am-id\">{_e(r['target_id'])}</td><td class=\"am-addr\">{_e(r.get('waiter') or '(unknown)')}"
+        [f"<tr data-id=\"{_e(r.get('target_id') or '')}\" data-subject=\"{_e(r.get('subject'))}\">{_age_cell(r.get('started_ms'))}"
+         f"<td class=\"am-id\">{_e(_wait_label(r))}</td><td class=\"am-addr\">{_e(r.get('waiter') or '(unknown)')}"
          f" <span class=\"am-tag\">{_e(r.get('front'))}</span></td><td>{_e(r.get('until'))}</td>"
-         f"<td class=\"am-subj\">{_e(r.get('subject'))}</td>{_buttons([('poke', 'Poke')], can)}</tr>"
+         f"<td class=\"am-subj\">{_e(r.get('subject'))}</td>"
+         f"{_buttons([('poke', 'Poke')], can) if r.get('target_id') else '<td></td>'}</tr>"
          for r in snap["waits"]],
     )
     out["s-pokes"] = _h2("Pokes", c["pokes"], "Written, not yet delivered to a wait") + _table(

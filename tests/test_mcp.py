@@ -1576,6 +1576,116 @@ sys.exit(1)
             self.assertTrue(result.get("isError"), (name, arguments))
             self.assertIn("'agent' is empty", result["content"][0]["text"])
 
+    def _cli(self, *args: str, agent: str | None = None) -> subprocess.CompletedProcess:
+        env = dict(self.env, AMAIL_SESSION_ID="mcp-held-test")
+        if agent:
+            env["AMAIL_AGENT"] = agent
+        out = subprocess.run([sys.executable, str(AMAIL_BIN), *args], env=env, capture_output=True, text=True,
+                             encoding="utf-8")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out
+
+    def test_mcp_invoke_refuses_held_mail_unless_even_if_held(self) -> None:
+        mock = self._write_mock_cli(
+            "agy_held", AGY_MOCK_PRELUDE + '\nread_brief()\nemit({"status": "SUCCESS", "response": "Done."})\n'
+        )
+        for key, value in (("subagent.enabled", "true"), ("subagent.allow_antigravity", "true"),
+                           ("subagent.agy_bin", str(mock))):
+            self._cli("config", "set", key, value)
+        eid = json.loads(self._cli("endorse", "--for", "claude/my-repo", "--words", "review the parser", "--tickets",
+                                   "3", "--expires", "2h", "--json", agent="cli.antigravity/my-repo").stdout)["id"]
+        call = self._server(dict(self.env, AMAIL_AGENT="cli.claude/my-repo", AMAIL_NO_PROC_DETECT="1"))
+
+        def refused(name: str, arguments: Dict[str, Any], said: str) -> None:
+            result = call(name, arguments)
+            self.assertTrue(result.get("isError"), result)
+            self.assertIn(said, result["content"][0]["text"])
+
+        refused("amail_send", {"to": "antigravity/my-repo", "subject": "Held", "body": "b", "invoke": True},
+                f"holds live endorsement {eid}")
+        refused("amail_send", {"ticket": eid, "subject": "T", "body": "b", "invoke": True}, f"it names ticket {eid}")
+        refused("amail_send", {"to": "codex", "subject": "x", "body": "b", "even_if_held": True},
+                "only applies with invoke=true")
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+
+        # A released request stays refused after its endorsement ends; check reports the release.
+        sent = json.loads(self._cli("send", "--to", "cli.antigravity/my-repo", "--subject", "Out", "--body", "b",
+                                    "--json", agent="claude/my-repo").stdout)
+        self._cli("claim", "--json", agent="cli.antigravity/my-repo")
+        self._cli("claim", "--release", sent["id"], "--reason", "not a review", "--json", agent="cli.antigravity/my-repo")
+        self._cli("endorse", "--revoke", eid, "--json", agent="cli.antigravity/my-repo")
+        refused("amail_invoke", {"target": sent["id"], "from": "claude/my-repo"}, "released it (not a review)")
+        refused("amail_invoke", {"target": sent["id"], "from": "cli.codex/x", "even_if_held": True},
+                "does not match message sender")
+        checked = json.loads(call("amail_check", {"agent": "cli.antigravity/my-repo"})["content"][0]["text"])
+        entry = {e["frontmatter"]["id"]: e for e in checked["shown"]}[sent["id"]]
+        self.assertEqual((entry["released"]["endorsement"], entry["released"]["reason"]), (eid, "not a review"))
+        self.assertTrue(checked["reminder"].startswith("If 'endorsements.holding' is non-empty, claim first"))
+        ran = call("amail_invoke", {"target": sent["id"], "from": "claude/my-repo", "even_if_held": True,
+                                    "mode": "wait", "timeout_ms": 30000})
+        self.assertFalse(ran.get("isError"), ran)
+        self.assertEqual(json.loads(ran["content"][0]["text"])["status"], "succeeded")
+
+    def test_mcp_wait_from_reply_already_archived_and_claim_hint(self) -> None:
+        call = self._server(dict(self.env, AMAIL_AGENT="cli.claude/a-mail", AMAIL_NO_PROC_DETECT="1"))
+
+        def result(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+            out = call(name, arguments)
+            self.assertFalse(out.get("isError"), out)
+            return json.loads(out["content"][0]["text"])
+
+        early = self._send("claude/other", "cli.claude/a-mail", "early")
+        hit = result("amail_wait", {"from": "claude/other", "timeout_ms": 0})
+        self.assertEqual((hit["event"], hit["message"]["id"]), ("received", early["id"]))
+        self.assertTrue(hit["state"].startswith("inbox"))
+        miss = result("amail_wait", {"from": "codex", "timeout_ms": 0, "until": "done"})
+        self.assertEqual(miss["event"], "timeout")
+        self.assertIn("amail wait --from codex --json", miss["next"])
+        for arguments in ({}, {"target": early["id"], "from": "claude/other"}):
+            self.assertTrue(call("amail_wait", arguments).get("isError"), arguments)
+
+        closed = result("amail_close", {"target": early["id"]})
+        self.assertIn('archived_by: "cli.claude/a-mail"', Path(closed["path"]).read_text(encoding="utf-8"))
+        late = result("amail_reply", {"target": early["id"], "body": "late"})
+        self.assertIsNone(late["archived"])
+        self.assertEqual(late["already_archived"]["archived_by"], "cli.claude/a-mail")
+        self.assertIn("already archived by cli.claude/a-mail", late["already_archived"]["notice"])
+
+        result("amail_endorse", {"action": "mint", "for": "claude/other", "words": "w", "tickets": 1, "expires": "1h"})
+        waited = result("amail_claim", {"timeout_ms": 0})
+        self.assertEqual(waited["event"], "timeout")
+        self.assertIn("`amail claim --timeout 7200 --json`", waited["next"])
+        self.assertNotIn("<id>", waited["next"])
+
+    def test_list_state_all_applies_the_inbox_rule_and_shows_inbound_remote_mail(self) -> None:
+        # CLI gaps from the review of #79, over MCP.
+        self.env["AMAIL_NODE"] = "mac"
+        self._send("claude", "claude/api", "from-bare")
+        self._send("codex", "claude/web", "own")
+        subprocess.run(
+            [sys.executable, str(AMAIL_BIN), "receive", "--file", "-", "--via", "gateway:gpu-box"],
+            input=(
+                "---\n"
+                'id: "amail_from_gpu_box"\n'
+                'from: "claude@gpu-box"\n'
+                'to: "codex/api@mac"\n'
+                'subject: "inbound"\n'
+                'created_at: "2026-12-07T10:00:00-08:00"\n'
+                "---\n\nBody.\n"
+            ),
+            env=self.env, check=True, capture_output=True, text=True, encoding="utf-8",
+        )
+        web = self._server(dict(self.env, AMAIL_AGENT="cli.claude/web", AMAIL_NO_PROC_DETECT="1"))
+        self.assertEqual(self._subjects(web, {"state": "all"}), {"own"})
+        self.assertTrue(web("amail_read", {"id": "amail_from_gpu_box"}).get("isError"))
+        api = self._server(dict(self.env, AMAIL_AGENT="cli.claude/api", AMAIL_NO_PROC_DETECT="1"))
+        self.assertIn("from-bare", self._subjects(api, {"state": "all"}))
+        codex = self._server(dict(self.env, AMAIL_AGENT="cli.codex/api", AMAIL_NO_PROC_DETECT="1"))
+        self.assertEqual(self._subjects(codex, {}), {"inbound"})
+        opened = codex("amail_read", {"id": "amail_from_gpu_box"})
+        self.assertFalse(opened.get("isError"), opened)
+        self.assertEqual(json.loads(opened["content"][0]["text"])["frontmatter"]["from"], "claude@gpu-box")
+
 
 if __name__ == "__main__":
     unittest.main()

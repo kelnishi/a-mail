@@ -6578,6 +6578,243 @@ emit({"status": "SUCCESS", "response": "too late"})
             self.assertIn("is empty", out.stderr, args)
             self.assertEqual(out.stdout, "", args)
 
+    # Standing tickets: invoke refusals, archived_by, wait --from, check order, close heartbeat.
+
+    def _held_setup(self) -> str:
+        """An antigravity session holding a live endorsement for claude/my-repo, and the agy mock enabled."""
+        self.env["AMAIL_SESSION_ID"] = "held-test-session"
+        self._enable_agy_mock(
+            "agy_held",
+            """
+read_brief()
+emit({"status": "SUCCESS", "response": "Done."})
+""",
+        )
+        return json.loads(self._as(
+            "cli.antigravity/my-repo", "endorse", "--for", "claude/my-repo", "--words", "review the parser",
+            "--tickets", "3", "--expires", "2h", "--json",
+        ).stdout)["id"]
+
+    def test_invoke_refuses_mail_to_an_address_whose_live_endorsement_will_see_it(self) -> None:
+        eid = self._held_setup()
+        inbox = self.home / "inbox" / "antigravity"
+        refused = self.run_amail(
+            "send", "--from", "cli.claude/my-repo", "--to", "antigravity/my-repo", "--subject", "Held",
+            "--body", "b", "--invoke", expect_ok=False,
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"holds live endorsement {eid}", refused.stderr)
+        self.assertIn("--even-if-held", refused.stderr)
+        self.assertEqual(list(inbox.glob("*.md")), [], "a refused send --invoke writes nothing")
+        # An existing message to that address is refused on invoke too, by its sender as by anyone.
+        plain = self._send_to_agy("Plain")
+        refused = self.run_amail("invoke", plain["id"], "--from", "cli.claude/my-repo", expect_ok=False)
+        self.assertIn(f"holds live endorsement {eid}", refused.stderr)
+        # The override runs it; it never stands in for the approval check.
+        unapproved = self.run_amail("invoke", plain["id"], "--from", "cli.codex/x", "--even-if-held", expect_ok=False)
+        self.assertIn("does not match message sender", unapproved.stderr)
+        ran = json.loads(self.run_amail(
+            "invoke", plain["id"], "--from", "cli.claude/my-repo", "--even-if-held", "--json").stdout)
+        self.assertEqual(ran["reply"]["from"], "cli.antigravity/my-repo")
+        self.assertIn("--even-if-held only applies with --invoke", self.run_amail(
+            "send", "--from", "cli.claude/my-repo", "--to", "codex", "--subject", "x", "--body", "b",
+            "--even-if-held", expect_ok=False).stderr)
+        # A stale endorsement (no claim wait) or one whose session has ended holds nothing.
+        self._edit_endorsement(eid, heartbeat_ts=time.time() - 7200)
+        self.assertTrue(self._send_to_agy("Stale", "--invoke")["invocation"]["reply"])
+        self._edit_endorsement(eid, heartbeat_ts=time.time(), session=DEAD_BRAND)
+        self.assertTrue(self._send_to_agy("Ended", "--invoke")["invocation"]["reply"])
+
+    def test_invoke_refuses_a_released_request_after_its_endorsement_ends(self) -> None:
+        eid = self._held_setup()
+        sent = json.loads(self._as("claude/my-repo", "send", "--to", "cli.antigravity/my-repo", "--subject",
+                                   "Out of scope", "--body", "b", "--json").stdout)
+        took = json.loads(self._as("cli.antigravity/my-repo", "claim", "--json").stdout)
+        self.assertEqual(took["message"]["frontmatter"]["id"], sent["id"])
+        self._as("cli.antigravity/my-repo", "claim", "--release", sent["id"], "--reason", "not a review", "--json")
+        self._as("cli.antigravity/my-repo", "endorse", "--revoke", eid, "--json")
+        refused = self._as("claude/my-repo", "invoke", sent["id"], expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"the minter of endorsement {eid} released it (not a review)", refused.stderr)
+        self.assertIn("--even-if-held", refused.stderr)
+        self.assertTrue(any((self.home / "inbox").rglob(Path(sent["path"]).name)), "the request stays in the inbox")
+        ran = json.loads(self._as("claude/my-repo", "invoke", sent["id"], "--even-if-held", "--json").stdout)
+        self.assertEqual(ran["reply"]["from"], "cli.antigravity/my-repo")
+
+    def test_send_with_a_ticket_refuses_invoke(self) -> None:
+        eid = self._held_setup()
+        refused = self._as("claude/my-repo", "send", "--ticket", eid, "--subject", "Review", "--body", "b",
+                           "--invoke", expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"it names ticket {eid}", refused.stderr)
+        self.assertIn("--even-if-held", refused.stderr)
+        self.assertEqual(list((self.home / "inbox" / "antigravity").glob("*.md")), [])
+        # Without --invoke the ticketed request is sent for the minter's claim.
+        sent = json.loads(self._as("claude/my-repo", "send", "--ticket", eid, "--subject", "Review", "--body", "b",
+                                   "--json").stdout)
+        self.assertEqual(sent["ticket"], eid)
+        # Invoking it while the endorsement is open is refused, even after the wait goes stale.
+        self._edit_endorsement(eid, heartbeat_ts=time.time() - 7200)
+        refused = self._as("claude/my-repo", "invoke", sent["id"], expect_ok=False)
+        self.assertIn(f"it names ticket {eid}", refused.stderr)
+
+    def test_archiving_records_who_archived_and_reply_reports_it(self) -> None:
+        self.run_amail("init")
+        asked = json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", "Q",
+                                    "--body", "q", "--json").stdout)
+        closed = json.loads(self._as("cli.claude/my-repo", "close", asked["id"], "--json").stdout)
+        self.assertIn('archived_by: "cli.claude/my-repo"', Path(closed["path"]).read_text(encoding="utf-8"))
+        answered = json.loads(self._as("t3.claude/my-repo", "reply", asked["id"], "--body", "late", "--json").stdout)
+        self.assertIsNone(answered["archived"])
+        self.assertEqual(answered["already_archived"]["archived_by"], "cli.claude/my-repo")
+        self.assertEqual(answered["already_archived"]["status"], "completed")
+        self.assertIn("already archived by cli.claude/my-repo", answered["already_archived"]["notice"])
+        text = self._as("t3.claude/my-repo", "reply", asked["id"], "--body", "again").stdout
+        self.assertIn("already archived by cli.claude/my-repo", text)
+        # reject, move and a reply record their actor too.
+        for verb in ("reject", "move", "reply"):
+            sent = json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", verb,
+                                       "--body", "b", "--json").stdout)
+            args = {"reject": ("reject", sent["id"], "--reason", "no"),
+                    "move": ("move", sent["id"], "archive"),
+                    "reply": ("reply", sent["id"], "--body", "ok")}[verb]
+            self._as("cli.claude/my-repo", *args, "--json")
+            meta = json.loads(self._as("cli.claude/my-repo", "read", sent["id"], "--json").stdout)["frontmatter"]
+            self.assertEqual(meta.get("archived_by"), "cli.claude/my-repo", verb)
+
+    def test_reply_reports_an_archive_that_happens_while_it_is_written(self) -> None:
+        self.run_amail("init")
+        asked = json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", "Q",
+                                    "--body", "q", "--json").stdout)
+        mod = self._load_amail_module()
+        state, path, meta, body = mod.find_message(self.home, asked["id"])
+        # Another session closes it after the reply found it in the inbox.
+        first = mod._close_core(self.home, asked["id"], closed_by="cli.claude/my-repo")
+        before = Path(first["path"]).read_bytes()
+        reply = {"id": "amail_reply_x", "from": "t3.claude/my-repo"}
+        archived, already = mod._archive_replied_parent(self.home, asked["id"], state, meta, path, reply, False)
+        self.assertIsNone(archived)
+        self.assertEqual(already["archived_by"], "cli.claude/my-repo")
+        self.assertEqual(Path(first["path"]).read_bytes(), before, "the first archive is not overwritten")
+        # The rename is the move: a source that vanished after the lookup is reported, never overwritten.
+        sent = json.loads(self._as("cli.codex/x", "send", "--to", "claude/my-repo", "--subject", "R",
+                                   "--body", "r", "--json").stdout)
+        stale = mod.find_message(self.home, sent["id"])
+        moved = mod._close_core(self.home, sent["id"], closed_by="cli.claude/my-repo")
+        real_find = mod.find_message
+        calls = []
+
+        def find_once_stale(home, ident, *a, **k):
+            calls.append(ident)
+            return stale if len(calls) == 1 else real_find(home, ident, *a, **k)
+
+        mod.find_message = find_once_stale
+        with self.assertRaises(mod.AmailAlreadyArchived) as caught:
+            mod._move_core(self.home, sent["id"], "archive", status="completed", archived_by="t3.claude/my-repo")
+        self.assertEqual(caught.exception.info["archived_by"], "cli.claude/my-repo")
+        self.assertIn('archived_by: "cli.claude/my-repo"', Path(moved["path"]).read_text(encoding="utf-8"))
+
+    def test_close_refreshes_the_endorsement_heartbeat_of_a_claimed_request(self) -> None:
+        self.run_amail("init")
+        eid = self._endorse()["id"]
+        sent = json.loads(self._spend("claude/other", "--ticket", eid, "--subject", "Run", "--body", "b",
+                                      "--json").stdout)
+        self.assertEqual(json.loads(self._claim("--json").stdout)["message"]["frontmatter"]["id"], sent["id"])
+        old = time.time() - 600
+        self._edit_endorsement(eid, heartbeat_ts=old)
+        self._as("cli.claude/a-mail", "close", sent["id"], "--note", "done on the PR")
+        table = json.loads((self.home / "state" / "endorsements.json").read_text(encoding="utf-8"))
+        self.assertGreater(table[eid]["heartbeat_ts"], old + 500)
+
+    def test_wait_from_wakes_on_the_next_mail_from_an_address(self) -> None:
+        self.run_amail("init")
+        early = json.loads(self._as("claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Early",
+                                    "--body", "b", "--json").stdout)
+        self._as("codex/other", "send", "--to", "cli.claude/a-mail", "--subject", "Codex", "--body", "b")
+        # Mail already unread wakes it at once; it reads only.
+        hit = json.loads(self._as("cli.claude/a-mail", "wait", "--from", "claude/other", "--timeout", "0",
+                                  "--json").stdout)
+        self.assertEqual((hit["event"], hit["message"]["id"]), ("received", early["id"]))
+        self.assertNotIn("body", hit["message"])
+        self.assertTrue(hit["state"].startswith("inbox"))
+        self.assertIn(early["id"], {m["id"] for m in json.loads(self._as("cli.claude/a-mail", "list", "--json").stdout)})
+        text = self._as("cli.claude/a-mail", "wait", "--from", "claude/other", "--timeout", "0").stdout
+        self.assertIn(f"Mail from claude/other on early: {early['id']}", text)
+        # Mail from another address, or to another session, does not wake it.
+        self._as("cli.claude/a-mail", "close", early["id"])
+        self._as("claude/other", "send", "--to", "claude/elsewhere", "--subject", "Elsewhere", "--body", "b")
+        missed = self._as("cli.claude/a-mail", "wait", "--from", "claude/other", "--timeout", "0", "--json",
+                          expect_ok=False)
+        self.assertEqual(missed.returncode, 5)
+        self.assertEqual(json.loads(missed.stdout)["event"], "timeout")
+        # It needs a message or --from, not both, and no --until.
+        for args, said in ((("wait",), "--from <address>"), (("wait", "x", "--from", "claude/other"), "not both"),
+                           (("wait", "--from", "claude/other", "--until", "reply"), "--until applies")):
+            out = self._as("cli.claude/a-mail", *args, expect_ok=False)
+            self.assertEqual(out.returncode, 1, args)
+            self.assertIn(said, out.stderr, args)
+        # A running wait is listed for the monitor, and wakes when the mail arrives.
+        env = dict(self.env, AMAIL_AGENT="cli.claude/a-mail")
+        proc = subprocess.Popen(
+            [sys.executable, str(AMAIL_BIN), "wait", "--from", "claude/other", "--timeout", "60", "--interval",
+             "0.1", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            self.assertTrue(self._wait_for(lambda: any(
+                w.get("from") == "claude/other" for w in json.loads(
+                    self.run_amail("monitor", "--once", "--json").stdout)["waits"]), timeout=20))
+            snap = self.run_amail("monitor", "--once").stdout
+            self.assertIn("from claude/other  cli.claude/a-mail via cli, until mail", snap)
+            later = json.loads(self._as("claude/other", "send", "--to", "cli.claude/a-mail", "--subject", "Later",
+                                        "--body", "b", "--json").stdout)
+            out, _ = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(out.decode("utf-8"))["message"]["id"], later["id"])
+
+    def test_check_lists_held_endorsements_before_the_mail(self) -> None:
+        self.run_amail("init")
+        self._endorse()
+        self._as("codex/other", "send", "--to", "cli.claude/a-mail", "--subject", "Plain", "--body", "b")
+        text = self._as("cli.claude/a-mail", "check").stdout
+        self.assertIn("this session minted: claim first", text)
+        self.assertLess(text.index("claim first"), text.index("unread message"))
+        self.assertIn("amail claim --timeout 0 --json", text)
+
+    # CLI gaps from the review of #79: node and address matching in list.
+
+    def test_list_takes_the_node_from_config_without_amail_node(self) -> None:
+        self.env.pop("AMAIL_NODE", None)
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        self._as("cli.codex/api", "send", "--to", "claude@gpu-box", "--broadcast", "--subject", "away",
+                 "--thread-name", "away", "--body", "b")
+        self._receive_remote("amail_from_gpu_box", "claude@gpu-box", "codex/api@mac", "inbound")
+        self._as("cli.codex/api", "send", "--to", "claude/web", "--subject", "local", "--thread-name", "local",
+                 "--body", "b")
+        self.assertEqual(self._listed("cli.claude/web", "--state", "all"), {"local"})
+        self.assertEqual(self._listed("cli.codex/api", "--agent", "cli.codex/api@mac", "--state", "outbox"), {"away"})
+        self.assertEqual(self._listed("cli.codex/api"), {"inbound"})
+        self.run_amail("move", "amail_from_gpu_box", "archive", "--status", "completed")
+        self.assertEqual(self._listed("cli.claude/web", "--agent", "claude@gpu-box", "--state", "all"), {"away", "inbound"})
+        # Node names match in any case.
+        self.assertEqual(self._listed("cli.claude/web", "--agent", "claude@GPU-BOX", "--state", "all"), {"away", "inbound"})
+        self.assertEqual(self._listed("cli.codex/api", "--agent", "cli.codex/api@MAC", "--state", "outbox"), {"away"})
+        self.assertEqual(self._listed("cli.claude/web", "--agent", "claude/web@MAC", "--state", "all"), {"local"})
+        # The inbox holds this node's mail, so another node's address lists none of it.
+        self.assertEqual(self._listed("cli.claude/web", "--state", "inbox", "--agent", "claude@gpu-box"), set())
+
+    def test_list_with_the_lease_and_an_address_keeps_to_that_address(self) -> None:
+        self._seed_sessions_mail()
+        token = json.loads(self.run_amail("transport", "take", "--name", "ssh", "--json").stdout)["token"]
+        self.assertEqual(
+            self._listed("cli.claude/api", "--lease", token, "--state", "outbox", "--agent", "claude/web"),
+            {"o-web", "o-bare"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
