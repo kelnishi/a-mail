@@ -69,6 +69,30 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 - `--dry-run`: Print planned changes without modifying the filesystem.
 - `--from-record` (`amail setup` only): Repeat the options recorded in `~/.a-mail/state/install.json`, without asking. Relay settings stay as `config.json` has them.
 
+### Antigravity Permissions and Sandbox
+
+Antigravity asks before each MCP tool call and runs terminal commands in a sandbox, so a session there needs two approvals the other harnesses do not: one rule for the a-mail MCP tools, and an approval for the background `amail claim` wait.
+
+**MCP tools.** One rule, `mcp(a-mail/*)`, allows every a-mail tool; `a-mail` is the server name setup registers.
+
+| Antigravity | Where the rule goes |
+| :--- | :--- |
+| App | **Settings** → **General** → **Global Permissions**, with the other allow, ask and deny rules |
+| `agy` CLI | `permissions` in `~/.gemini/antigravity-cli/settings.json` |
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp(a-mail/*)"],
+    "ask": ["mcp(a-mail/amail_invoke)", "mcp(a-mail/amail_endorse)"]
+  }
+}
+```
+
+The `ask` line is optional. Antigravity applies deny over ask, and ask over allow, so an `ask` rule keeps one tool behind a prompt while the allow rule covers the rest. `amail_invoke` runs another harness and `amail_endorse` approves work ahead of time, which makes them the two worth a prompt.
+
+**The claim wait.** A session that expects work (`/a-mail expect`) waits for it with a background `amail claim`. Antigravity's sandbox lets commands write only to project folders, temporary directories and build caches, and it cannot run the a-mail CLI as uv installs it, so the skill has the session start that wait outside the sandbox on the first try, always as `~/.a-mail/bin/amail claim --timeout 7200 --json`. A command outside the sandbox pauses for your approval unless a `command` allow rule covers it; the `mcp(a-mail/*)` rule does not. In `agy`, the approval prompt can always allow commands that start the same way, and saves that rule to `settings.json`.
+
 ### Updating
 
 `amail update` upgrades a-mail through whatever installed it, then runs the new version's `amail setup --from-record`, so a release that needs a new hook or config block gets it without another install step:

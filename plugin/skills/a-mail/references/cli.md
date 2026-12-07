@@ -79,6 +79,13 @@ A sandboxed shell can refuse these steps; run the step outside the sandbox, or t
 | A ticket lookup on another node (`expect --list --node`) | The connection to the transport's gateway | `reason` says the gateway could not be reached, or names the sandbox |
 | Identifying the session | Reading the process list | `session_unknown` |
 
+The user can let a sandbox write to the bus; any sandboxed command can then write mail, so that choice is theirs, not yours. `install.sh --sandbox-write` sets both of these:
+
+| Harness | Setting |
+| :--- | :--- |
+| Claude Code | `sandbox.filesystem.allowWrite: ["~/.a-mail"]` in `~/.claude/settings.json` |
+| Codex | `sandbox_workspace_write.writable_roots` in `~/.codex/config.toml` |
+
 ## A full send (Workflow 1, step 7)
 
 ```bash
