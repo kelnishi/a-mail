@@ -6622,6 +6622,10 @@ emit({"status": "SUCCESS", "response": "Done."})
         # A stale endorsement (no claim wait) or one whose session has ended holds nothing.
         self._edit_endorsement(eid, heartbeat_ts=time.time() - 7200)
         self.assertTrue(self._send_to_agy("Stale", "--invoke")["invocation"]["reply"])
+        # An ended session is known by its process brand, and telling that its pid is gone needs
+        # `ps`. Windows has neither, so there a fresh heartbeat keeps the endorsement holding.
+        if os.name == "nt":
+            return
         self._edit_endorsement(eid, heartbeat_ts=time.time(), session=DEAD_BRAND)
         self.assertTrue(self._send_to_agy("Ended", "--invoke")["invocation"]["reply"])
 
