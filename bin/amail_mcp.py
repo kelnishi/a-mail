@@ -127,8 +127,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "amail_whoami",
         "description": (
             "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
-            "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo') and local "
-            "node name."
+            "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo'), local "
+            "node name, the server's version, and the bus protocol this bus speaks ('protocol')."
         ),
         "inputSchema": {
             "type": "object",
@@ -1300,8 +1300,9 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
         provider=_str_or_none(arguments.get("provider")),
         ui=_str_or_none(arguments.get("ui")),
     )
-    # The server's own version: a long-running server can be older than the installed CLI.
-    return dict(who, version=core.VERSION)
+    # The server's own version: a long-running server can be older than the installed CLI. The bus
+    # protocol is what a session (or a hosted bus's peer) checks before it relies on the message format.
+    return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL)
 
 
 def amail_agents(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:

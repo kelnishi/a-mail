@@ -2213,6 +2213,87 @@ print(json.dumps(answer))
         delivered = sorted(p.name for p in (self.home / "inbox" / "claude").glob("*.md"))
         self.assertEqual(len(delivered), 1, delivered)
 
+    def test_bus_protocol_is_written_and_a_newer_one_is_refused(self) -> None:
+        """Every message a-mail writes says protocol 1; mail without the header is protocol 1; a bus refuses
+        a newer protocol on every path that takes mail from another bus, naming both versions."""
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        def header_lines(path: str) -> list:
+            text = Path(path).read_text(encoding="utf-8")
+            return text.split("---\n", 2)[1].splitlines()
+
+        sent = json.loads(self.run_amail(
+            "send", "--from", "codex", "--to", "claude", "--subject", "Hi", "--body", "x", "--json").stdout)
+        self.assertEqual(header_lines(sent["path"])[0], "protocol: 1")
+        replied = json.loads(self.run_amail(
+            "reply", sent["id"], "--from", "claude", "--body", "ok", "--json").stdout)["reply"]
+        self.assertIn("protocol: 1", header_lines(replied["path"]))
+
+        def mail(msg_id: str, protocol_line: str = "") -> str:
+            return (
+                f"---\n{protocol_line}id: \"{msg_id}\"\nfrom: \"codex@laptop\"\nto: \"claude@gpu-box\"\n"
+                "subject: \"Versioned\"\ncreated_at: \"2026-12-07T10:00:00-08:00\"\n---\n\nBody.\n"
+            )
+
+        def receive(text: str) -> subprocess.CompletedProcess:
+            return self.run_amail(
+                "receive", "--file", "-", "--via", "gateway:laptop", "--expected-from-node", "laptop", "--json",
+                stdin_text=text, expect_ok=False,
+            )
+
+        # No header is protocol 1, and is stored as sent; so is an explicit 1.
+        self.assertEqual(receive(mail("amail_p1")).returncode, 0)
+        ok = receive(mail("amail_p2", "protocol: 1\n"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(header_lines(json.loads(ok.stdout)["path"])[0], "protocol: 1")
+
+        # A newer protocol is refused with exit 1, naming both versions, and nothing is written.
+        before = sorted((self.home / "inbox" / "claude").glob("*.md"))
+        newer = receive(mail("amail_p3", "protocol: 2\n"))
+        self.assertEqual(newer.returncode, 1, newer.stderr)
+        self.assertIn("bus protocol 2", newer.stderr)
+        self.assertIn("speaks protocol 1", newer.stderr)
+        self.assertEqual(newer.stdout, "")
+        # A malformed value, and a header written twice, are refused too.
+        for bad in ('protocol: "1"\n', "protocol: 0\n", "protocol: one\n", "protocol: true\n",
+                    "protocol: 1\nprotocol: 2\n"):
+            res = receive(mail("amail_p4", bad))
+            self.assertEqual(res.returncode, 1, f"{bad!r}: {res.stderr}")
+        self.assertEqual(sorted((self.home / "inbox" / "claude").glob("*.md")), before)
+        origins = json.loads((self.home / "state" / "origins.json").read_text(encoding="utf-8"))
+        self.assertNotIn("amail_p3", origins)
+
+        # `stage open` makes receive's checks, so a carry of newer mail ends before any file moves.
+        staged = self.run_amail(
+            "stage", "open", "--id", "amail_p5", "--via", "gateway:laptop", "--expected-from-node", "laptop",
+            "--json", stdin_text=mail("amail_p5", "protocol: 2\n"), expect_ok=False,
+        )
+        self.assertEqual(staged.returncode, 1, staged.stderr)
+        self.assertIn("bus protocol 2", staged.stderr)
+
+        # A relay's message is filed with this bus's protocol when it states none, and refused when newer.
+        self.add_user_relay("partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound"})
+        relay_mail = "---\n{p}id: rel-{n}\nfrom: codex@partner\nto: claude\nsubject: Hi\n---\nHello.\n"
+        posted = json.loads(self.run_amail(
+            "post", "--via", "partner", "--file", "-", "--json", stdin_text=relay_mail.format(p="", n=1)).stdout)
+        self.assertEqual(header_lines(posted["path"])[0], "protocol: 1")
+        res = self.run_amail("post", "--via", "partner", "--file", "-",
+                             stdin_text=relay_mail.format(p="protocol: 2\n", n=2), expect_ok=False)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("speaks protocol 1", res.stderr)
+
+        # The lease handshake, its status and whoami report the protocol the bus speaks.
+        take = json.loads(self.run_amail("transport", "take", "--name", "alpha", "--json").stdout)
+        self.assertEqual((take["protocol"], take["protocols"]), (1, [1]))
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertEqual((status["protocol"], status["protocols"]), (1, [1]))
+        refused = self.run_amail("transport", "take", "--name", "beta", "--json", expect_ok=False)
+        self.assertEqual(refused.returncode, 10)
+        self.assertEqual(json.loads(refused.stdout)["protocol"], 1)
+        self.env["AMAIL_AGENT"] = "cli.claude/a-mail"
+        self.assertEqual(json.loads(self.run_amail("whoami", "--json").stdout)["protocol"], 1)
+
     def test_security_permissions_and_receive_hardening(self) -> None:
         self.run_amail("init")
         if os.name != "nt":

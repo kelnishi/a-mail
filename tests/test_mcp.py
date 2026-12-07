@@ -126,6 +126,15 @@ class TestAmailMCP(unittest.TestCase):
                 if stream:
                     stream.close()
 
+    def test_mcp_whoami_reports_the_bus_protocol_and_send_writes_it(self) -> None:
+        who = self.call_tool("amail_whoami", {"provider": "claude", "ui": "cli"})
+        self.assertEqual(who["protocol"], 1)
+        sent = self.call_tool(
+            "amail_send", {"from": "cli.claude/a-mail", "to": "codex", "subject": "Hi", "body": "x"}
+        )
+        head = Path(sent["path"]).read_text(encoding="utf-8").split("---\n", 2)[1].splitlines()
+        self.assertEqual(head[0], "protocol: 1")
+
     def test_mcp_full_lifecycle_and_round_trip(self) -> None:
         # 1. Initialize + initialized notification + ping
         init = self.rpc(

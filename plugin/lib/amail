@@ -34,6 +34,13 @@ AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
 VERSION = "0.17.2"
 
+# The bus protocol (docs/spec/README.md, "Protocol versions"): the version of the message format and
+# state rules that buses exchange, separate from the package version. Every message a-mail writes
+# carries it in its `protocol` header; a message without one is version 1. A bus accepts the versions
+# it supports and refuses a newer one, naming both, so mail is never filed under rules it misreads.
+BUS_PROTOCOL = 1
+SUPPORTED_BUS_PROTOCOLS = (1,)
+
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
 # <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
@@ -455,6 +462,7 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
 }
 
 FRONTMATTER_KEY_ORDER = (
+    "protocol",
     "id",
     "thread_id",
     "thread_name",
@@ -492,6 +500,12 @@ class AmailTemporaryError(AmailError):
 
 class AmailTooLargeError(AmailError):
     """Message exceeds MAX_MESSAGE_BYTES (exit code 4 — do not retry)."""
+
+
+class AmailProtocolError(AmailError):
+    """A message from another bus declares a bus protocol this bus does not speak (exit code 1, as
+    every other refusal of a message: do not retry; the transport archives it undeliverable, and the
+    reason names both versions so the sender's owner knows which node to upgrade)."""
 
 
 class AmailLeaseError(AmailError):
@@ -1360,6 +1374,31 @@ def parse_message_file(path: Path) -> Tuple[Dict[str, Any], str]:
     except OSError as exc:
         raise AmailError(f"Failed to read {path}: {exc}") from exc
     return parse_message_text(content)
+
+
+def message_protocol(meta: Dict[str, Any]) -> int:
+    """The bus protocol a message declares: its `protocol` header, or 1 when it has none. The value
+    is a bare whole number from 1; anything else is malformed."""
+    raw = meta.get("protocol")
+    if raw is None:
+        return 1
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise AmailError(
+            f"The message's 'protocol' header is {raw!r}; a bus protocol version is a bare whole number from 1."
+        )
+    return raw
+
+
+def check_message_protocol(meta: Dict[str, Any]) -> int:
+    """Refuse a message whose bus protocol this bus does not speak, naming both versions."""
+    version = message_protocol(meta)
+    if version not in SUPPORTED_BUS_PROTOCOLS:
+        raise AmailProtocolError(
+            f"Message {str(meta.get('id') or '').strip()!r} is bus protocol {version}; this bus speaks protocol "
+            f"{BUS_PROTOCOL} (a-mail {VERSION}). Upgrade a-mail on this node to receive it; a retry before then "
+            "is refused the same way."
+        )
+    return version
 
 
 def wrap_untrusted_body(body: str) -> str:
@@ -2804,6 +2843,7 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
         body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
 
     frontmatter: Dict[str, Any] = {
+        "protocol": BUS_PROTOCOL,
         "id": msg_id,
         "thread_id": thread_id,
         "thread_name": thread_name,
@@ -5357,7 +5397,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
 # Inbound headers that route or identify a message. A transport that checks the first copy while
 # the parser keeps the last would let a message claim one sender and be stored as another.
-INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to", "ticket", "spend_code", "attachments")
+INBOUND_SINGLE_KEYS = ("protocol", "id", "from", "to", "reply_to", "ticket", "spend_code", "attachments")
 
 # Characters that some line splitters treat as line ends (str.splitlines among them). The parser
 # splits on '\n' only, but a transport reading the same text another way would see extra headers.
@@ -5432,6 +5472,8 @@ def check_inbound_message(
         )
     check_inbound_frontmatter(raw_content)
     meta, _ = parse_message_text(raw_content)
+    # First, so mail from a newer bus is refused for its version rather than for a field it reads differently.
+    check_message_protocol(meta)
     if via is None and str(meta.get("ticket") or "").strip():
         raise AmailError(
             "receive --local refuses a 'ticket' header: a ticket is spent only by `amail send --ticket`, "
@@ -7150,6 +7192,10 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
 
     newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
     added: List[str] = []
+    if "protocol" not in meta:
+        # A relay's message is filed by this bus, so it carries this bus's protocol; one that states its own
+        # is checked on delivery like any other.
+        added.append(f"protocol: {BUS_PROTOCOL}{newline}")
     if not field("created_at"):
         added.append(f"created_at: {yaml_format_scalar(format_iso_timestamp(now_local()))}{newline}")
     if not field("thread_id"):
@@ -7841,7 +7887,12 @@ def transport_take_core(
             del history[:-TRANSPORT_HISTORY_MAX]
         if granted:
             atomic_write_text(path, json.dumps(table, indent=2) + "\n")
-    result: Dict[str, Any] = {"granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts)}
+    # The bus protocol rides on the handshake, so a transport learns before it carries anything which
+    # message versions this bus writes and accepts.
+    result: Dict[str, Any] = {
+        "granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts),
+        "protocol": BUS_PROTOCOL, "protocols": list(SUPPORTED_BUS_PROTOCOLS),
+    }
     if granted:
         result["token"] = holder["token"]
         result["epoch"] = holder["epoch"]
@@ -7876,6 +7927,8 @@ def transport_status_core(home: Path) -> Dict[str, Any]:
         "order": transport_order(cfg),
         "ticket_lookup": {"source": source, "argv": argv},
         "history": list(table.get("history") or [])[-5:],
+        "protocol": BUS_PROTOCOL,
+        "protocols": list(SUPPORTED_BUS_PROTOCOLS),
     }
 
 
@@ -13559,7 +13612,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
         cwd=args.cwd,
     )
     if args.json:
-        print(json.dumps(info, indent=2))
+        print(json.dumps(dict(info, protocol=BUS_PROTOCOL), indent=2))
         return 0
     if not info.get("address"):
         raise AmailError(
