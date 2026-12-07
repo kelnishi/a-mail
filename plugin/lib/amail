@@ -3936,7 +3936,11 @@ def _refresh_invocation_job(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
         dead = age > SUBAGENT_WORKER_START_GRACE
     if not dead:
         return job
-    latest = _load_invocation_job(home, str(job["target_id"])) or job
+    latest = _load_invocation_job(home, str(job["target_id"]))
+    if latest is None:
+        # The record could not be read, as on Windows while the worker replaces it with its final
+        # status. Decide on a later read rather than overwrite that status with this stale copy.
+        return job
     if latest.get("status") != "running" or latest.get("worker_pid") != pid:
         return latest  # The worker finished (or a new run started) since we read the record.
     _restore_claimed_message(latest)

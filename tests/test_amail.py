@@ -5578,6 +5578,23 @@ sys.exit(1)
         loader.exec_module(mod)
         return mod
 
+    def test_a_dead_worker_check_leaves_a_record_it_cannot_reread(self) -> None:
+        """On Windows the record can be unreadable while the worker replaces it with its final status;
+        the check must not mark the run failed from its stale copy."""
+        from unittest import mock
+
+        mod = self._load_amail_module()
+        home = Path(self.home)
+        stale = {"target_id": "amail_x", "status": "running", "worker_pid": 999999,
+                 "started_ts": 0, "hard_timeout": 1}
+        with mock.patch.object(mod, "_pid_alive", return_value=False), \
+                mock.patch.object(mod, "_load_invocation_job", return_value=None), \
+                mock.patch.object(mod, "_finish_invocation_job") as finish, \
+                mock.patch.object(mod, "_restore_claimed_message") as restore:
+            self.assertIs(mod._refresh_invocation_job(home, dict(stale))["status"], "running")
+        finish.assert_not_called()
+        restore.assert_not_called()
+
     def test_subagent_timeout_kills_runner_process_tree(self) -> None:
         """A timeout must kill the launcher's children too (npm launchers / .cmd shims)."""
         import time
