@@ -2,6 +2,19 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.18.0] - 2026-12-07
+
+### Added
+
+- **The a-mail protocol specification**, `docs/spec/`: the normative rules a bus, a gateway or an MCP server follows to exchange mail with a-mail, for an implementer who will not read `bin/amail`. `bus.md` covers the message and every header, ids and threads, addressing, states and transitions, rsvp, `wait`, endorsements and tickets, origins, attachments, duplicates, concurrency and limits; `gateway.md` what crosses between buses, the receive guards, the error classes, the transport lease, ticket lookups and attachment staging; `mcp.md` each tool's parameters, results and errors, and what a hosted bus offers, omits or refuses; `hosted.md` the requirements on a bus reachable from the internet; `local-bus.md` describes the reference implementation's `~/.a-mail/` layout. Behaviour the reference has and the spec does not require is marked implementation-defined.
+- **Bus protocol 1**, a version for the message format and state rules, separate from the package version. Every message a-mail writes (`send`, `reply`, a subagent's reply, the monitor's mail, and a relay's message `post` files) carries `protocol: 1` as its first header. `amail transport take` and `transport status` report `protocol` (the version this bus writes) and `protocols` (the versions it accepts), and so do `whoami --json` and MCP `amail_whoami` (`protocol`).
+
+### Changed
+
+- **`receive`, `stage open` and `post` refuse a bus protocol they do not accept**, with exit `1` (MCP `amail_post`: `rejected:`) and a reason naming the message's version and this bus's, so a transport archives the message `undeliverable` and the sender's owner learns which node to upgrade. A message without the header is protocol 1 and is accepted as before. A `protocol` value that is not a bare whole number from 1, or a `protocol` header written twice, is refused as malformed. **Upgrade:** a peer that writes `protocol` with another value, or quotes it, is refused until it writes `protocol: 1`.
+- `docs/RECEIVE-CONTRACT.md` is the command line's binding of `docs/spec/gateway.md`, and `docs/ADDRESSING.md` explains `docs/spec/bus.md`'s addressing rules; each links to the spec for the rules it no longer restates (the message format's parsing rules, the address patterns, the origin label table, who holds the lease).
+- The hosted-relay design note (`docs/design/hosted-relay.md`) is retired: a hosted bus that peers through the gateway protocol and serves the standard MCP tools takes the place of a separate relay server. Its decisions that hold, on authentication, the local side's credential, retention, privacy and passive opt-in carrying, are requirements in `docs/spec/hosted.md`.
+
 ## [0.17.2] - 2026-12-07
 
 ### Added
