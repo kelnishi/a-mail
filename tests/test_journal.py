@@ -179,6 +179,15 @@ class TestJournalEvents(JournalTestBase):
                 if path.is_file() and not path.name.endswith(".lock"):
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
 
+    def test_an_archive_records_who_archived_it_as_its_actor(self) -> None:
+        self.run_amail("init")
+        for verb, args in (("close", ("--note", "done")), ("reject", ("--reason", "no")), ("move", ("archive",))):
+            sent = self.send("codex/a", "claude/a", verb)
+            self.as_("claude/a", verb, sent["id"], *args)
+            rec = self.one("archived", sent["id"])
+            self.assertEqual(rec["actor"], "claude/a", verb)
+            self.assertIn('archived_by: "claude/a"', self.object_text(rec["object"]), verb)
+
     def test_endorsement_claim_and_release_events(self) -> None:
         self.run_amail("init")
         minter, spender = "cli.claude/a-mail", "claude/other"
@@ -383,7 +392,12 @@ class TestJournalIntegrity(JournalTestBase):
     def test_identical_text_is_stored_once(self) -> None:
         self.run_amail("init")
         msg = self.send("codex/a", "claude/a", "Same text")
-        self.run_amail("move", msg["id"], "archive")  # a plain move keeps the file byte for byte
+        # A plain move by a session with no address keeps the file byte for byte: no archived_by to add. The
+        # harness this suite runs under would otherwise give it one.
+        markers = ("ANTIGRAVITY_", "CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "CODEX_", "GEMINI_CLI")
+        anonymous = {k: v for k, v in self.env.items() if not k.startswith(markers)}
+        anonymous["AMAIL_NO_PROC_DETECT"] = "1"
+        self.run_amail("move", msg["id"], "archive", env=anonymous)
         sent, archived = self.one("sent", msg["id"]), self.one("archived", msg["id"])
         self.assertEqual(sent["object"], archived["object"])
         objects = [p for p in (self.jdir / "objects").rglob("*") if p.is_file()]

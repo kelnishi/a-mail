@@ -7,3 +7,6 @@ tests/*.py text eol=lf
 # plugin/lib/ holds copies of bin/amail and bin/*.py that tests/test_plugin.py compares byte for byte,
 # and the plugin runs them as scripts, so they keep the same LF endings.
 plugin/lib/* text eol=lf
+# Antigravity loads at most 24,000 bytes of a skill's body and counts carriage returns, so CRLF
+# would push a SKILL.md past the limit that tests/test_plugin.py checks against LF bytes.
+SKILL.md text eol=lf

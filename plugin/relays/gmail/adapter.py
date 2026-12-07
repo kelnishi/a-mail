@@ -8,8 +8,8 @@ Request fields used here:
   params.subject     the draft's email subject: the destination address, a space, then a title
   params.message_id  the draft's Gmail message id, so each draft files once and two drafts never merge
   body             the draft's plain-text body: a frontmatter block (from, to, attachment, ...)
-  attachments      exactly one {"name", "path"}: the downloaded attachment holding the message body
-  max_bytes        the message size limit
+  attachments      exactly one {"name", "content_base64"}: the downloaded attachment holding the
+                   message body, as the bytes `amail post` read and checked
 
 The message is the body's frontmatter block, with `id:` added and `subject:` added when absent,
 followed by the attachment's bytes. A frontmatter subject that repeats the destination address, as
@@ -18,6 +18,8 @@ the email subject does, keeps only its title. Standard library only.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import sys
@@ -116,14 +118,23 @@ def message_id(draft_message_id: str, subject: str, fields: Dict[str, str], atta
 
 def build_message(request: Dict[str, Any]) -> bytes:
     params = request.get("params") or {}
-    attachments = request.get("attachments") or []
-    max_bytes = int(request.get("max_bytes") or 65536)
+    attachments = request.get("attachments")
+    if attachments is None:
+        attachments = []
+    if not isinstance(attachments, list):
+        raise Reject("The request's attachments must be a list.")
 
     if len(attachments) != 1:
         raise Reject(f"A relay draft carries exactly one attachment; this one has {len(attachments)}.")
-    attachment_name = str(attachments[0].get("name") or "")
-    with open(attachments[0]["path"], "rb") as fh:
-        attachment = fh.read(max_bytes + 1)
+    entry = attachments[0]
+    # amail post hands an adapter each file's bytes, never its path; an entry without them is malformed.
+    if not isinstance(entry, dict) or not isinstance(entry.get("content_base64"), str):
+        raise Reject("The relay attachment must be an object with a content_base64 string.")
+    attachment_name = str(entry.get("name") or "")
+    try:
+        attachment = base64.b64decode(entry["content_base64"], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise Reject(f"The relay attachment's content_base64 is not base64: {exc}") from exc
 
     draft_message_id = str(params.get("message_id") or "").strip()
     if not draft_message_id:

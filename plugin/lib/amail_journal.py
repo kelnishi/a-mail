@@ -24,8 +24,8 @@ from typing import Any, Callable, ContextManager, Dict, Iterator, List, Optional
 
 EXPORT_FORMAT = "a-mail-journal-export"
 EXPORT_FORMAT_VERSION = 1
-MONTH_FILE_RE = re.compile(r"^(\d{4})-(\d{2})\.jsonl$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MONTH_FILE_RE = re.compile(r"^(\d{4})-(\d{2})\.jsonl\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 MAX_REPORTED_ERRORS = 50
 
 # Every record carries every field (null when the event has no value for it), so readers never

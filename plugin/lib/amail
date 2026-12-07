@@ -9,6 +9,7 @@ transitions between inbox/, processing/, and archive/YYYY-MM/.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime
 import errno
@@ -31,16 +32,17 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.16.3"
+VERSION = "0.17.2"
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
 # <harness> owns inbox/<harness>/ and is registered in config.json (no dots).
 # <ui> (e.g. gemini, desktop, cli, t3, cursor) scopes mail within inbox/<harness>/.
-HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
-SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?$")
-NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$")
+# Validators end in \Z, not $: $ also matches before a trailing newline, which a quoted header can hold.
+HARNESS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+MODEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?\Z")
+SCOPE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,30}[a-z0-9])?\Z")
+NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?\Z")
 CODA_HEADING_RE = re.compile(r"^##\s+Coda\b", re.MULTILINE | re.IGNORECASE)
 VALID_PRIORITIES = ("low", "normal", "high", "urgent")
 VALID_RSVP = ("yes", "optional", "no")
@@ -169,7 +171,7 @@ DEFAULT_SUBAGENT: Dict[str, Any] = {
 
 SUBAGENT_MAX_REPLY_BYTES = 56 * 1024  # Leave headroom under MAX_MESSAGE_BYTES (64 KiB) for headers + Coda
 # Model IDs may contain '-' but never start with one, so a value can never read as a CLI flag.
-SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}$")
+SUBAGENT_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,127}\Z")
 
 # Fixed, safe single-line ASCII instructions passed on `claude -p` while the full scoped
 # a-mail brief is piped over UTF-8 stdin (agy gets the brief as stream-json instead; see
@@ -469,6 +471,7 @@ FRONTMATTER_KEY_ORDER = (
     "tokens_total",
     "status",
     "archived_at",
+    "archived_by",
     "close_note",
     "rejection_reason",
     "retraction_reason",
@@ -501,6 +504,19 @@ class AmailLeaseError(AmailError):
 
 class AmailUsageError(AmailError):
     """Bad arguments or a malformed `stage put` stream (exit code 2 — do not retry)."""
+
+
+class AmailAlreadyArchived(AmailError):
+    """The message is in archive/ already (exit code 1). `info` says when, with which status, and who
+    archived it (`archived_by`, or the monitor's `closed_by`; None where neither was recorded)."""
+
+    def __init__(self, info: Dict[str, Any]) -> None:
+        by = f", by {info['archived_by']}" if info.get("archived_by") else ""
+        super().__init__(
+            f"Message {info.get('id')} is already archived (status={info.get('status') or 'archived'}{by}); "
+            "refusing to archive it again."
+        )
+        self.info = info
 
 
 class AmailAttachmentsMissingError(AmailError):
@@ -745,6 +761,23 @@ def address_scope(address: Any) -> Optional[str]:
     return None
 
 
+def address_node(address: Any) -> Optional[str]:
+    text = str(address or "").strip().lower()
+    if "@" in text:
+        return text.split("@", 1)[1].strip() or None
+    return None
+
+
+def node_matches(address: Any, target_node: Optional[str], local_node: Optional[str]) -> bool:
+    """An address without '@<node>' is on local_node. With local_node None the node is not checked,
+    which is `check`'s rule: an inbox holds only this node's mail."""
+    if local_node is None:
+        return True
+    local = local_node.strip().lower()
+    target = (target_node or "").strip().lower() or local
+    return (address_node(address) or local) == target
+
+
 def matches_address_filter(
     address: Any,
     target_harness: str,
@@ -753,10 +786,16 @@ def matches_address_filter(
     target_ui: Optional[str] = None,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    target_node: Optional[str] = None,
+    local_node: Optional[str] = None,
 ) -> bool:
-    """Match an address against [<ui>.]<harness>[.<model>][/<scope>] using scope-like semantics."""
+    """Match an address against [<ui>.]<harness>[.<model>][/<scope>][@<node>] using scope-like semantics.
+
+    With local_node given, an address on another node matches only a target naming that node."""
     msg_harness, msg_ui, msg_model = resolve_agent_routing(address, registered_agents=registered_agents)
     if msg_harness != target_harness:
+        return False
+    if not node_matches(address, target_node, local_node):
         return False
     if target_ui:
         if msg_ui is None:
@@ -781,8 +820,13 @@ def matches_inbox_filter(
     target_ui: Optional[str] = None,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    target_node: Optional[str] = None,
+    local_node: Optional[str] = None,
 ) -> bool:
-    """When checking '[<ui>.]<harness>[/<scope>]', match UI (optionally including bare harness), model, and scope."""
+    """When checking '[<ui>.]<harness>[/<scope>]', match UI (optionally including bare harness), model, and scope;
+    with local_node given, the node as matches_address_filter does."""
+    if not node_matches(meta.get("to"), target_node, local_node):
+        return False
     _, msg_ui, msg_model = resolve_agent_routing(meta.get("to"), registered_agents=registered_agents)
     if target_ui:
         if msg_ui is None:
@@ -805,12 +849,28 @@ def message_is_for_address(
     address: str,
     registered_agents: Optional[Collection[str]] = None,
     include_unqualified_ui: bool = True,
+    local_node: Optional[str] = None,
+    in_inbox: bool = False,
 ) -> bool:
     """True when a message's `to` or `from` matches address under `check`'s rule: the address's own
     scope or unscoped mail, and its own UI or (when routing allows) UI-unqualified mail. A bare
-    harness address matches every scope of that harness."""
-    agent, scope, _ = parse_address(str(address), field="agent")
+    harness address matches every scope of that harness.
+
+    With local_node given, an address on another node is not the caller's unless address names that
+    node. With in_inbox, only `to` counts, as `check` reads an inbox (the caller reads inbox/<harness>/)."""
+    agent, scope, node = parse_address(str(address), field="agent")
     harness, ui, model = resolve_agent_routing(agent, registered_agents=registered_agents)
+    if in_inbox:
+        return matches_inbox_filter(
+            meta,
+            scope,
+            target_model=model,
+            target_ui=ui,
+            registered_agents=registered_agents,
+            include_unqualified_ui=include_unqualified_ui,
+            target_node=node,
+            local_node=local_node,
+        )
     return any(
         matches_address_filter(
             meta.get(field),
@@ -820,6 +880,8 @@ def message_is_for_address(
             target_ui=ui,
             registered_agents=registered_agents,
             include_unqualified_ui=include_unqualified_ui,
+            target_node=node,
+            local_node=local_node,
         )
         for field in ("to", "from")
     )
@@ -830,8 +892,8 @@ def caller_view_address(home: Path, agent_raw: Optional[str], command: str) -> s
 
     With neither they refuse, because falling back to every message would show a session the mail
     of every other session."""
-    if agent_raw:
-        text = str(agent_raw)
+    text = str(agent_raw or "").strip()
+    if text:
         if text.startswith("/"):
             return str(expand_bare_scope(text, _self_address(home)) or text)
         return text
@@ -2046,11 +2108,43 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def list_view_filter(
+    cfg: Dict[str, Any], address: str
+) -> Tuple[str, str, Callable[[str, Dict[str, Any]], bool]]:
+    """`list`'s view of address: the harness whose inbox it reads, the address as listed, and its row rule.
+
+    A row in an inbox is the caller's when its `to` passes `check`'s inbox rule; a row in any other state
+    when its `to` or `from` is the caller's. An address on another node is the caller's only when the
+    caller's address names that node, so a session never lists mail between other machines."""
+    registered = set((cfg.get("agents") or {}).keys())
+    include_unqualified_ui = load_routing_config(cfg)["receive_unqualified_ui"]
+    local_node = get_local_node(cfg)
+    agent, scope, node = parse_address(address, field="agent")
+    harness, _, _ = resolve_agent_routing(agent, registered_agents=registered)
+
+    def visible(state_label: str, meta: Dict[str, Any]) -> bool:
+        return message_is_for_address(
+            meta,
+            address,
+            registered_agents=registered,
+            include_unqualified_ui=include_unqualified_ui,
+            local_node=local_node,
+            in_inbox=state_label.split("/", 1)[0] == "inbox",
+        )
+
+    return harness, format_address(agent, scope, node), visible
+
+
 def _view_agent_arg(args: argparse.Namespace) -> Optional[str]:
     """The address given to `list` or `read`, positionally or as --agent, checked against --all."""
     positional = getattr(args, "agent", None)
     flagged = getattr(args, "agent_opt", None)
-    if positional and flagged and str(positional) != str(flagged):
+    for value, label in ((positional, "The address"), (flagged, "--agent")):
+        if value is not None and not str(value).strip():
+            raise AmailError(f"{label} is empty; pass an address such as claude/my-repo, or leave it out.")
+    positional = str(positional).strip() if positional is not None else None
+    flagged = str(flagged).strip() if flagged is not None else None
+    if positional and flagged and positional != flagged:
         raise AmailError(f"Two addresses given ({positional!r} and --agent {flagged!r}); pass one.")
     given = positional or flagged
     if given and getattr(args, "all", False):
@@ -2067,21 +2161,16 @@ def cmd_list(args: argparse.Namespace) -> int:
         except AmailLeaseError as exc:
             return _lease_refusal(exc, args.json)
     cfg = load_config(home)
-    registered = set((cfg.get("agents") or {}).keys())
-    routing = load_routing_config(cfg)
-    agent: Optional[str] = None
+    state = args.state
     harness: Optional[str] = None
-    ui: Optional[str] = None
-    model: Optional[str] = None
-    scope: Optional[str] = None
+    listed_as: Optional[str] = None
+    visible: Optional[Callable[[str, Dict[str, Any]], bool]] = None
     agent_raw = _view_agent_arg(args)
     # A transport holding the lease carries the whole outbox, and --all is the owner's explicit
     # opt-in; every other list shows the caller's own mail.
-    if agent_raw or not (leased or getattr(args, "all", False)):
+    if agent_raw or not ((leased and state == "outbox") or getattr(args, "all", False)):
         agent_raw = caller_view_address(home, agent_raw, "list")
-        agent, scope, _ = parse_address(agent_raw, field="agent")
-        harness, ui, model = resolve_agent_routing(agent, registered_agents=registered)
-    state = args.state
+        harness, listed_as, visible = list_view_filter(cfg, agent_raw)
 
     files = iter_state_files(home, state=state, agent=harness)
     origins = load_origins(home)
@@ -2093,37 +2182,8 @@ def cmd_list(args: argparse.Namespace) -> int:
             meta, _ = parse_message_file(path)
         except AmailError:
             continue
-        if state == "inbox" and not matches_inbox_filter(
-            meta,
-            scope,
-            target_model=model,
-            target_ui=ui,
-            registered_agents=registered,
-            include_unqualified_ui=routing["receive_unqualified_ui"],
-        ):
+        if visible is not None and not visible(state_label, meta):
             continue
-        if harness and state != "inbox":
-            # Filter outbox/processing/archive by recipient or sender matching harness (and ui/model/scope if given)
-            to_match = matches_address_filter(
-                meta.get("to"),
-                harness,
-                target_model=model,
-                target_scope=scope,
-                target_ui=ui,
-                registered_agents=registered,
-                include_unqualified_ui=routing["receive_unqualified_ui"],
-            )
-            from_match = matches_address_filter(
-                meta.get("from"),
-                harness,
-                target_model=model,
-                target_scope=scope,
-                target_ui=ui,
-                registered_agents=registered,
-                include_unqualified_ui=routing["receive_unqualified_ui"],
-            )
-            if not (to_match or from_match):
-                continue
         created_dt = parse_created_at(meta, path)
         msg_id = meta.get("id") or path.stem
         target_node: Optional[str] = None
@@ -2171,7 +2231,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
 
     if not rows:
-        target_desc = f"{state} for {format_address(agent, scope)}" if agent else state
+        target_desc = f"{state} for {listed_as}" if listed_as else state
         print(f"No messages in {target_desc}.")
         return 0
 
@@ -2217,12 +2277,17 @@ def find_message_for_caller(
     cfg = load_config(home)
     registered = set((cfg.get("agents") or {}).keys())
     include_unqualified_ui = load_routing_config(cfg)["receive_unqualified_ui"]
+    local_node = get_local_node(cfg)
     parse_address(address, field="agent")  # a malformed address is refused before any message is matched
     return find_message(
         home,
         identifier,
         visible=lambda meta: message_is_for_address(
-            meta, address, registered_agents=registered, include_unqualified_ui=include_unqualified_ui
+            meta,
+            address,
+            registered_agents=registered,
+            include_unqualified_ui=include_unqualified_ui,
+            local_node=local_node,
         ),
         hidden_error=read_scope_refusal(identifier, address, opt_in),
     )
@@ -2295,7 +2360,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     return 0
 
 
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
 REQUEST_ID_TTL_SECONDS = 7 * 24 * 3600
 # A marker whose message never appeared after this long is a crashed send, not one in flight.
 REQUEST_ID_STALE_SECONDS = 30.0
@@ -2417,50 +2482,19 @@ def _deduplicated_send_result(home: Path, prior_id: str, request_id: str, local_
     return result
 
 
-def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) -> Dict[str, Any]:
-    """Compose and deliver one message. `as_admin` is `amail monitor`'s path: the sender is exactly
-    `admin`, the recipient is on this node, no ticket rides on it, and the `sent` record is written
-    before the message, so a send the journal cannot record is not made."""
-    cfg = load_config(home)
+def _resolve_send_recipient(
+    home: Path,
+    cfg: Dict[str, Any],
+    args: argparse.Namespace,
+    sender_agent: str,
+    sender_scope: Optional[str],
+) -> Dict[str, Any]:
+    """Where a send goes, as send writes it: --to, else the parent's reply_to or sender on
+    --in-reply-to (a request claimed under an endorsement: its sender only), else the minter of
+    the --ticket endorsement; then aliases, routing.inherit_ui and routing.inherit_scope. `send` and
+    `send --invoke`'s preflight both call this, so the preflight refuses the address send would
+    write to. args.to arrives with a bare /<scope> already expanded."""
     local_node = get_local_node(cfg)
-
-    # A ticket is matched against the sender's address, so a spend takes the address a-mail derives
-    # for this session rather than one the caller states.
-    if getattr(args, "ticket", None) and getattr(args, "sender_explicit", bool(args.sender)):
-        raise AmailError(
-            "A ticket is spent from this session's own address: omit --from (a-mail derives it from where "
-            "the session runs; `amail whoami` shows it)."
-        )
-    sender_raw = args.sender
-    if not sender_raw:
-        sender_raw = detect_session_identity(home).get("address")
-    if not sender_raw:
-        raise AmailError(
-            "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
-        )
-    sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
-    if as_admin:
-        if str(sender_raw).strip().lower() != ADMIN_ADDRESS:
-            raise AmailError(f"The monitor sends as {ADMIN_ADDRESS!r} only, never as {sender_raw!r}.")
-        if getattr(args, "ticket", None) or getattr(args, "spend_code", None):
-            raise AmailError("Mail from admin never spends a ticket.")
-    else:
-        refuse_admin_identity(sender_raw, "from")
-    if args.to:
-        args.to = expand_bare_scope(args.to, sender_raw)
-    if getattr(args, "reply_to", None):
-        args.reply_to = expand_bare_scope(args.reply_to, sender_raw)
-    priority = args.priority.strip().lower()
-    if priority not in VALID_PRIORITIES:
-        raise AmailError(
-            f"Invalid priority {args.priority!r}. Must be one of: {', '.join(VALID_PRIORITIES)}."
-        )
-    rsvp = normalize_rsvp(getattr(args, "rsvp", None))
-
-    subject = args.subject.strip()
-    if not subject:
-        raise AmailError("Subject cannot be empty.")
-
     in_reply_to: Optional[str] = args.in_reply_to
     thread_id: Optional[str] = args.thread_id
     thread_name: Optional[str] = validate_thread_name(args.thread_name) if args.thread_name else None
@@ -2495,9 +2529,6 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
                 )
         recipient_raw = claimed_from
 
-    attach_raw = [str(p) for p in (getattr(args, "attach", None) or [])]
-    if attach_raw and as_admin:
-        raise AmailError("Mail from admin carries no attachments.")
     ticket_raw = getattr(args, "ticket", None)
     ticket_rec: Optional[Dict[str, Any]] = None
     if getattr(args, "spend_code", None) and not ticket_raw:
@@ -2561,11 +2592,6 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
     is_remote = bool(to_node and to_node != local_node)
     if to_node == SPENDER_ANY_NODE:
         raise AmailError(f"'@{SPENDER_ANY_NODE}' names every node in a spender; a message goes to one node.")
-    if as_admin and is_remote:
-        raise AmailError(
-            f"Mail from admin stays on this node: {to_node!r} refuses mail from an admin address. "
-            "Run `amail monitor` there instead."
-        )
     # MCP callers set strict_recipient: an unresolvable local recipient throws instead of
     # landing in an inbox no session reads. A remote node's harnesses are not known here.
     # For an inherited reply to a legacy '<harness>.<model>' local sender whose harness is
@@ -2580,6 +2606,84 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
                 if not requested_model:
                     requested_model = inh_model
         require_resolvable_recipient(to_agent, registered_agents=registered)
+    return {
+        "to_agent": to_agent,
+        "to_scope": to_scope,
+        "to_node": to_node,
+        "is_remote": is_remote,
+        "in_reply_to": in_reply_to,
+        "thread_id": thread_id,
+        "thread_name": thread_name,
+        "ticket_rec": ticket_rec,
+        "parent_claim": parent_claim,
+        "requested_model": requested_model,
+        "registered": registered,
+    }
+
+
+def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) -> Dict[str, Any]:
+    """Compose and deliver one message. `as_admin` is `amail monitor`'s path: the sender is exactly
+    `admin`, the recipient is on this node, no ticket rides on it, and the `sent` record is written
+    before the message, so a send the journal cannot record is not made."""
+    cfg = load_config(home)
+    local_node = get_local_node(cfg)
+
+    # A ticket is matched against the sender's address, so a spend takes the address a-mail derives
+    # for this session rather than one the caller states.
+    if getattr(args, "ticket", None) and getattr(args, "sender_explicit", bool(args.sender)):
+        raise AmailError(
+            "A ticket is spent from this session's own address: omit --from (a-mail derives it from where "
+            "the session runs; `amail whoami` shows it)."
+        )
+    sender_raw = args.sender
+    if not sender_raw:
+        sender_raw = detect_session_identity(home).get("address")
+    if not sender_raw:
+        raise AmailError(
+            "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
+        )
+    sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
+    if as_admin:
+        if str(sender_raw).strip().lower() != ADMIN_ADDRESS:
+            raise AmailError(f"The monitor sends as {ADMIN_ADDRESS!r} only, never as {sender_raw!r}.")
+        if getattr(args, "ticket", None) or getattr(args, "spend_code", None):
+            raise AmailError("Mail from admin never spends a ticket.")
+    else:
+        refuse_admin_identity(sender_raw, "from")
+    if args.to:
+        args.to = expand_bare_scope(args.to, sender_raw)
+    if getattr(args, "reply_to", None):
+        args.reply_to = expand_bare_scope(args.reply_to, sender_raw)
+    priority = args.priority.strip().lower()
+    if priority not in VALID_PRIORITIES:
+        raise AmailError(
+            f"Invalid priority {args.priority!r}. Must be one of: {', '.join(VALID_PRIORITIES)}."
+        )
+    rsvp = normalize_rsvp(getattr(args, "rsvp", None))
+
+    subject = args.subject.strip()
+    if not subject:
+        raise AmailError("Subject cannot be empty.")
+
+    attach_raw = [str(p) for p in (getattr(args, "attach", None) or [])]
+    if attach_raw and as_admin:
+        raise AmailError("Mail from admin carries no attachments.")
+    ticket_raw = getattr(args, "ticket", None)
+    route = _resolve_send_recipient(home, cfg, args, sender_agent, sender_scope)
+    to_agent, to_scope, to_node = route["to_agent"], route["to_scope"], route["to_node"]
+    is_remote: bool = route["is_remote"]
+    in_reply_to: Optional[str] = route["in_reply_to"]
+    thread_id: Optional[str] = route["thread_id"]
+    thread_name: Optional[str] = route["thread_name"]
+    ticket_rec: Optional[Dict[str, Any]] = route["ticket_rec"]
+    parent_claim: Optional[Dict[str, Any]] = route["parent_claim"]
+    requested_model: Optional[str] = route["requested_model"]
+    registered = route["registered"]
+    if as_admin and is_remote:
+        raise AmailError(
+            f"Mail from admin stays on this node: {to_node!r} refuses mail from an admin address. "
+            "Run `amail monitor` there instead."
+        )
 
     # Auto-qualify sender and reply_to with @<local_node> on remote delivery so replies route back cleanly.
     if is_remote and not sender_node:
@@ -3592,35 +3696,89 @@ def _reap_after_kill(proc: "subprocess.Popen[bytes]") -> None:
             pass
 
 
+EVEN_IF_HELD_HINT = "Pass --even-if-held (MCP: even_if_held=true) to invoke it anyway."
+
+
+def _refuse_held_invoke(
+    home: Path,
+    cfg: Dict[str, Any],
+    *,
+    meta: Dict[str, Any],
+    arrived_ts: float,
+    sending: bool = False,
+    even_if_held: bool = False,
+) -> None:
+    """Refuse a subagent run on mail that an endorsement's minter handles, so the run and the
+    session do not both act on it. `meta` is the message's frontmatter, or for `send --invoke` the
+    frontmatter send is about to write; `arrived_ts` is when it reached this bus. Three cases, each
+    overridden by even_if_held:
+
+    - a request a minter released (`declined`): it waits for the owner's approval in that
+      session, and stays refused after the endorsement ends, since the owner was already asked;
+    - mail that names a ticket: only its minter's claim spends it (`send --ticket` always; an
+      existing message while its endorsement is open);
+    - mail a live endorsement's claim would take, by the rules the claim applies
+      (_untagged_claim_takes), while that endorsement's session is not known to have ended: that
+      session's claim wait takes it.
+
+    The override never stands in for the human approval gate, which is checked separately."""
+    if even_if_held:
+        return
+    table = load_endorsements(home)
+    msg_id = str(meta.get("id") or "") or None
+    what = "this send" if sending else (msg_id or "this message")
+    resend = "Send it without --invoke. " if sending else ""
+    declined = declined_message_ids(table)
+    released = declined.get(msg_id) if msg_id else None
+    if released:
+        why = f" ({released['reason']})" if released.get("reason") else ""
+        raise AmailError(
+            f"Refusing to invoke {msg_id}: the minter of endorsement {released.get('endorsement')} released it"
+            f"{why}, so it waits for the owner's approval in that session. {EVEN_IF_HELD_HINT}"
+        )
+    eid = str(meta.get("ticket") or "").strip()
+    if eid:
+        rec = table.get(eid)
+        if sending or (rec is not None and endorsement_status(rec) in ("live", "stale")):
+            minter = (rec or {}).get("minter") or "its minter"
+            raise AmailError(
+                f"Refusing to invoke {what}: it names ticket {eid}, and only the minter ({minter}) claims ticketed "
+                f"mail, with `amail claim`. {resend}{EVEN_IF_HELD_HINT}"
+            )
+        return
+    now_ts = time.time()
+    for rec in sorted(table.values(), key=lambda r: str(r.get("created_at") or "")):
+        if endorsement_status(rec, now_ts) != "live" or _brand_alive(rec.get("session")) is False:
+            continue
+        if _untagged_claim_takes(home, rec, cfg, meta, arrived_ts=arrived_ts, declined=declined):
+            raise AmailError(
+                f"Refusing to invoke {what}: live endorsement {rec.get('id')} (minted by {rec.get('minter')} for "
+                f"{rec.get('spender')}) covers it, and that session's claim takes it. {resend}{EVEN_IF_HELD_HINT}"
+            )
+
+
 def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, Any]:
     """Validate subagent invocation preconditions BEFORE writing a message on `send --invoke`."""
     _check_subagent_recursion_guard()
     cfg = load_config(home)
-    local_node = get_local_node(cfg)
     registered = set((cfg.get("agents") or {}).keys())
     subagent_cfg = load_subagent_config(cfg)
 
-    recipient_raw: Optional[str] = expand_bare_scope(args.to, args.sender or _self_address(home))
-    in_reply_to: Optional[str] = getattr(args, "in_reply_to", None)
-    if not recipient_raw and in_reply_to:
-        try:
-            _, _, parent_meta, _ = find_message(home, in_reply_to)
-            recipient_raw = str(parent_meta.get("reply_to") or parent_meta.get("from") or "")
-        except AmailError:
-            recipient_raw = None
-    if not recipient_raw:
-        raise AmailError("Recipient (--to) is required.")
-
-    to_agent, to_scope, to_node = parse_address(recipient_raw, field="to")
-    inherited_reply_to = bool(in_reply_to and not args.to)
-    if not inherited_reply_to:
-        to_agent, to_scope, to_node, _ = resolve_recipient_alias(to_agent, to_scope, to_node, cfg)
-    ensure_receivable_recipient(home, to_agent, to_scope, to_node)
-
-    is_remote = bool(to_node and to_node != local_node)
-    if is_remote:
+    # The same resolution send makes, so the checks below see the address send would write to.
+    sender_raw = args.sender or _self_address(home)
+    if not sender_raw:
         raise AmailError(
-            f"Cannot invoke remote recipient {format_address(to_agent, to_scope, to_node)!r} (@{to_node}). "
+            "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
+        )
+    sender_agent, sender_scope, sender_node = parse_address(str(sender_raw), field="from")
+    view = argparse.Namespace(**vars(args))
+    view.to = expand_bare_scope(args.to, sender_raw)
+    route = _resolve_send_recipient(home, cfg, view, sender_agent, sender_scope)
+    to_agent, to_scope, to_node = route["to_agent"], route["to_scope"], route["to_node"]
+    recipient = format_address(to_agent, to_scope, to_node)
+    if route["is_remote"]:
+        raise AmailError(
+            f"Cannot invoke remote recipient {recipient!r} (@{to_node}). "
             "Subagent invocation is local-only; omit --invoke to spool to outbox/."
         )
 
@@ -3629,6 +3787,22 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
 
     if not subagent_cfg["enabled"]:
         raise AmailError(_subagent_disabled_message(policy, subagent_cfg))
+
+    _refuse_held_invoke(
+        home,
+        cfg,
+        meta={
+            "from": format_address(sender_agent, sender_scope, sender_node),
+            "to": recipient,
+            "ticket": getattr(args, "ticket", None),
+            "in_reply_to": route["in_reply_to"],
+            "rsvp": normalize_rsvp(getattr(args, "rsvp", None)),
+            "attachments": list(getattr(args, "attach", None) or []) or None,
+        },
+        arrived_ts=time.time(),
+        sending=True,
+        even_if_held=bool(getattr(args, "even_if_held", False)),
+    )
 
     timeout_override = getattr(args, "subagent_timeout", None)
     effective_timeout = subagent_cfg["timeout"] if timeout_override is None else int(timeout_override)
@@ -3658,7 +3832,7 @@ def _preflight_send_invoke(home: Path, args: argparse.Namespace) -> Dict[str, An
     }
 
 
-SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SUBAGENT_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # A background job whose worker has not recorded its PID after this many seconds is dead.
 SUBAGENT_WORKER_START_GRACE = 30.0
 # A job still marked running this long after its hard timeout is treated as dead, even if
@@ -3887,7 +4061,11 @@ def _refresh_invocation_job(home: Path, job: Dict[str, Any]) -> Dict[str, Any]:
         dead = age > SUBAGENT_WORKER_START_GRACE
     if not dead:
         return job
-    latest = _load_invocation_job(home, str(job["target_id"])) or job
+    latest = _load_invocation_job(home, str(job["target_id"]))
+    if latest is None:
+        # The record could not be read, as on Windows while the worker replaces it with its final
+        # status. Decide on a later read rather than overwrite that status with this stale copy.
+        return job
     if latest.get("status") != "running" or latest.get("worker_pid") != pid:
         return latest  # The worker finished (or a new run started) since we read the record.
     _restore_claimed_message(latest)
@@ -3946,6 +4124,7 @@ def _prepare_invocation(
     read_only: bool = True,
     rsvp: Optional[str] = "no",
     no_reply: bool = False,
+    even_if_held: bool = False,
 ) -> Dict[str, Any]:
     """Run every invoke check and build the job (command, brief, reply metadata) without claiming."""
     depth = _check_subagent_recursion_guard()
@@ -4010,6 +4189,10 @@ def _prepare_invocation(
         raise AmailError(
             f"Cannot invoke remote message {msg_id} addressed to @{to_node}. Subagent invocation is local-only."
         )
+    _refuse_held_invoke(
+        home, cfg, meta=dict(meta, id=msg_id), arrived_ts=_arrived_ts(home, meta, source_path, load_origins(home)),
+        even_if_held=even_if_held,
+    )
 
     harness = agent_harness(to_agent, registered_agents=registered)
     policy = validate_subagent_harness(harness, subagent_cfg=subagent_cfg)
@@ -4101,6 +4284,7 @@ def _start_invocation_job(home: Path, job: Dict[str, Any], mode: str) -> Dict[st
     if not job["no_reply"]:
         moved = _move_core(
             home, msg_id, "processing", picked_up_by="invoke", journal_extra={"invocation": msg_id},
+            require_inbox=True,
         )
         job["claimed_path"] = str(moved["path"])
     job["mode"] = mode
@@ -4350,6 +4534,7 @@ def _invoke_core(
     rsvp: Optional[str] = "no",
     no_reply: bool = False,
     emit_warnings: bool = False,
+    even_if_held: bool = False,
 ) -> Dict[str, Any]:
     """Invoke a permitted local headless subagent on an unread inbox message and wait for it."""
     job = _prepare_invocation(
@@ -4363,6 +4548,7 @@ def _invoke_core(
         read_only=read_only,
         rsvp=rsvp,
         no_reply=no_reply,
+        even_if_held=even_if_held,
     )
     _start_invocation_job(home, job, "foreground")
     return _run_invocation_job(home, job, emit_warnings=emit_warnings)
@@ -4430,6 +4616,7 @@ def _invoke_background(
     read_only: bool = True,
     rsvp: Optional[str] = "no",
     no_reply: bool = False,
+    even_if_held: bool = False,
 ) -> Dict[str, Any]:
     """Start a subagent on an unread inbox message in a detached worker and return at once."""
     job = _prepare_invocation(
@@ -4443,6 +4630,7 @@ def _invoke_background(
         read_only=read_only,
         rsvp=rsvp,
         no_reply=no_reply,
+        even_if_held=even_if_held,
     )
     _start_invocation_job(home, job, "background")
     _launch_invocation_worker(home, job)
@@ -4630,6 +4818,7 @@ def cmd_invoke(args: argparse.Namespace) -> int:
         read_only=not args.no_read_only,
         rsvp=args.rsvp,
         no_reply=args.no_reply,
+        even_if_held=bool(getattr(args, "even_if_held", False)),
     )
     if getattr(args, "background", False):
         view = _invoke_background(home, args.target, **invoke_kwargs)
@@ -4689,6 +4878,8 @@ def cmd_send(args: argparse.Namespace) -> int:
     background = bool(getattr(args, "background", False))
     if background and not invoke_flag:
         raise AmailError("--background only applies with --invoke.")
+    if getattr(args, "even_if_held", False) and not invoke_flag:
+        raise AmailError("--even-if-held only applies with --invoke.")
     if invoke_flag:
         _preflight_send_invoke(home, args)
     result = _send_core(home, args)
@@ -4708,6 +4899,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             read_only=not bool(getattr(args, "no_read_only", False)),
             rsvp="no",
             no_reply=False,
+            even_if_held=bool(getattr(args, "even_if_held", False)),
         )
         try:
             if background:
@@ -4869,6 +5061,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     if read_only:
         print(f"Note: {read_only['reason']}")
 
+    # The claim pass comes before the gate: the owner already approved what these endorsements cover.
+    if endorsements["holding"]:
+        print(f"=== {len(endorsements['holding'])} open endorsement(s) this session minted: claim first ===")
+        for own in endorsements["holding"]:
+            _print_endorsement(own)
+        print(
+            "    Claim the requests they cover before gating the mail below: `amail claim --timeout 0 --json` "
+            "until it stops returning claimed. Keep one claim wait running.\n"
+        )
+
     def _print_also_unread() -> None:
         for hint in also_unread:
             cnt = hint["count"]
@@ -4892,11 +5094,6 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"\n=== {len(endorsements['unconfirmed'])} open endorsement(s) at this address whose session could not be checked (left as they are) ===")
             for other in endorsements["unconfirmed"]:
                 _print_endorsement(other)
-        if endorsements["holding"]:
-            print(f"\n=== {len(endorsements['holding'])} open endorsement(s) this session minted ===")
-            for own in endorsements["holding"]:
-                _print_endorsement(own)
-            print("    Requests on them arrive through `amail claim`; keep one claim wait running.")
 
     def _print_ticket_spends() -> None:
         _print_endorsements()
@@ -4969,10 +5166,44 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _archive_replied_parent(
+    home: Path,
+    parent_id: str,
+    parent_state: str,
+    parent_meta: Dict[str, Any],
+    parent_path: Path,
+    reply_result: Dict[str, Any],
+    keep_open: bool,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Archive the message a reply answers, unless keep_open. Returns (archived, already_archived):
+    the move's result, or who archived the parent first, before the reply or while it was written."""
+    already: Optional[Dict[str, Any]] = None
+    archived: Optional[Dict[str, Any]] = None
+    if parent_state.startswith("archive"):
+        already = archived_info(parent_id, parent_meta, parent_path)
+    elif not keep_open:
+        try:
+            archived = _move_core(
+                home, parent_id, "archive", status="completed",
+                journal_actor=reply_result["from"], journal_extra={"reply_id": reply_result["id"]},
+                refuse_archived=True,
+            )
+        except AmailAlreadyArchived as exc:
+            already = dict(exc.info)
+    if already is not None:
+        by = already.get("archived_by")
+        at = f", at {already['archived_at']}" if already.get("archived_at") else ""
+        already["notice"] = (
+            f"{parent_id} was already archived {('by ' + str(by)) if by else '(who archived it was not recorded)'} "
+            f"(status={already.get('status')}{at}); the reply was sent and the original was left as it was."
+        )
+    return archived, already
+
+
 def cmd_reply(args: argparse.Namespace) -> int:
     """Reply to a message (auto-inheriting thread/recipient/subject) and archive the original in one step."""
     home = get_amail_home(args.home)
-    parent_state, _, parent_meta, _ = find_message(home, args.target)
+    parent_state, parent_path, parent_meta, _ = find_message(home, args.target)
     parent_id = str(parent_meta.get("id") or args.target)
     parent_subject = str(parent_meta.get("subject") or "").strip()
 
@@ -5012,18 +5243,16 @@ def cmd_reply(args: argparse.Namespace) -> int:
         no_coda=args.no_coda,
     )
     reply_result = _send_core(home, send_ns)
+    archived_result, already_archived = _archive_replied_parent(
+        home, parent_id, parent_state, parent_meta, parent_path, reply_result, bool(args.keep_open)
+    )
 
-    archived_result: Optional[Dict[str, Any]] = None
-    if not args.keep_open and not parent_state.startswith("archive"):
-        archived_result = _move_core(
-            home, parent_id, "archive", status="completed",
-            journal_actor=reply_result["from"], journal_extra={"reply_id": reply_result["id"]},
-        )
-
-    payload = {
+    payload: Dict[str, Any] = {
         "reply": reply_result,
         "archived": archived_result,
     }
+    if already_archived is not None:
+        payload["already_archived"] = already_archived
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
@@ -5034,13 +5263,17 @@ def cmd_reply(args: argparse.Namespace) -> int:
         print(f"Thread: {reply_result['thread_name']} ({reply_result['thread_id']})")
         if archived_result:
             print(f"Archived {archived_result['id']} -> {archived_result['path']}")
+        if already_archived is not None:
+            print(f"Note: {already_archived['notice']}")
     return 0
 
 
 def cmd_reject(args: argparse.Namespace) -> int:
     """Reject a message and archive it with a reason in one step."""
     home = get_amail_home(args.home)
-    result = _move_core(home, args.target, "archive", status="rejected", reason=args.reason)
+    result = _move_core(
+        home, args.target, "archive", status="rejected", reason=args.reason, archived_by=_self_address(home)
+    )
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -5380,9 +5613,17 @@ def deliver_inbound(
         if via:
             record_message_via(home, msg_id, via)
         atomic_write_bytes(target, raw_bytes)
-    except OSError as exc:
+    except (OSError, AmailError) as exc:
         if bound_ticket:
             release_spend_code(home, bound_ticket, msg_id)
+        if relay_files and attachments_dir is not None:
+            # A relay's files exist for this filing only; a retried post writes them again.
+            try:
+                remove_tree_no_follow(attachments_dir)
+            except OSError:
+                pass  # cleanup removes it, since no message on the bus has this id
+        if isinstance(exc, AmailError):
+            raise
         raise AmailTemporaryError(f"Failed to write message to {target}: {exc}") from exc
     if stage_dir is not None:
         # Filed: the staging and its reservation go.
@@ -5438,18 +5679,32 @@ def strip_frontmatter_key(text: str, key: str) -> str:
 
 
 def replace_frontmatter_value(text: str, key: str, rendered: str) -> str:
-    """Set the frontmatter line `key: <rendered>`, leaving every other byte as it was."""
+    """Set the frontmatter line `key: <rendered>`, leaving every other byte as it was.
+
+    A line sets key when parse_message_text reads it so. The header must set key on exactly one
+    line, written as the parser reads it (`key:`, never ` key:` or `key :`); anything else is
+    refused, so no line the parser would read survives the rewrite."""
     lines = text.split("\n")
     if not lines or lines[0].lstrip("﻿").strip() != "---":
-        return text
+        raise AmailError("The message has no frontmatter block to rewrite.")
+    found: List[int] = []
     for idx in range(1, len(lines)):
         line = lines[idx]
         if line.strip() == "---":
             break
-        if line.startswith(key + ":"):
-            ending = "\r" if line.endswith("\r") else ""
-            lines[idx] = f"{key}: {rendered}{ending}"
-            break
+        if ":" in line and line.split(":", 1)[0].strip() == key:
+            if line.split(":", 1)[0] != key:
+                raise AmailError(f"Frontmatter key {key!r} has text around it: {line.split(':', 1)[0]!r}.")
+            found.append(idx)
+    else:
+        raise AmailError("The message's frontmatter block has no closing '---'.")
+    if len(found) != 1:
+        raise AmailError(
+            f"Frontmatter key {key!r} appears more than once." if found else f"The frontmatter has no {key!r} line."
+        )
+    line = lines[found[0]]
+    ending = "\r" if line.endswith("\r") else ""
+    lines[found[0]] = f"{key}: {rendered}{ending}"
     return "\n".join(lines)
 
 
@@ -5462,10 +5717,10 @@ def replace_frontmatter_value(text: str, key: str, rendered: str) -> str:
 # links, '..' paths and names Windows refuses; staging that only a-mail writes holds none of them.
 
 ATTACHMENT_NAME_MAX = 200
-ATTACHMENT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
+ATTACHMENT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._ -]+\Z")
 # A message carrying attachments names folders after its id, so the id is a portable file name.
-ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 WINDOWS_DEVICE_NAMES = frozenset(
     ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
 )
@@ -5484,7 +5739,8 @@ SECRET_KEY_NAMES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
 SECRET_KEY_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 SECRET_CREDENTIAL_NAMES = (".netrc", ".git-credentials", "credentials", "credentials.json")
 NPMRC_CREDENTIAL_RE = re.compile(r"(^|[\s:])_(authToken|auth|password)\s*=", re.MULTILINE)
-PYPIRC_CREDENTIAL_RE = re.compile(r"^\s*password\s*[=:]", re.MULTILINE)
+# INI keys are case-insensitive to the tools that read a .pypirc, so `Password =` holds one too.
+PYPIRC_CREDENTIAL_RE = re.compile(r"^\s*password\s*[=:]", re.MULTILINE | re.IGNORECASE)
 
 
 def attachment_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -5516,6 +5772,11 @@ def parse_allow_names(raw: str, field: str) -> List[str]:
     return value
 
 
+def is_windows_device_name(text: str) -> bool:
+    """Whether Windows opens a device for this file name (`CON`, `nul.txt`, `COM1.log`)."""
+    return text.split(".", 1)[0].strip().upper() in WINDOWS_DEVICE_NAMES
+
+
 def attachment_path_problem(text: Any) -> Optional[str]:
     """Why an attachment name or manifest path is not portable to every node, or None."""
     if not isinstance(text, str) or not text:
@@ -5533,25 +5794,31 @@ def attachment_path_problem(text: Any) -> Optional[str]:
             return f"{seg!r} holds a character other than letters, digits, '.', '_', '-' and space"
         if seg.endswith(".") or seg.endswith(" "):
             return f"{seg!r} ends in a dot or a space"
-        if seg.split(".", 1)[0].strip().upper() in WINDOWS_DEVICE_NAMES:
+        if is_windows_device_name(seg):
             return f"{seg!r} is a Windows device name"
     return None
 
 
 def attachment_conflict(paths: Sequence[str]) -> Optional[str]:
-    """Two entries that differ only in case, or one that is both a file and a folder, or None."""
+    """Two entries, or two of their folders, that differ only in case, or one that is both a file and
+    a folder, or None."""
     seen: Dict[str, str] = {}
     for p in paths:
         key = p.lower()
         if key in seen:
             return f"{seen[key]!r} and {p!r} differ only in case" if seen[key] != p else f"{p!r} appears twice"
         seen[key] = p
+    folders: Dict[str, str] = {}
     for p in paths:
-        parts = p.lower().split("/")
+        parts = p.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
-            if prefix in seen:
-                return f"{seen[prefix]!r} is a file and also a folder holding {p!r}"
+            key = prefix.lower()
+            if key in seen:
+                return f"{seen[key]!r} is a file and also a folder holding {p!r}"
+            # One folder on macOS and Windows, two on Linux: the nodes would file them differently.
+            if folders.setdefault(key, prefix) != prefix:
+                return f"folders {folders[key]!r} and {prefix!r} differ only in case"
     return None
 
 
@@ -5590,6 +5857,7 @@ def secret_name_reason(path: Path, name: str, content: Optional[bytes] = None) -
                     text = fh.read(1024 * 1024).decode("utf-8", errors="replace")
             except OSError:
                 text = ""
+        text = text.lstrip("\ufeff")  # a byte-order mark would hide a credential on the first line
         if lower == ".npmrc" and NPMRC_CREDENTIAL_RE.search(text):
             return "an .npmrc holding a credential line (_authToken, _auth or _password)"
         if lower == ".pypirc" and PYPIRC_CREDENTIAL_RE.search(text):
@@ -5597,8 +5865,13 @@ def secret_name_reason(path: Path, name: str, content: Optional[bytes] = None) -
     return None
 
 
-def _refuse_secret(path: Path, name: str, rel: str, allow: Set[str], content: Optional[bytes] = None) -> None:
-    if name in allow or rel in allow:
+def _refuse_secret(
+    path: Path, name: str, rel: str, allow: Set[str], content: Optional[bytes] = None, allow_rel: bool = True
+) -> None:
+    """Refuse a secret name. allow_names waives the check for the name checked, or for rel when rel
+    is that name's own path; allow_rel is False when name is not rel's, so an allowed rel never
+    waives another file's name."""
+    if name in allow or (allow_rel and rel in allow):
         return
     reason = secret_name_reason(path, name, content)
     if reason:
@@ -5887,10 +6160,11 @@ def check_attachment_limits(declared: Sequence[Dict[str, Any]], settings: Dict[s
 
 def validate_attachment_message_id(raw: Any) -> str:
     text = str(raw or "")
-    if not ATTACHMENT_ID_RE.match(text) or text.endswith("."):
+    if not ATTACHMENT_ID_RE.match(text) or text.endswith(".") or ".." in text or is_windows_device_name(text):
         raise AmailError(
             f"Invalid message id {text!r} for attachments: 1-128 letters, digits, '.', '_' or '-', starting with "
-            "a letter or digit and not ending in a dot."
+            "a letter or digit, not ending in a dot or holding '..', and not a Windows device name such as CON "
+            "or COM1."
         )
     return text
 
@@ -6528,12 +6802,12 @@ def cmd_stage(args: argparse.Namespace) -> int:
 # could weaken: the sender must sit on one of the relay's nodes, the recipient must be local and
 # canonical, delivery records provenance, and nothing a relay delivers is ever invoked.
 
-RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RELAY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 RELAY_DIRECTIONS = ("inbound", "outbound", "both")
 RELAY_CARRIER_KINDS = ("agent", "process")
 RELAY_ADAPTER_TIMEOUT = 30
 # A relay message's id names a claim file and is matched exactly across the bus, so it is a plain token.
-RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+RELAY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # A claim marker older than this belongs to a carrier that stopped mid-post; a new post may take it over.
 RELAY_CLAIM_STALE_SECONDS = 120
 def _asset_root() -> Path:
@@ -6836,10 +7110,12 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
         return "" if value is None else str(value).strip()
 
     raw_id = "" if meta.get("id") is None else str(meta.get("id"))
-    if not RELAY_ID_RE.match(raw_id):
+    # The id names the claim file state/posting/<id>, which Windows would create without a trailing dot.
+    if not RELAY_ID_RE.match(raw_id) or raw_id.endswith(".") or ".." in raw_id or is_windows_device_name(raw_id):
         raise AmailError(
             f"The {label} message has an invalid or missing 'id' {raw_id!r}: use 1-128 letters, digits, "
-            "'.', '_' or '-', starting with a letter or digit."
+            "'.', '_' or '-', starting with a letter or digit, not ending in a dot or holding '..', and not a "
+            "Windows device name such as CON."
         )
     msg_id = raw_id
 
@@ -6926,11 +7202,34 @@ def _relay_link_refusal(path: Path) -> AmailError:
     )
 
 
-def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
-    """One file a relay fetched, read once, so the checks see the bytes that are filed. A link or
-    junction at the path, anything but a regular file, and a file over 64 KiB are refused."""
+def _relay_parent_link(path: Path) -> Optional[Path]:
+    """The first folder above path that is a link or junction, or None. On macOS and Linux a link
+    owned by root, such as macOS's /tmp and /var, belongs to the system and is followed, unless
+    a-mail itself runs as root. A folder that cannot be checked refuses the file as the file's own
+    lstat does: missing is rejected, any other error is temporary. Only a drive or UNC root, which
+    is never a link, is passed over; Windows can open a file below a folder it cannot stat."""
+    system_links = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
+    for parent in reversed(path.parents):
+        try:
+            st = os.lstat(parent)
+        except FileNotFoundError as exc:
+            raise AmailError(f"Attachment folder {parent} not found: {path}") from exc
+        except OSError as exc:
+            if parent == parent.parent:
+                continue
+            raise AmailTemporaryError(f"Failed to check folder {parent} above attachment {path}: {exc}") from exc
+        if _is_sent_link(st) and not (system_links and st.st_uid == 0):
+            return parent
+    return None
+
+
+def _stat_relay_attachment(name: str, path_text: str) -> Tuple[Path, os.stat_result]:
+    """The checks a request file passes before anything is read: a link or junction at the path
+    or above it, a hard link, anything but a regular file, and a file over 64 KiB are refused."""
     if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise AmailError(f"Invalid attachment name {name!r}.")
+    if "\x00" in path_text:
+        raise AmailError(f"Invalid path for attachment {name!r}: it holds a NUL byte.")
     path = Path(os.path.abspath(os.path.expanduser(path_text)))
     try:
         st = os.lstat(path)
@@ -6940,14 +7239,33 @@ def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
         raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
     if _is_sent_link(st):
         raise _relay_link_refusal(path)
+    linked = _relay_parent_link(path)
+    if linked is not None:
+        raise AmailError(
+            f"Refusing to attach {path}: the folder {linked} is a link, and following it would send whatever "
+            "it points at. Post the file from a folder reached without one."
+        )
     if not _stat.S_ISREG(st.st_mode):
         raise AmailError(f"Cannot attach {path}: it is not a regular file.")
-    too_large = AmailTooLargeError(
-        f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
-    )
+    if st.st_nlink > 1:
+        raise AmailError(
+            f"Refusing to attach {path}: it has {st.st_nlink} hard links, so it is also a file somewhere "
+            "else. Post a copy."
+        )
     if st.st_size > RELAY_ATTACHMENT_MAX_BYTES:
-        raise too_large
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        raise AmailTooLargeError(
+            f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
+        )
+    return path, st
+
+
+def _read_relay_attachment(name: str, path: Path, st: os.stat_result) -> bytes:
+    """One request file, read once, so the checks see the bytes that are filed. The open neither
+    follows a link nor waits on a FIFO, and the file opened must be the one _stat_relay_attachment
+    checked."""
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
@@ -6955,27 +7273,75 @@ def _read_relay_attachment(name: str, path_text: str) -> Tuple[Path, bytes]:
             raise _relay_link_refusal(path) from exc
         raise AmailTemporaryError(f"Failed to read attachment {name!r} at {path}: {exc}") from exc
     with os.fdopen(fd, "rb") as fh:
-        if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        fst = os.fstat(fh.fileno())
+        if not _stat.S_ISREG(fst.st_mode):
             raise AmailError(f"Cannot attach {path}: it is not a regular file.")
+        if fst.st_nlink > 1:
+            raise AmailError(f"Refusing to attach {path}: it has {fst.st_nlink} hard links. Post a copy.")
+        # Both ids 0 is a file system that reports none (some network shares), with nothing to compare;
+        # one side 0 is another file.
+        if (st.st_ino or fst.st_ino) and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            raise AmailError(f"Refusing to attach {path}: it was replaced while it was read. Post it again.")
         data = fh.read(RELAY_ATTACHMENT_MAX_BYTES + 1)
     if len(data) > RELAY_ATTACHMENT_MAX_BYTES:
-        raise too_large
-    return path, data
+        raise AmailTooLargeError(
+            f"Attachment {name!r} exceeds maximum allowed size ({RELAY_ATTACHMENT_MAX_BYTES} bytes)."
+        )
+    return data
 
 
-def _relay_attachments(items: List[Tuple[str, str]]) -> List[Tuple[str, Path, bytes]]:
-    """(name, path, bytes) for every file in a post request."""
-    return [(name, *_read_relay_attachment(name, path_text)) for name, path_text in items]
+def _refuse_relay_secret(name: str, path: Path, data: bytes, allow: Set[str]) -> None:
+    """The secret names, on the name a request file is posted under and on the file's own name:
+    notes.txt read from .env is a secret. attachments.allow_names waives each check only for the
+    name it lists, so an allowed posted name never waives the file's own."""
+    posted = name.rsplit("/", 1)[-1]
+    _refuse_secret(path, posted, name, allow, data)
+    if path.name != posted:
+        _refuse_secret(path, path.name, name, allow, data, allow_rel=False)
+
+
+def _relay_attachments(items: List[Tuple[str, str]], cfg: Dict[str, Any]) -> List[Tuple[str, Path, bytes]]:
+    """(name, path, bytes) for every file in a post request, whether the message carries it or only
+    its adapter reads it. The request is held to this node's attachments.max_files before any file
+    is looked at, and to max_bytes before any is read and again after; each file gets the secret
+    names once read, before an adapter sees it."""
+    limits = attachment_settings(cfg)
+    if len(items) > limits["max_files"]:
+        raise AmailTooLargeError(
+            f"The post request names {len(items)} files; this node accepts at most {limits['max_files']} "
+            "(attachments.max_files)."
+        )
+    stats = [(name, *_stat_relay_attachment(name, path_text)) for name, path_text in items]
+
+    def check_total(total: int) -> None:
+        if total > limits["max_bytes"]:
+            raise AmailTooLargeError(
+                f"The post request's files hold {total} bytes; this node accepts at most {limits['max_bytes']} "
+                "(attachments.max_bytes)."
+            )
+
+    check_total(sum(st.st_size for _, _, st in stats))
+    allow = set(limits["allow_names"])
+    files: List[Tuple[str, Path, bytes]] = []
+    for name, path, st in stats:
+        data = _read_relay_attachment(name, path, st)
+        _refuse_relay_secret(name, path, data, allow)
+        files.append((name, path, data))
+    check_total(sum(len(data) for _, _, data in files))  # a file can grow between its size check and its read
+    return files
 
 
 def relay_carried_attachments(
     home: Path, cfg: Dict[str, Any], text: str, msg_id: str, files: List[Tuple[str, Path, bytes]]
 ) -> Tuple[str, List[Tuple[str, bytes]]]:
     """The request files a relay's message carries: those its `attachments` header names. Each gets
-    the name rules, the secret names and the node's limits that node attachments get, and the header
-    is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
+    the name rules and the node's limits that node attachments get (the secret names, every request
+    file got when it was read), and the header is rewritten to the fields `receive` writes, with `path` at attachments/<id>/<name>. Returns the
     message text and the (name, bytes) to file. A request file the header does not name is the
     adapter's input only."""
+    # The header is read one way: a key set twice, or with text around it, is refused here, before
+    # the rewrite, as `receive` refuses it.
+    check_inbound_frontmatter(text)
     meta, _ = parse_message_text(text)
     raw = meta.get("attachments")
     if raw is None or raw == "" or raw == []:
@@ -6983,7 +7349,6 @@ def relay_carried_attachments(
     if not isinstance(raw, list):
         raise AmailError("The relay message's 'attachments' header is not a JSON array.")
     validate_attachment_message_id(msg_id)
-    allow = set(attachment_settings(cfg)["allow_names"])
     folder = attachments_root(home) / msg_id
     entries: List[Dict[str, Any]] = []
     carried: List[Tuple[str, bytes]] = []
@@ -7004,11 +7369,11 @@ def relay_carried_attachments(
             raise AmailError(f"The relay message names attachment {name!r}, which the post request does not carry.")
         if len(matches) > 1:
             raise AmailError(f"The post request carries {len(matches)} files named {name!r}.")
-        path, data = matches[0]
-        _refuse_secret(path, name.rsplit("/", 1)[-1], name, allow, data)
+        _, data = matches[0]  # its secret names were checked when it was read (_relay_attachments)
         digest = hashlib.sha256(data).hexdigest()
-        if item.get("bytes") is not None and item.get("bytes") != len(data):
-            raise AmailError(f"Attachment {name!r} holds {len(data)} bytes; the relay message declares {item.get('bytes')!r}.")
+        declared = item.get("bytes")
+        if declared is not None and (isinstance(declared, bool) or declared != len(data)):
+            raise AmailError(f"Attachment {name!r} holds {len(data)} bytes; the relay message declares {declared!r}.")
         if item.get("sha256") is not None and str(item.get("sha256")).lower() != digest:
             raise AmailError(f"Attachment {name!r} does not match the digest the relay message declares.")
         entries.append({
@@ -7067,7 +7432,9 @@ def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[st
     unknown = set(data) - {"params", "body", "attachments"}
     if unknown:
         raise AmailError(f"Unknown relay request field(s): {', '.join(sorted(unknown))}.")
-    params_raw = data.get("params") or {}
+    params_raw = data.get("params")
+    if params_raw is None:
+        params_raw = {}
     if not isinstance(params_raw, dict) or not all(
         isinstance(k, str) and k and isinstance(v, str) for k, v in params_raw.items()
     ):
@@ -7078,8 +7445,13 @@ def parse_relay_request(data: Any) -> Tuple[Dict[str, str], bytes, List[Tuple[st
     body_bytes = body.encode("utf-8")
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
+    raw_items = data.get("attachments")
+    if raw_items is None:
+        raw_items = []
+    if not isinstance(raw_items, list):
+        raise AmailError("Relay request 'attachments' must be a list of {\"name\", \"path\"} objects.")
     items: List[Tuple[str, str]] = []
-    for entry in data.get("attachments") or []:
+    for entry in raw_items:
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(entry.get("path"), str):
             raise AmailError("Each relay request attachment needs a string 'name' and 'path'.")
         items.append((entry["name"], entry["path"]))
@@ -7109,7 +7481,7 @@ def post_relay_message(
         )
     if len(body_bytes) > MAX_MESSAGE_BYTES:
         raise AmailTooLargeError(f"Relay input exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes).")
-    files = _relay_attachments(attachment_items)
+    files = _relay_attachments(attachment_items, cfg)
 
     if relay["adapter_command"]:
         try:
@@ -7122,7 +7494,11 @@ def post_relay_message(
                 "relay": relay["name"],
                 "params": params,
                 "body": body_text,
-                "attachments": [{"name": name, "path": str(path.resolve())} for name, path, _ in files],
+                # The bytes already read and checked, so the adapter never opens the carrier's path.
+                "attachments": [
+                    {"name": name, "content_base64": base64.b64encode(data).decode("ascii")}
+                    for name, _, data in files
+                ],
                 "max_bytes": MAX_MESSAGE_BYTES,
             },
         )
@@ -7202,7 +7578,7 @@ def list_relays(home: Path) -> Dict[str, Any]:
 
 
 CHAT_SKILLS_DIR = "chat-skills"
-CHAT_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+CHAT_SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 
 
 def _skill_frontmatter_name(skill_md: Path) -> str:
@@ -7342,7 +7718,7 @@ def cmd_relays(args: argparse.Namespace) -> int:
 # A refused take writes nothing, so a lower-ranked transport may retry it on every interval.
 # The token fences; it is not a secret, and the lease is not a permission. Receiving needs no lease.
 
-TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+TRANSPORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 TRANSPORT_LEASE_DEFAULT_TTL = 90
 TRANSPORT_LEASE_MIN_TTL = 15
 TRANSPORT_LEASE_MAX_TTL = 1800
@@ -7814,7 +8190,7 @@ CLEANUP_INBOX_STATUS = "rejected"
 # An origin is written before its message (deliver_inbound), and a worker log can be opened before
 # its job record is read back, so a young orphan may still be in flight.
 CLEANUP_ORPHAN_GRACE_SECONDS = 3600
-ARCHIVE_MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+ARCHIVE_MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])\Z")
 _INVOCATION_DONE = ("succeeded", "failed", "stopped")
 _ENDORSEMENT_ENDED = ("revoked", "expired", "spent")
 # Events that never concern one message: a gap on one of them cannot hide a message's history.
@@ -8887,6 +9263,68 @@ def cmd_node(args: argparse.Namespace) -> int:
     return 0
 
 
+def archived_info(msg_id: str, meta: Dict[str, Any], path: Path) -> Dict[str, Any]:
+    """Who archived a message, when, and with which status, as its header records them."""
+    return {
+        "id": msg_id,
+        "status": meta.get("status") or "archived",
+        "archived_at": meta.get("archived_at"),
+        "archived_by": meta.get("archived_by") or meta.get("closed_by"),
+        "path": str(path),
+    }
+
+
+def _moved_meanwhile(home: Path, msg_id: str) -> AmailError:
+    """The error for a message another session moved between this one finding it and moving it."""
+    try:
+        state, path, meta, _ = find_message(home, msg_id)
+    except AmailError:
+        return AmailError(f"Message {msg_id} was moved or removed by another session.")
+    if state.startswith("archive"):
+        return AmailAlreadyArchived(archived_info(msg_id, meta, path))
+    return AmailError(f"Message {msg_id} was moved by another session (now in {state}).")
+
+
+def _publish_moved_message(
+    source_path: Path, dest_path: Path, text: str, *, label: str, on_missing: Callable[[], Exception]
+) -> None:
+    """Move a message to dest_path with new content, so dest_path only ever holds the final text: a
+    `wait` polling the destination never sees the message without its status, and a spend code
+    stripped from it never lands there.
+
+    The new text is staged beside dest_path first. Claiming the source (a rename to a hidden name
+    there) is the move: when another session moved it first, the rename fails and on_missing's error
+    is raised. The staged file is then renamed onto dest_path; if that fails, the source is put back.
+    Renames retry on Windows, where a reader holding the file open refuses them for a moment."""
+    token = f"{os.getpid()}.{secrets.token_hex(4)}"
+    staged_path = dest_path.parent / f".{label}-dest.{token}.tmp"
+    claim_path = dest_path.parent / f".{label}-claim.{token}.tmp"
+    atomic_write_text(staged_path, text)
+    published = False
+    try:
+        try:
+            _replace_with_retry(source_path, claim_path)
+        except FileNotFoundError as exc:
+            raise on_missing() from exc
+        try:
+            _replace_with_retry(staged_path, dest_path)
+            published = True
+        except BaseException:
+            if claim_path.exists() and not source_path.exists():
+                try:
+                    _replace_with_retry(claim_path, source_path)
+                except OSError:
+                    pass
+            raise
+    finally:
+        leftovers = (staged_path, claim_path) if published else (staged_path,)
+        for leftover in leftovers:
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+
+
 def _move_core(
     home: Path,
     identifier: str,
@@ -8898,12 +9336,24 @@ def _move_core(
     extra_meta: Optional[Dict[str, Any]] = None,
     journal_actor: Optional[str] = None,
     journal_extra: Optional[Dict[str, Any]] = None,
+    archived_by: Optional[str] = None,
+    refuse_archived: bool = False,
+    require_inbox: bool = False,
 ) -> Dict[str, Any]:
     """Move a message to processing/ or archive/.
 
     A move into processing/ stamps `picked_up_at` (milliseconds) and `picked_up_by` (claim,
-    invoke or move) on the message, so a reply's Coda can time the hand-off. The journal records
-    the move (`picked_up` or `archived`), with journal_actor and journal_extra when given."""
+    invoke or move) on the message, so a reply's Coda can time the hand-off. A move into archive/
+    records `archived_by` (archived_by, else journal_actor) when either is known, and the journal
+    names the same address as the actor. The journal records the move (`picked_up` or `archived`),
+    with journal_extra when given.
+
+    The rename out of the source folder is the move: when another session moved the message
+    first, the rename fails and nothing is overwritten. A move into archive/ that rewrites the
+    message publishes the rewritten file in one rename (_publish_moved_message). With
+    require_inbox (claim and invoke), a message no longer in inbox/ is refused, so two takers never
+    both run it. AmailAlreadyArchived reports a message that is in archive/ already, before the
+    move when refuse_archived is set, and whenever another session archived it during this one."""
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
@@ -8922,13 +9372,18 @@ def _move_core(
     source_state, source_path, meta, body = find_message(home, identifier)
 
     if target_state == "processing":
+        if require_inbox and not source_state.startswith("inbox"):
+            raise AmailError(
+                f"Message {meta.get('id') or identifier} was already claimed or moved by another session "
+                f"(now in {source_state})."
+            )
         dest_dir = home / "processing"
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / source_path.name
         if dest_path.resolve() != source_path.resolve():
             picked_dt = now_local()
             try:
-                os.replace(source_path, dest_path)
+                _replace_with_retry(source_path, dest_path)
             except FileNotFoundError as exc:
                 raise AmailError(
                     f"Message {meta.get('id') or identifier} was already claimed or moved by another session."
@@ -8952,6 +9407,9 @@ def _move_core(
                 extra={"picked_up_by": picked_up_by, "folder": source_state, **(journal_extra or {})},
             )
     else:
+        msg_id = str(meta.get("id") or source_path.stem)
+        if refuse_archived and source_state.startswith("archive"):
+            raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path))
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
         dest_dir = home / "archive" / ym
@@ -8960,7 +9418,9 @@ def _move_core(
         # The sender's copy of a request to another node may carry a spend code; it is unspent if
         # the request was never delivered, and every session here can read the archive.
         had_code = meta.pop("spend_code", None) is not None
+        who = str(archived_by or journal_actor or "").strip() or None
 
+        resolved_status: Optional[str] = None
         if status or reason or close_note:
             resolved_status = status or ("rejected" if reason else "completed")
             meta["status"] = resolved_status
@@ -8981,25 +9441,26 @@ def _move_core(
                     meta["undeliverable_reason"] = close_note
                 else:
                     meta["close_note"] = close_note
-            updated = render_message(meta, body)
-            atomic_write_text(dest_path, updated)
-            if dest_path.resolve() != source_path.resolve() and source_path.exists():
-                source_path.unlink()
-            if resolved_status == "undeliverable":
-                record_undeliverable(
-                    home,
-                    str(meta.get("id") or source_path.stem),
-                    meta,
-                    reason or close_note,
-                    dest_path,
-                )
-        elif had_code:
-            atomic_write_text(dest_path, render_message(meta, body))
-            if dest_path.resolve() != source_path.resolve() and source_path.exists():
-                source_path.unlink()
+        # Moving an archived message within archive/ without a new status keeps who archived it.
+        stamp = bool(who) and (bool(resolved_status) or not source_state.startswith("archive"))
+        if stamp:
+            meta["archived_by"] = who
+        rewrite = bool(resolved_status or had_code or stamp)
+        if dest_path.resolve() == source_path.resolve():
+            if rewrite:
+                atomic_write_text(dest_path, render_message(meta, body))
+        elif rewrite:
+            _publish_moved_message(
+                source_path, dest_path, render_message(meta, body), label="archive",
+                on_missing=lambda: _moved_meanwhile(home, msg_id),
+            )
         else:
-            if dest_path.resolve() != source_path.resolve():
-                os.replace(source_path, dest_path)
+            try:
+                _replace_with_retry(source_path, dest_path)
+            except FileNotFoundError as exc:
+                raise _moved_meanwhile(home, msg_id) from exc
+        if resolved_status == "undeliverable":
+            record_undeliverable(home, msg_id, meta, reason or close_note, dest_path)
         journal_event(
             home,
             "archived",
@@ -9007,7 +9468,7 @@ def _move_core(
             state_from=source_state,
             state_to="archive",
             status=meta.get("status"),
-            actor=journal_actor,
+            actor=who,
             extra={
                 "folder": source_state,
                 "note": meta.get("close_note"),
@@ -9045,7 +9506,10 @@ def cmd_move(args: argparse.Namespace) -> int:
         holder = _load_state_json(_transport_path(home)).get("holder")
         if isinstance(holder, dict) and holder.get("name"):
             actor = f"transport:{holder['name']}"
-    result = _move_core(home, args.id, args.destination, status=args.status, reason=args.reason, journal_actor=actor)
+    result = _move_core(
+        home, args.id, args.destination, status=args.status, reason=args.reason, journal_actor=actor,
+        archived_by=None if actor or str(args.destination).strip().lower() != "archive" else _self_address(home),
+    )
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -9059,11 +9523,14 @@ def _close_core(
     status: Optional[str] = "completed",
     note: Optional[str] = None,
     extra_meta: Optional[Dict[str, Any]] = None,
+    closed_by: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Archive an active message/thread as completed or rejected without replying.
 
     Refuses to re-close a message that is already archived so its status and
-    close_note/rejection_reason cannot be overwritten or garbled.
+    close_note/rejection_reason cannot be overwritten or garbled. closed_by is recorded as
+    `archived_by`; when it is the minter of the endorsement that claimed the message, closing
+    refreshes that endorsement's heartbeat, as a reply does.
     """
     resolved_status = (status or "completed").strip().lower()
     if resolved_status not in ("completed", "rejected"):
@@ -9078,7 +9545,7 @@ def _close_core(
             f"Message {msg_id} is already archived (status={existing_status}); refusing to close again."
         )
 
-    return _move_core(
+    result = _move_core(
         home,
         msg_id,
         "archive",
@@ -9086,13 +9553,24 @@ def _close_core(
         reason=cleaned_note if resolved_status == "rejected" else None,
         close_note=cleaned_note if resolved_status != "rejected" else None,
         extra_meta=extra_meta,
+        archived_by=closed_by,
+        refuse_archived=True,
     )
+    claim = find_claim(home, msg_id)
+    if (
+        closed_by
+        and claim is not None
+        and claim.get("endorsement")
+        and caller_is_minter(str(closed_by), str(claim.get("minter") or ""), load_config(home))
+    ):
+        touch_endorsement(home, str(claim["endorsement"]))
+    return result
 
 
 def cmd_close(args: argparse.Namespace) -> int:
     """Close a thread/message by archiving it as completed (or rejected) without sending a reply."""
     home = get_amail_home(args.home)
-    result = _close_core(home, args.target, status=args.status, note=args.note)
+    result = _close_core(home, args.target, status=args.status, note=args.note, closed_by=_self_address(home))
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -9196,51 +9674,17 @@ def _retract_core(
     dest_path = dest_dir / source_path.name
     meta["status"] = "retracted"
     meta["archived_at"] = format_iso_timestamp(now_local())
+    if force and not actor_addr:
+        actor_addr = _self_address(home)
+    if actor_addr:
+        meta["archived_by"] = str(actor_addr)
     if cleaned_reason:
         meta["retraction_reason"] = cleaned_reason
     updated = render_message(meta, body)
-
-    # Pre-stage the archived file on disk before claiming source_path so the window
-    # between removing source_path and publishing dest_path is a single rename syscall.
-    staged_path = dest_dir / f".retract-dest.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    claim_path = dest_dir / f".retract-claim.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    atomic_write_text(staged_path, updated)
-
-    try:
-        os.replace(source_path, claim_path)
-    except FileNotFoundError as exc:
-        if staged_path.exists():
-            try:
-                staged_path.unlink()
-            except OSError:
-                pass
-        raise AmailError(
-            f"Message {msg_id} was already claimed, forwarded, or moved by another session."
-        ) from exc
-
-    published = False
-    try:
-        os.replace(staged_path, dest_path)
-        published = True
-    except OSError:
-        # Roll back: restore the original file if publishing to archive fails so nothing is lost.
-        if claim_path.exists() and not source_path.exists():
-            try:
-                os.replace(claim_path, source_path)
-            except OSError:
-                pass
-        raise
-    finally:
-        if staged_path.exists():
-            try:
-                staged_path.unlink()
-            except OSError:
-                pass
-        if published and claim_path.exists():
-            try:
-                claim_path.unlink()
-            except OSError:
-                pass
+    _publish_moved_message(
+        source_path, dest_path, updated, label="retract",
+        on_missing=lambda: AmailError(f"Message {msg_id} was already claimed, forwarded, or moved by another session."),
+    )
     journal_event(
         home,
         "retracted",
@@ -9675,16 +10119,141 @@ def _listed_wait(home: Path, record: Dict[str, Any]) -> Any:
 
 
 def list_waits(home: Path) -> List[Dict[str, Any]]:
-    """Waits running now, oldest first."""
+    """Waits running now, oldest first: on a message (`target_id`), or for mail from an address (`from`)."""
     out: List[Dict[str, Any]] = []
     folder = waits_dir(home)
     if folder.is_dir():
         for path in folder.glob("*.json"):
             rec = _load_state_json(path)
-            if rec.get("target_id") and _pid_alive(rec.get("pid")):
+            if (rec.get("target_id") or rec.get("from")) and _pid_alive(rec.get("pid")):
                 out.append(rec)
     out.sort(key=lambda r: float(r.get("started_ts") or 0))
     return out
+
+
+WAIT_FROM_HEADER_KEYS = (
+    "id", "thread_id", "thread_name", "in_reply_to", "from", "to", "subject", "priority", "rsvp", "created_at", "ticket",
+)
+
+
+def _next_mail_from(home: Path, cfg: Dict[str, Any], waiter: str, sender: str) -> Optional[Dict[str, Any]]:
+    """The oldest unread message in the waiter's inbox (as `check` reads it) whose sender matches
+    `sender`, by the rule an endorsement's spender uses: a part the address leaves out is not
+    compared, and an address with no node means this machine."""
+    registered = set((cfg.get("agents") or {}).keys())
+    routing = load_routing_config(cfg)
+    w_agent, w_scope, w_node = parse_address(waiter, field="agent")
+    harness, ui, model = resolve_agent_routing(w_agent, registered_agents=registered)
+    found: Optional[Tuple[float, str, Path, Dict[str, Any]]] = None
+    for state_label, path in iter_state_files(home, state="inbox", agent=harness):
+        try:
+            meta, _ = parse_message_file(path)
+        except AmailError:
+            continue
+        if not matches_inbox_filter(
+            meta,
+            w_scope,
+            target_model=model,
+            target_ui=ui,
+            registered_agents=registered,
+            include_unqualified_ui=routing["receive_unqualified_ui"],
+            target_node=w_node,
+            local_node=get_local_node(cfg),
+        ):
+            continue
+        if not address_matches_spender(str(meta.get("from") or ""), sender, cfg):
+            continue
+        created_ts = parse_created_at(meta, path).timestamp()
+        if found is None or created_ts < found[0]:
+            found = (created_ts, state_label, path, meta)
+    if found is None:
+        return None
+    _, state_label, path, meta = found
+    header = {k: meta.get(k) for k in WAIT_FROM_HEADER_KEYS if meta.get(k) is not None}
+    return {
+        "event": "received",
+        "from_filter": sender,
+        "agent": waiter,
+        "state": state_label,
+        "path": str(path),
+        "via": get_message_via(home, meta.get("id")),
+        "message": header,
+    }
+
+
+def _wait_from_core(
+    home: Path,
+    sender: str,
+    *,
+    waiter: Optional[str],
+    timeout_s: float = 7200.0,
+    interval_s: float = 2.0,
+    front: str = "cli",
+) -> Tuple[Dict[str, Any], int]:
+    """Wait for the next unread mail from `sender` to `waiter`. Returns (header-only payload, exit
+    code): 0 received, 5 timeout. Mail already unread when the wait starts wakes it at once, so a
+    message sent just before the wait is not missed. It reads only: nothing is archived or moved,
+    and the message is gated like any other.
+
+    Both addresses take a bare /<scope> (the caller's harness in that project, as `send` and `list`
+    read it), and `sender` takes aliases ('agy', 'neon', 't3.agy'), whose requested model is not
+    compared. The waiter must be on this node, since this inbox holds only this node's mail."""
+    interval_s = max(0.05, float(interval_s))
+    if timeout_s < 0:
+        raise AmailError("--timeout must be >= 0.")
+    sender = str(sender or "").strip()
+    if not sender:
+        raise AmailError("--from needs the sender's address (e.g. 'claude/my-repo').")
+    waiter = str(waiter or "").strip()
+    if waiter.startswith("/") or sender.startswith("/"):
+        self_addr = _self_address(home)
+        if waiter.startswith("/"):
+            waiter = str(expand_bare_scope(waiter, self_addr))
+        sender = str(expand_bare_scope(sender, waiter or self_addr))
+    if not waiter or waiter.startswith("/"):
+        raise AmailError(
+            "wait --from reads this session's inbox, and this session's address could not be worked out; "
+            "pass --agent (MCP: agent) or set AMAIL_AGENT."
+        )
+    cfg = load_config(home)
+    _, _, w_node = parse_address(waiter, field="agent")
+    local_node = get_local_node(cfg)
+    if w_node and w_node != local_node:
+        raise AmailError(
+            f"wait --from reads this node's inbox ({local_node}), and {waiter} is on {w_node}; "
+            f"run the wait on {w_node}."
+        )
+    s_agent, s_scope, s_node = parse_address(sender, field="from")
+    if not is_admin_address(sender):
+        s_agent, s_scope, s_node, _ = resolve_recipient_alias(s_agent, s_scope, s_node, cfg)
+        sender = format_address(s_agent, s_scope, s_node)
+    started_ts = time.time()
+    listing = {
+        "pid": os.getpid(),
+        "from": sender,
+        "until": "mail",
+        "waiter": waiter,
+        "front": front,
+        "started_at": format_iso_ms(now_local()),
+        "started_ts": started_ts,
+        "timeout_s": timeout_s,
+    }
+    deadline = time.monotonic() + timeout_s
+    with _listed_wait(home, listing):
+        while True:
+            hit = _next_mail_from(home, cfg, waiter, sender)
+            if hit is not None:
+                return hit, 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "event": "timeout",
+                    "from_filter": sender,
+                    "agent": waiter,
+                    "until": "mail",
+                    "timeout_seconds": timeout_s,
+                }, 5
+            time.sleep(min(interval_s, remaining))
 
 
 def _wait_core(
@@ -9840,7 +10409,7 @@ def _wait_loop(
 # visit. The minter's bus is the one authority: tickets are never copied anywhere.
 # ---------------------------------------------------------------------------
 
-ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}$")
+ENDORSEMENT_ID_RE = re.compile(r"^end_[0-9]{8}-[0-9]{6}_[0-9a-f]{8}\Z")
 ENDORSEMENT_MAX_SECONDS = 7 * 24 * 3600
 ENDORSEMENT_MIN_SECONDS = 60
 ENDORSEMENT_MAX_TICKETS = 100
@@ -10767,6 +11336,47 @@ def _arrived_ts(home: Path, meta: Dict[str, Any], path: Path, origins: Dict[str,
     return sent_dt.timestamp()
 
 
+def _minted_ts(rec: Dict[str, Any]) -> float:
+    minted_dt = parse_iso_or_none(rec.get("created_at"))
+    return float(rec.get("created_ts") or (minted_dt.timestamp() if minted_dt else 0))
+
+
+def _untagged_candidate(
+    meta: Dict[str, Any], msg_id: str, declined: Dict[str, Dict[str, Any]], minted_ts: float,
+    arrived: Callable[[], float],
+) -> bool:
+    """Whether a request sent without a ticket is one an endorsement's claim considers: no `ticket:`,
+    not a reply, not rsvp: no, not released by a minter, and arrived after the mint."""
+    if str(meta.get("ticket") or "").strip() or meta.get("in_reply_to") or msg_id in declined:
+        return False
+    # An FYI or a closing note asks for no work, so it spends nothing.
+    if safe_normalize_rsvp(meta.get("rsvp")) == "no":
+        return False
+    # The owner approved work to come: a plain request that reached this bus before the mint
+    # waits for the usual approval.
+    return arrived() >= minted_ts
+
+
+def _untagged_claim_takes(
+    home: Path,
+    rec: Dict[str, Any],
+    cfg: Dict[str, Any],
+    meta: Dict[str, Any],
+    *,
+    arrived_ts: float,
+    declined: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Whether rec's claim takes this request sent without a ticket, by the rules claim_core applies
+    (_ticketed_candidates, then _ticket_refusal): an endorsement without spend codes, a fresh
+    request, from its spender, to its minter. `meta` may be a message about to be sent."""
+    if not covers_untagged(rec):
+        return False
+    msg_id = str(meta.get("id") or "")
+    if not _untagged_candidate(meta, msg_id, declined, _minted_ts(rec), lambda: arrived_ts):
+        return False
+    return _ticket_refusal(home, rec, meta, cfg) is None
+
+
 def _ticketed_candidates(
     home: Path,
     rec: Dict[str, Any],
@@ -10783,9 +11393,14 @@ def _ticketed_candidates(
     harness = agent_harness(str(rec.get("minter")), registered_agents=registered)
     declined = declined or {}
     recorded = {str(c.get("message_id")) for c in rec.get("claims") or [] if isinstance(c, dict) and c.get("untagged")}
-    minted_dt = parse_iso_or_none(rec.get("created_at"))
-    minted_ts = float(rec.get("created_ts") or (minted_dt.timestamp() if minted_dt else 0))
-    origins: Optional[Dict[str, Dict[str, Any]]] = None
+    minted_ts = _minted_ts(rec)
+    origins: List[Dict[str, Dict[str, Any]]] = []
+
+    def arrived(meta: Dict[str, Any], path: Path) -> float:
+        if not origins:
+            origins.append(load_origins(home))
+        return _arrived_ts(home, meta, path, origins[0])
+
     found: List[Tuple[float, Path, Dict[str, Any], str]] = []
     for _, path in iter_state_files(home, state="inbox", agent=harness):
         try:
@@ -10795,16 +11410,7 @@ def _ticketed_candidates(
         named = str(meta.get("ticket") or "").strip()
         msg_id = str(meta.get("id") or path.stem)
         if named != rec.get("id") and msg_id not in recorded:
-            if not untagged or named or meta.get("in_reply_to") or msg_id in declined:
-                continue
-            # An FYI or a closing note asks for no work, so it spends nothing.
-            if safe_normalize_rsvp(meta.get("rsvp")) == "no":
-                continue
-            # The owner approved work to come: a plain request that reached this bus before the mint
-            # waits for the usual approval.
-            if origins is None:
-                origins = load_origins(home)
-            if _arrived_ts(home, meta, path, origins) < minted_ts:
+            if not untagged or not _untagged_candidate(meta, msg_id, declined, minted_ts, lambda: arrived(meta, path)):
                 continue
         found.append((parse_created_at(meta, path).timestamp(), path, meta, body))
     found.sort(key=lambda item: item[0])
@@ -11302,7 +11908,7 @@ def claim_core(
                     try:
                         moved = _move_core(
                             home, msg_id, "processing", picked_up_by="claim",
-                            journal_actor=caller, journal_extra={"endorsement": rec.get("id")},
+                            journal_actor=caller, journal_extra={"endorsement": rec.get("id")}, require_inbox=True,
                         )
                     except AmailError:
                         if not recovering:
@@ -11843,6 +12449,7 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
             str(reply["id"]),
             note="Read by the sender's reply wait.",
             extra_meta={"read_at": format_iso_ms(now_local())},
+            closed_by=waiter,
         )
     except AmailError:
         return hit
@@ -11868,6 +12475,32 @@ def cmd_wait(args: argparse.Namespace) -> int:
             known["address"] = str(found) if found else None
         return known["address"]
 
+    from_addr = getattr(args, "from_addr", None)
+    if from_addr is not None:
+        if args.target:
+            raise AmailError("Pass a message to wait on or --from, not both.")
+        if args.until:
+            raise AmailError("--until applies to a wait on a message; --from wakes on the next mail.")
+        hit, code = _wait_from_core(
+            home, str(from_addr), waiter=who(), timeout_s=float(args.timeout), interval_s=float(args.interval),
+            front="cli",
+        )
+        if args.json:
+            print(json.dumps(hit, indent=2))
+        elif hit["event"] == "received":
+            m = hit["message"]
+            tlabel = m.get("thread_name") or m.get("thread_id") or m.get("id")
+            print(
+                f"Mail from {m.get('from')} on {tlabel}: {m.get('id')} — \"{m.get('subject')}\" "
+                "(run `amail check` before reading body)"
+            )
+        else:
+            print(f"Timed out waiting for mail from {from_addr} after {hit['timeout_seconds']:g}s.", file=sys.stderr)
+        return code
+    if not args.target:
+        raise AmailError(
+            "Name the message or thread to wait on, or pass --from <address> to wait for the next mail from a session."
+        )
     hit, code = _wait_core(
         home,
         args.target,
@@ -14464,6 +15097,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_send.add_argument(
+        "--even-if-held",
+        dest="even_if_held",
+        action="store_true",
+        help=(
+            "Invoke even when an endorsement holds the mail: a request its minter released to the owner, "
+            "mail that names a ticket, or mail a live endorsement's claim takes. "
+            "With --invoke; the human approval check still applies."
+        ),
+    )
+    p_send.add_argument(
         "--request-id",
         dest="request_id",
         default=None,
@@ -14561,6 +15204,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Start the subagent in a detached background process and return at once "
             "(follow it with `amail wait <id>`; check or stop it with `amail invocation <id>`)."
+        ),
+    )
+    p_invoke.add_argument(
+        "--even-if-held",
+        dest="even_if_held",
+        action="store_true",
+        help=(
+            "Invoke even when an endorsement holds the mail: a request its minter released to the owner, "
+            "mail that names a ticket, or mail a live endorsement's claim takes. "
+            "The human approval check still applies."
         ),
     )
     p_invoke.add_argument("--json", action="store_true", help="Output JSON.")
@@ -14850,14 +15503,25 @@ def build_parser() -> argparse.ArgumentParser:
             "(header-only wakeup; cross-node closes without a reply are not observed; "
             "exit 0 on close/reply, 5 on timeout, 6 if retracted, 7 if a subagent run on it "
             "failed or was stopped and the message is back in inbox/, 8 if the bus administrator "
-            "poked the wait with a note)."
+            "poked the wait with a note); with --from, wait for the next mail from a session instead."
         ),
     )
-    p_wait.add_argument("target", help="Message ID, thread_name, or thread_id.")
+    p_wait.add_argument("target", nargs="?", default=None, help="Message ID, thread_name, or thread_id.")
+    p_wait.add_argument(
+        "--from",
+        dest="from_addr",
+        metavar="ADDRESS",
+        default=None,
+        help=(
+            "Instead of a message, wake on the next unread mail from this address to this session (exit 0 "
+            "with its header, 5 on timeout). It reads only: the message stays unread and is gated as usual. "
+            "Run it as a background task."
+        ),
+    )
     p_wait.add_argument(
         "--until",
         choices=("done", "closed", "reply"),
-        default="done",
+        default=None,
         help="Wake condition: 'done' (closed or replied, default), 'closed' (archived), or 'reply' (new reply).",
     )
     p_wait.add_argument(
@@ -15502,7 +16166,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             _check_read_only_session(refused)
         if args.func is not cmd_monitor:
             # Only `amail monitor` acts as the bus administrator.
-            for attr, label in (("sender", "--from"), ("agent", "agent"), ("minter", "--minter")):
+            for attr, label in (
+                ("sender", "--from"),
+                ("agent", "agent"),
+                ("agent_opt", "--agent"),
+                ("minter", "--minter"),
+            ):
                 refuse_admin_identity(getattr(args, attr, None), label)
             refuse_admin_identity(os.environ.get("AMAIL_AGENT"), "AMAIL_AGENT")
         return args.func(args)

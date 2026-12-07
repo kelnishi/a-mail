@@ -10,8 +10,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -750,6 +752,374 @@ class TestRelayAttachments(AttachmentTestBase):
         self.assertNotIn("attachments", stored)
         self.assertTrue(stored.endswith("---\n\nHere are the files.\n"))
         self.js(self.post(self.message(msg_id="rel-none"), []))
+
+    # --- The rules each request file and header pass (docs/RELAYS.md, "Attachments") ---------------
+
+    def mcp(self) -> Any:
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        return amail_mcp
+
+    def mcp_post(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        amail_mcp = self.mcp()
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            return amail_mcp.amail_post(core, self.box, arguments, amail_mcp.SessionIdentity(), None)
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+
+    def post_in_process(self, message: str, files: List[tuple]) -> Dict[str, Any]:
+        return core.post_relay_message(self.box, "partner", {}, message.encode("utf-8"), [(n, str(p)) for n, p in files])
+
+    def test_the_attachments_header_is_read_one_way(self) -> None:
+        fetched = self.write("h/a.txt", b"a\n")
+        forged = json.dumps([{"name": "a.txt", "path": "/etc/passwd", "origin_path": "/secret/a.txt"}])
+        head = "---\nid: rel-1\nfrom: codex@partner\nto: claude/a-mail\nsubject: Files\n"
+        for lines, says in (
+            (f"attachments: []\nattachments: {forged}\n", "appears more than once"),
+            (f"attachments: {forged}\nattachments: []\n", "appears more than once"),
+            (f"  attachments: {forged}\n", "text around it"),
+            (f"attachments : {forged}\n", "text around it"),
+        ):
+            self.refused(head + lines + "---\n\nHi.\n", [("a.txt", fetched)], 1, says)
+        # A relay's own path and origin_path never reach the filed header.
+        self.js(self.post(self.message(json.loads(forged)), [("a.txt", fetched)]))
+        read = self.js(self.amail(self.box, "read", "--all", "rel-1", "--json"))
+        self.assertEqual(read["frontmatter"]["attachments"], [{
+            "name": "a.txt", "path": str(self.box / "attachments" / "rel-1" / "a.txt"), "kind": "file", "bytes": 2,
+            "sha256": hashlib.sha256(b"a\n").hexdigest(),
+        }])
+        # The rewrite matches lines as the parser reads them, and sets exactly one.
+        text = "---\r\nid: x\r\nattachments: []\r\n---\r\n"
+        self.assertEqual(core.replace_frontmatter_value(text, "attachments", "[1]"), "---\r\nid: x\r\nattachments: [1]\r\n---\r\n")
+        for bad in ("---\nattachments: []\nattachments: []\n---\n", "---\n attachments: []\n---\n",
+                    "---\nattachments : []\n---\n", "---\nid: x\n---\n", "no frontmatter\n",
+                    "---\nattachments: []\nno closing line\n"):
+            with self.assertRaises(core.AmailError, msg=bad):
+                core.replace_frontmatter_value(bad, "attachments", "[]")
+
+    def test_ids_and_names_end_at_the_end_of_the_text(self) -> None:
+        fetched = self.write("i/a.txt", b"a\n")
+        # A quoted id may hold "\n"; `$` matched before it, and the id filed differed from the header's paths.
+        for raw_id in ('"rel-1\\n"', '"rel-1.\\n"', "rel-1.", "CON", "nul.1", "com1"):
+            self.refused(self.message([{"name": "a.txt"}], msg_id=raw_id), [("a.txt", fetched)], 1, "nvalid")
+        # A device name is refused without attachments too: it names the claim file.
+        self.refused(self.message(msg_id="AUX"), [], 1, "Windows device name")
+        for name in ("..\n", "foo.\n", "foo \n", "a.txt\n"):
+            self.assertIsNotNone(core.attachment_path_problem(name), repr(name))
+        for msg_id in ("abc\n", "CON", "lpt9.log"):
+            with self.assertRaises(core.AmailError, msg=repr(msg_id)):
+                core.validate_attachment_message_id(msg_id)
+        for pattern, value in ((core.SHA256_HEX_RE, "0" * 64), (core.RELAY_ID_RE, "rel-1"),
+                               (core.ATTACHMENT_ID_RE, "rel-1"), (core.HARNESS_NAME_RE, "claude"),
+                               (core.NODE_NAME_RE, "box"), (core.ENDORSEMENT_ID_RE, "end_20261207-000000_0123abcd")):
+            self.assertIsNotNone(pattern.match(value), pattern.pattern)
+            self.assertIsNone(pattern.match(value + "\n"), pattern.pattern)
+
+    def test_hard_links_folders_and_fifos_are_refused(self) -> None:
+        original = self.write("l/original.txt", b"linked\n")
+        linked = self.src / "l" / "linked.txt"
+        try:
+            os.link(original, linked)
+        except (OSError, NotImplementedError):
+            linked = None
+        if linked is not None:
+            self.refused(self.message([{"name": "linked.txt"}]), [("linked.txt", linked)], 1, "hard links")
+            self.refused(self.message(), [("original.txt", original)], 1, "hard links")
+        folder = self.src / "folder"
+        folder.mkdir()
+        self.refused(self.message([{"name": "folder"}]), [("folder", folder)], 1, "not a regular file")
+        if hasattr(os, "mkfifo"):
+            fifo = self.src / "pipe"
+            os.mkfifo(fifo)
+            self.refused(self.message([{"name": "pipe"}]), [("pipe", fifo)], 1, "not a regular file")
+
+    def _post_with_lstat(self, path: Path, seen_as: Path, timeout: float = 20.0) -> BaseException:
+        """Post path in this process while lstat reports seen_as for it: a swap between the check and
+        the open. Returns the error the post raised; fails if it filed or did not finish."""
+        real_lstat = os.lstat
+        result: Dict[str, Any] = {}
+
+        def fake_lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if os.fspath(p) == str(path):
+                return real_lstat(seen_as)
+            return real_lstat(p, *args, **kwargs)
+
+        def run() -> None:
+            try:
+                result["ok"] = self.post_in_process(self.message([{"name": path.name}]), [(path.name, path)])
+            except BaseException as exc:  # noqa: BLE001 - handed back to the test
+                result["error"] = exc
+
+        with mock.patch.object(core.os, "lstat", fake_lstat):
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            worker.join(timeout)
+        self.assertFalse(worker.is_alive(), "the post did not return: the open waited on the swapped-in file")
+        self.assertNotIn("ok", result, "the swapped-in file was filed")
+        return result["error"]
+
+    def test_the_open_checks_the_file_it_checked(self) -> None:
+        checked = self.write("swap/checked.txt", b"checked\n")
+        swapped = self.write("swap/swapped.txt", b"something else\n")
+        err = self._post_with_lstat(swapped, checked)
+        self.assertIsInstance(err, core.AmailError)
+        self.assertIn("replaced while it was read", str(err))
+        if hasattr(os, "mkfifo"):
+            fifo = self.src / "swap" / "fifo"
+            os.mkfifo(fifo)
+            err = self._post_with_lstat(fifo, checked)
+            self.assertIn("not a regular file", str(err))
+        self.assert_nothing_filed()
+
+    def test_a_link_above_the_path_is_refused(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "hosts.txt").write_bytes(b"not for the relay\n")
+        downloads = self.src / "downloads"
+        downloads.mkdir()
+        if not _make_dir_link(downloads / "sub", outside):
+            self.skipTest("this OS cannot make a folder link here")
+        via_link = downloads / "sub" / "hosts.txt"
+        self.refused(self.message([{"name": "hosts.txt"}]), [("hosts.txt", via_link)], 1, "is a link")
+        self.refused(self.message(), [("hosts.txt", via_link)], 1, "is a link")
+
+    def test_an_adapter_gets_the_bytes_post_read(self) -> None:
+        relay = self.box / "relays" / "fetcher"
+        relay.mkdir(parents=True)
+        (relay / "relay.json").write_text(json.dumps({
+            "name": "fetcher", "nodes": ["fetcher"], "direction": "inbound",
+            "adapter": {"command": ["{python}", "adapter.py"]},
+        }), encoding="utf-8")
+        (relay / "adapter.py").write_text(
+            "import base64, json, sys\n"
+            "req = json.load(sys.stdin)\n"
+            "if any('path' in a for a in req['attachments']):\n"
+            "    print('the adapter was handed a path', file=sys.stderr)\n"
+            "    sys.exit(1)\n"
+            "files = {a['name']: base64.b64decode(a['content_base64']) for a in req['attachments']}\n"
+            "sys.stdout.write('---\\nid: fetch-1\\nfrom: codex@fetcher\\nto: claude/a-mail\\nsubject: Fetched\\n'\n"
+            "                 'attachments: [{\"name\": \"report.bin\"}]\\n---\\n\\n' + files['input.md'].decode('utf-8'))\n",
+            encoding="utf-8",
+        )
+        self.amail(self.box, "config", "set", "relays.fetcher.enabled", "true")
+        data = bytes(range(256))
+        req = self.tmp / "fetch.json"
+        req.write_text(json.dumps({"body": "", "attachments": [
+            {"name": "input.md", "path": str(self.write("f/input.md", b"Body from the input.\n"))},
+            {"name": "report.bin", "path": str(self.write("f/report.bin", data))},
+        ]}), encoding="utf-8")
+        delivered = self.js(self.amail(self.box, "post", "--via", "fetcher", "--request", str(req), "--json"))
+        final = self.box / "attachments" / "fetch-1"
+        self.assertEqual(sorted(p.name for p in final.iterdir()), ["report.bin"])
+        self.assertEqual((final / "report.bin").read_bytes(), data)
+        self.assertTrue(Path(delivered["path"]).read_text(encoding="utf-8").endswith("Body from the input.\n"))
+
+    def test_secret_checks_cover_the_files_own_name_and_any_case(self) -> None:
+        env = self.write("sec/.env", b"TOKEN=1\n")
+        self.refused(self.message([{"name": "notes.txt"}]), [("notes.txt", env)], 1, "Refusing to attach notes.txt")
+        for i, (name, data) in enumerate((
+            (".pypirc", b"[pypi]\nPassword = x\n"),
+            (".pypirc", b"[pypi]\nPASSWORD: x\n"),
+            (".pypirc", b"\xef\xbb\xbfpassword = x\n"),
+            (".npmrc", b"\xef\xbb\xbf_authToken=abc\n"),
+        )):
+            path = self.write(f"sec{i}/{name}", data)
+            self.refused(self.message([{"name": name}]), [(name, path)], 1, f"Refusing to attach {name}")
+
+    def test_a_failed_filing_leaves_no_attachments(self) -> None:
+        fetched = self.write("fail/a.txt", b"a\n")
+
+        def broken(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(core, "atomic_write_bytes", broken):
+            with self.assertRaises(core.AmailTemporaryError):
+                self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", fetched)])
+        self.assertFalse((self.box / "attachments" / "rel-1").exists())
+        # The retry files the message and its file.
+        self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", fetched)])
+        self.assertEqual((self.box / "attachments" / "rel-1" / "a.txt").read_bytes(), b"a\n")
+
+    def test_malformed_requests_are_rejected_not_tracebacks(self) -> None:
+        for n, (attachments, says) in enumerate((
+            ([{"name": "a.txt", "path": str(self.src / "a\x00b")}], "NUL byte"),
+            (123, "must be a list"),
+            ("a.txt", "must be a list"),
+        )):
+            req = self.tmp / f"bad-{n}.json"
+            req.write_text(json.dumps({"body": self.message(), "attachments": attachments}), encoding="utf-8")
+            out = self.amail(self.box, "post", "--via", "partner", "--request", str(req), expect=1)
+            err = out.stderr.decode("utf-8")
+            self.assertIn(says, err)
+            self.assertNotIn("Traceback", err)
+            with self.assertRaises(core.AmailError) as caught:
+                self.mcp_post({"via": "partner", "body": self.message(), "attachments": attachments})
+            self.assertTrue(str(caught.exception).startswith("rejected:"), str(caught.exception))
+        # A falsy value of the wrong type is refused as any other wrong type is, not read as empty.
+        for n, (field, value, says) in enumerate((
+            ("attachments", False, "must be a list"), ("attachments", "", "must be a list"),
+            ("attachments", {}, "must be a list"), ("attachments", 0, "must be a list"),
+            ("params", False, "must map names to strings"), ("params", [], "must map names to strings"),
+            ("params", "", "must map names to strings"),
+        )):
+            req = self.tmp / f"falsy-{n}.json"
+            req.write_text(json.dumps({"body": self.message(), field: value}), encoding="utf-8")
+            err = self.amail(self.box, "post", "--via", "partner", "--request", str(req), expect=1).stderr.decode("utf-8")
+            self.assertIn(says, err, f"{field}={value!r}")
+        self.assert_nothing_filed()
+
+    def test_allow_names_waives_only_the_name_it_lists(self) -> None:
+        # An allowed name posted from a secret file: the file's own name is still checked.
+        self.amail(self.box, "config", "set", "attachments.allow_names", '[".env.test"]')
+        for i, secret in enumerate(("id_rsa", ".env", ".netrc", "server.key")):
+            path = self.write(f"allow{i}/{secret}", b"secret\n")
+            self.refused(self.message([{"name": ".env.test"}]), [(".env.test", path)], 1, "Refusing to attach .env.test")
+            self.refused(self.message(), [(".env.test", path)], 1, "Refusing to attach .env.test")
+        # The allowed name itself passes, and so does a secret file whose own name the owner lists.
+        allowed = self.write("allowed/.env.test", b"TEST=1\n")
+        self.js(self.post(self.message([{"name": ".env.test"}]), [(".env.test", allowed)]))
+        self.amail(self.box, "config", "set", "attachments.allow_names", '["id_rsa"]')
+        key = self.write("allowed/id_rsa", b"key\n")
+        self.js(self.post(self.message([{"name": "notes.txt"}], msg_id="rel-2"), [("notes.txt", key)]))
+
+    def test_adapter_input_gets_the_secret_names(self) -> None:
+        # A request file the header does not name still reaches an adapter, so its names are checked too.
+        env = self.write("ai/.env", b"TOKEN=1\n")
+        self.refused(self.message(), [("brief.md", env)], 1, "Refusing to attach brief.md")
+        notes = self.write("ai/notes.md", b"notes\n")
+        self.refused(self.message(), [(".git-credentials", notes)], 1, "Refusing to attach .git-credentials")
+
+    def test_ids_ending_in_a_dot_or_holding_two_dots_are_refused_without_attachments(self) -> None:
+        # The id names the claim file, which Windows would create without the trailing dot.
+        for raw_id in ("rel-1.", "a..b"):
+            self.refused(self.message(msg_id=raw_id), [], 1, "nvalid")
+        with self.assertRaises(core.AmailError):
+            core.validate_attachment_message_id("a..b")
+
+    def test_a_folder_that_cannot_be_checked_refuses_the_file(self) -> None:
+        target = self.write("deep/sub/a.txt", b"a\n")
+        real_lstat = os.lstat
+
+        def failing(at: Path, exc: OSError) -> Any:
+            def fake_lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+                if os.fspath(p) == str(at):
+                    raise exc
+                return real_lstat(p, *args, **kwargs)
+            return mock.patch.object(core.os, "lstat", fake_lstat)
+
+        with failing(self.src / "deep", PermissionError(13, "Permission denied")):
+            with self.assertRaises(core.AmailTemporaryError) as caught:
+                self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", target)])
+        self.assertIn(str(self.src / "deep"), str(caught.exception))
+        with failing(self.src / "deep", FileNotFoundError(2, "No such file or directory")):
+            with self.assertRaises(core.AmailError) as caught:
+                self.post_in_process(self.message(), [("a.txt", target)])
+        self.assertNotIsInstance(caught.exception, core.AmailTemporaryError)
+        self.assert_nothing_filed()
+        # A drive or UNC root is the one folder that may fail its check.
+        anchor = Path(target.anchor)
+        with failing(anchor, PermissionError(13, "Permission denied")):
+            self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", target)])
+        self.assertEqual((self.box / "attachments" / "rel-1" / "a.txt").read_bytes(), b"a\n")
+
+    def _with_lstat_fields(self, path: Path, **fields: int) -> Any:
+        """Patch lstat to report path with some fields changed, as a file changed after its check."""
+        real_lstat = os.lstat
+        index = {"st_ino": 1, "st_size": 6}
+
+        def fake_lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            st = real_lstat(p, *args, **kwargs)
+            if os.fspath(p) != str(path):
+                return st
+            values = list(st[:10])
+            for key, value in fields.items():
+                values[index[key]] = value
+            return os.stat_result(values)
+
+        return mock.patch.object(core.os, "lstat", fake_lstat)
+
+    def test_request_limits_hold_before_the_stat_and_after_the_read(self) -> None:
+        # max_files is checked before any file is looked at, so a missing file in a long list is not reached.
+        self.amail(self.box, "config", "set", "attachments.max_files", "2")
+        three = [(f"f{i}.txt", self.write(f"lim/f{i}.txt", b"x")) for i in range(2)] + [("gone.txt", self.src / "gone.txt")]
+        self.refused(self.message(), three, 4, "attachments.max_files")
+        # A file that grew past max_bytes after its size was checked is refused once read.
+        self.amail(self.box, "config", "set", "attachments.max_files", "10")
+        self.amail(self.box, "config", "set", "attachments.max_bytes", "10")
+        grown = self.write("lim/grown.txt", b"x" * 11)
+        with self._with_lstat_fields(grown, st_size=5):
+            with self.assertRaises(core.AmailTooLargeError) as caught:
+                self.post_in_process(self.message(), [("grown.txt", grown)])
+        self.assertIn("attachments.max_bytes", str(caught.exception))
+        self.assert_nothing_filed()
+
+    def test_a_file_id_on_one_side_only_is_a_different_file(self) -> None:
+        checked = self.write("ino/a.txt", b"a\n")
+        with self._with_lstat_fields(checked, st_ino=0):
+            with self.assertRaises(core.AmailError) as caught:
+                self.post_in_process(self.message([{"name": "a.txt"}]), [("a.txt", checked)])
+        self.assertIn("replaced while it was read", str(caught.exception))
+        self.assert_nothing_filed()
+
+    def test_declared_sizes_folder_case_and_request_limits(self) -> None:
+        one = self.write("e/one.txt", b"1")
+        empty = self.write("e/empty.txt", b"")
+        self.refused(self.message([{"name": "one.txt", "bytes": True}]), [("one.txt", one)], 1, "declares True")
+        self.refused(self.message([{"name": "empty.txt", "bytes": False}]), [("empty.txt", empty)], 1, "declares False")
+        self.refused(self.message([{"name": "Dir/a.txt"}, {"name": "dir/b.txt"}]),
+                     [("Dir/a.txt", one), ("dir/b.txt", empty)], 1, "differ only in case")
+        # The node's limits hold for every file the request names, before any is read.
+        self.amail(self.box, "config", "set", "attachments.max_files", "2")
+        three = [(f"f{i}.txt", self.write(f"e/f{i}.txt", b"x")) for i in range(3)]
+        self.refused(self.message([{"name": "f0.txt"}]), three, 4, "attachments.max_files")
+        with self.assertRaises(core.AmailError) as caught:
+            self.mcp_post({"via": "partner", "body": self.message([{"name": "f0.txt"}]),
+                           "attachments": [{"name": n, "path": str(p)} for n, p in three]})
+        self.assertTrue(str(caught.exception).startswith("too_large:"), str(caught.exception))
+        self.amail(self.box, "config", "set", "attachments.max_files", "10")
+        self.amail(self.box, "config", "set", "attachments.max_bytes", "10")
+        big = self.write("e/big.txt", b"x" * 11)
+        self.refused(self.message(), [("big.txt", big)], 4, "attachments.max_bytes")
+
+    def test_carried_files_through_each_entry_point(self) -> None:
+        a = self.write("m/a.txt", b"a\n")
+        b = self.write("m/b.txt", b"b\n")
+        # Several files in one post, and one request name given twice.
+        self.js(self.post(self.message([{"name": "a.txt"}, {"name": "b.txt"}]), [("a.txt", a), ("b.txt", b)]))
+        self.assertEqual(sorted(p.name for p in (self.box / "attachments" / "rel-1").iterdir()), ["a.txt", "b.txt"])
+        twice = self.post(self.message([{"name": "a.txt"}], msg_id="rel-2"), [("a.txt", a), ("a.txt", b)], expect=1)
+        self.assertIn("carries 2 files named", twice.stderr.decode("utf-8"))
+        self.assertFalse((self.box / "attachments" / "rel-2").exists())
+        # The CLI's --file with --attachment NAME=PATH.
+        msg = self.tmp / "cli.md"
+        msg.write_bytes(self.message([{"name": "a.txt"}], msg_id="rel-cli").encode("utf-8"))
+        self.js(self.amail(self.box, "post", "--via", "partner", "--file", str(msg), "--attachment", f"a.txt={a}", "--json"))
+        self.assertEqual((self.box / "attachments" / "rel-cli" / "a.txt").read_bytes(), b"a\n")
+        # MCP amail_post files them too.
+        posted = self.mcp_post({"via": "partner", "body": self.message([{"name": "b.txt"}], msg_id="rel-mcp"),
+                                "attachments": [{"name": "b.txt", "path": str(b)}]})
+        self.assertEqual(posted["attachments_dir"], str(self.box / "attachments" / "rel-mcp"))
+        self.assertEqual((self.box / "attachments" / "rel-mcp" / "b.txt").read_bytes(), b"b\n")
+        # A message that fits before the header gains each file's path and digest, and not after, is too large.
+        head = ("---\nid: rel-big\nfrom: codex@partner\nto: claude/a-mail\nsubject: Big\ncreated_at: \"2026-12-07T00:00:00Z\"\n"
+                "thread_id: thr_000000\nthread_name: big\nattachments: [{\"name\": \"a.txt\"}]\n---\n\n")
+        big = head + "x" * (65536 - len(head) - 10) + "\n"
+        self.assertLessEqual(len(big.encode("utf-8")), 65536)
+        msg.write_bytes(big.encode("utf-8"))  # bytes: a text-mode write adds a CR per line on Windows
+        too_big = self.amail(self.box, "post", "--via", "partner", "--file", str(msg), "--attachment", f"a.txt={a}", expect=4)
+        self.assertIn("assembled relay message", too_big.stderr.decode("utf-8"))
+        self.assertFalse((self.box / "attachments" / "rel-big").exists())
+        # Cleanup removes a relay message's files once the message leaves the bus.
+        filed = self.js(self.amail(self.box, "read", "--all", "rel-1", "--json"))
+        Path(filed["path"]).unlink()
+        final = self.box / "attachments" / "rel-1"
+        old = time.time() - 7200
+        os.utime(final, (old, old))
+        self.js(self.amail(self.box, "cleanup", "--yes", "--json"))
+        self.assertFalse(final.exists())
+        self.assertTrue((self.box / "attachments" / "rel-cli").exists())
 
 
 if __name__ == "__main__":

@@ -2,6 +2,84 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.17.2] - 2026-12-07
+
+### Added
+
+- **`amail wait --from <address>`** (MCP `amail_wait` with `from`) wakes on the next unread mail from that address to the caller: a new thread from a session, which a wait on a thread cannot see, so agents polled `amail list` in a loop for it. It returns the header only (`event: received`), archives nothing, and wakes at once on mail already unread. The address takes aliases and a bare `/<scope>`, as `send` does, and may be `admin` for the monitor's mail; a waiter on another node is refused, since this inbox holds only this node's mail. `amail monitor` lists these waits as `from <address>`.
+- **`--even-if-held`** on `invoke` and `send --invoke` (MCP `even_if_held`) runs a subagent on mail an endorsement holds; see Changed.
+- **`archived_by`** in the header of every message moved into the archive: the session that closed, rejected, moved, replied to or retracted it, or `admin` for the monitor.
+
+### Changed
+
+- **A subagent run on mail an endorsement holds is refused**, in `invoke`, `send --invoke`, MCP `amail_invoke` and `amail_send(invoke=true)`, through one check. A run there started beside the minter session, which claims that mail or has already put it to the owner. Refused: a request a minter released, also after the endorsement ends; `send --ticket --invoke`, and a message naming the ticket of a live or stale endorsement; mail a live endorsement's claim takes while its session has not ended (its spender's request without a ticket, sent to its minter after the mint, not a reply or `rsvp: no`, under an endorsement without spend codes). `send --invoke` checks the address send writes to, after aliases, `routing.inherit_ui`, `routing.inherit_scope` and a claimed request's sender, so a refusal writes nothing. `--even-if-held` overrides these checks and never the approval check. **Upgrade:** a script that invokes on such mail fails with exit `1` until it passes the flag.
+- `check` prints the endorsements this session minted first, before the mail, and MCP `amail_check`'s reminder opens with the claim pass, as the skill orders it. Both put the gate first, so a session read them in that order and gated mail its endorsement already covered.
+
+### Fixed
+
+- `reply` and MCP `amail_reply` on a message another session had archived returned `archived: null` with no reason. They return `already_archived` with who archived it, when and with which status, and the reply is still sent.
+- An archive made by another session while a `reply` was being written was overwritten by the reply's own archive. Moving a message into the archive claims it with a rename out of its folder, so the second mover finds it gone, reports `already_archived`, and leaves the first archive as it was. The rewritten file is staged beside the archive and published in one rename, so a `wait` never sees it there without its status, and a spend code never lands there; on Windows the renames retry while a reader holds the file open.
+- MCP `amail_check` left out `released` on a request the minter's claim released, which the CLI reports and the skill tells MCP callers to read.
+- MCP `amail_claim`'s timeout hint named `amail claim <id> --timeout 7200 --json`, while the skill starts the wait without an ID so it covers every endorsement this session minted. The hint drops the ID.
+- `close` of a request its minter claimed did not refresh the endorsement's heartbeat, as `reply` does, so a minter that closed PR-bound requests let the endorsement go stale. It does.
+- A `claim` and an `invoke` that found the same inbox message could both take it: the second found it in `processing/` already and went ahead, so two sessions ran one request. Each refuses a message that has left the inbox.
+- The journal named no actor when `close`, `reject` or `move` archived a message. It names the session that archived it, as `archived_by` does.
+
+## [0.17.1] - 2026-12-07
+
+### Fixed
+
+- A standing endorsement's minter started its claim wait again only after replying, so requests sent together waited for the first to finish, and long work let the endorsement go stale. The skill has the minter drain queued requests (`amail_claim` with `timeout_ms: 0` until it stops returning `claimed`, with `expiring` and `ended` handled as their own steps) and start the background wait again before doing the work. The last step names `amail_close` beside `amail_reply`, for a request whose deliverable is on a PR.
+- `/a-mail` gated mail the session's own endorsement already covered. When `endorsements.holding` is non-empty, the check claims that mail first and works it under the endorsement; only what is left goes through the approval gate, always as the harness's multiple-choice dialog.
+- A PR-bound request sent `rsvp: no` without a ticket was never claimed, since a minter's claim skips untagged `rsvp: no` requests. Sending with a ticket says to pass `ticket: <id>` (`--ticket <id>`) for such a request on any endorsement, counted or standing.
+- The mint card did not say that requests outside the owner's words wait for approval. It says so, and a standing endorsement for one project-scoped address offers "Expect anything from <who>" as a second choice, never the default.
+- An Antigravity session tried its background `amail claim` inside the sandbox first, where it cannot run the CLI or write `~/.a-mail`. The skill starts it outside the sandbox on the first try, as one fixed command; `docs/INSTALL.md` covers Antigravity's single MCP grant, `mcp(a-mail/*)`, and the wait's own approval.
+- A session that carried the Gmail Relay without a connected Gmail connector skipped the relay without a word, so chat mail sat in Gmail with no sign of why. It tells the user once per check and says how to connect the connector; the carrier stops on a connection or sign-in error and leaves the drafts for the next check, and relay setup ends by confirming the code session's connector.
+- A Windows checkout with CRLF endings could push `SKILL.md`'s body past Antigravity's 24,000-byte limit while the size test, which read text, passed. The size test also checked only the a-mail skill, not the Gmail Relay's. `.gitattributes` keeps every `SKILL.md` on LF, the test measures each one's bytes, and detail moved into `references/` to leave room.
+- Antigravity's permission docs named only the public docs' menu. `docs/INSTALL.md` also names **Settings** → **Permission Grants** in the Antigravity 2.0 app, warns that `"ask": ["mcp(*)"]` overrides the a-mail allow, and gives the claim wait's rule, `command(~/.a-mail/bin/amail claim)`.
+- The Gmail Relay's missing-connector report gives `amail config set relays.gmail.enabled false` for a user who does not send from chat apps.
+- `AGENTS.md` sent reviewers to an extracted copy of each commit. Reviewers read with `git show` and `git diff`, and extract a copy only to run the tests.
+
+## [0.17.0] - 2026-12-07
+
+### Changed
+
+- **Relay adapters get bytes, not paths.** Each request file reaches the adapter as `content_base64`, the bytes `post` read and checked; the request no longer carries `path`. An adapter that opened `path` read the file again after the check, when it could have changed. **Upgrade:** a relay adapter that reads `path` must decode `content_base64` instead, as the Gmail Relay's does.
+
+### Fixed
+
+- `post` rewrote the first `attachments:` line of a relay's message, while the parser reads the last one and strips spaces around the key. A header that sets `attachments` twice, or with text around the key (` attachments:`, `attachments :`), is refused before the rewrite, so no relay-supplied `path` or `origin_path` can survive into the filed message.
+- Ids and names were checked with patterns ending in `$`, which also matches before a trailing newline: a quoted `id: "rel-1\n"` passed the relay id check. Every validator pattern ends at the end of the text.
+- A request file with more than one hard link was read and filed; it is refused.
+- A FIFO swapped in at a request file's path after its check made `post` wait forever on the open, and on Windows, where the open follows links, a link swapped in there was followed. The open does not wait, and a file other than the one checked is refused.
+- A request path through a linked folder or junction (`downloads/sub` pointing at `/etc`) was followed. It is refused, except a link root owns when a-mail does not run as root, such as macOS's `/tmp`.
+- `notes.txt` read from a file named `.env` was filed: the secret names were checked on the header's name only. The file's own name is checked too; the `.pypirc` check matches `Password =` in any case, and both content checks see past a byte-order mark.
+- A relay message id, or an attachment message id, that names a Windows device (`CON`, `nul.1`) passed, though Windows cannot create the claim file or the attachments folder under that name. It is refused.
+- `attachments/<id>/` stayed behind when filing a relay message failed after its files were written; it is removed.
+- A NUL byte in a request path, and a request `attachments` that is not a list, ended `post` with a traceback; both are refused (`rejected:` from MCP `amail_post`).
+- `bytes: true` in a relay header matched a 1-byte file and `bytes: false` an empty one; both are refused. Two folders that differ only in case (`Dir/a.txt`, `dir/b.txt`) passed the name rules; they are refused, as two such names are.
+- `post` read every request file before it checked this node's `attachments.max_files` and `attachments.max_bytes`. Every file the request names counts against them, checked from its size before any is read.
+- With `attachments.allow_names` set to `[".env.test"]`, a request file posted as `.env.test` from a file named `id_rsa` (or `.env`, `.netrc`, `server.key`) was filed: an allowed posted name waived the check on the file's own name too. Each listed name waives only its own check.
+- A request file the message's header does not name, which only the adapter reads, skipped the secret names, so `brief.md` read from `.env` reached the adapter and the filed body. Every request file gets them once read, before the adapter runs.
+- A folder above a request file that could not be checked ended the check for links, so a junction below it was followed (Windows opens a file below a folder it cannot stat). The file is refused as its own failed check refuses it: a missing folder is `rejected:` (exit `1`), any other error `retry:` (exit `3`). Only a drive or UNC root is passed over.
+- A relay message id ending in a dot (`rel-1.`) passed without attachments, though Windows creates its claim file without the dot, as `rel-1`'s; it is refused, as an id holding `..` is before its claim. An attachment message id holding `..` is refused too.
+- The Gmail Relay adapter read an entry without a `content_base64` string as an empty attachment, and failed with a traceback on an entry that is not an object; both are rejected.
+- `attachments.max_files` was checked after every request file was looked at, so a long list walked every path first; it is checked first. A file that grew past `attachments.max_bytes` after its size check was read and passed when the message did not carry it; the bytes read are checked too.
+- A request `attachments` or `params` of `false`, `0` or `""` was read as empty; it is refused as a wrong type. A file whose check reported no file id while its open reported one was not compared; it is refused as another file.
+
+## [0.16.4] - 2026-12-07
+
+### Fixed
+
+- `list` and `read` ignored `@<node>`, so a session saw mail between other machines: `cli.claude/web` listed and opened `cli.codex/api`'s outbox mail `to: claude@gpu-box`, and opened mail delivered `from: claude@gpu-box` to `codex/api`. An address on another node is the caller's only when the caller's address names that node (`--agent claude@gpu-box`); a local sender's outbox mail (`from: <address>@<this node>`) stays its own, and `check` is unchanged.
+- `list --agent admin` and `read <id> --agent admin` listed and opened the administrator's mail; they are refused like `list admin` and the MCP tools.
+- `list --lease <token>` dropped the caller's scope in every state; the lease widens only `--state outbox`.
+- `list --state all` showed inbox mail the inbox hides, such as mail from bare `claude` to `claude/api` listed for `claude/web`. Rows in an inbox follow the inbox rule and rows elsewhere the to-or-from rule, so `--state all` is the four states together. Mail the caller sent that sits unread in another session's inbox is not in it, as it is in no state's list of the caller's; `read <id>` opens it.
+- A bare `/<scope>` with surrounding spaces (`list " /api"`, MCP `agent: " /api"`) was refused as an invalid address; it names the caller's harness in that scope.
+- `list --agent ""` was taken as no address, so `--agent "" --all` listed every session's mail; an empty address is an error on `list` and `read`. MCP `agent: "   "` is refused too; `agent: ""` means omitted.
+- MCP `amail_read` resolved the caller before checking the identifier, so a bad identifier without a caller reported the missing caller; it reports the identifier, as the CLI does. `amail_list` returned `agent` as given (`CLAUDE/Web`); it returns the normalized address.
+- On Windows, `amail invocation` (MCP `amail_invocation`) could report a background run `failed` after its reply had landed: a status check that found the worker gone and could not re-read the run's record, which the worker was replacing, marked the run from its stale copy. It leaves the record for a later read.
+
 ## [0.16.3] - 2026-12-07
 
 ### Changed

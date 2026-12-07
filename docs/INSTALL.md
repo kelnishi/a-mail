@@ -69,6 +69,34 @@ Every config edit preserves existing file permissions (such as `0600` on `~/.cla
 - `--dry-run`: Print planned changes without modifying the filesystem.
 - `--from-record` (`amail setup` only): Repeat the options recorded in `~/.a-mail/state/install.json`, without asking. Relay settings stay as `config.json` has them.
 
+### Antigravity Permissions and Sandbox
+
+Antigravity asks before each MCP tool call and runs terminal commands in a sandbox, so a session there needs two approvals the other harnesses do not: one rule for the a-mail MCP tools, and an approval for the background `amail claim` wait.
+
+**MCP tools.** One rule, `mcp(a-mail/*)`, allows every a-mail tool; `a-mail` is the server name setup registers.
+
+| Antigravity | Where the rule goes |
+| :--- | :--- |
+| App | **Settings** → **General** → **Global Permissions** in Antigravity's public docs; **Settings** → **Permission Grants** (global or per project) in the Antigravity 2.0 app, whose command rules sit under **Command Allowlist** / **Denylist** |
+| `agy` CLI | `permissions` in `~/.gemini/antigravity-cli/settings.json` |
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp(a-mail/*)"],
+    "ask": ["mcp(a-mail/amail_invoke)", "mcp(a-mail/amail_endorse)"]
+  }
+}
+```
+
+The `ask` line is optional. Antigravity applies deny over ask, and ask over allow, so an `ask` rule keeps one tool behind a prompt while the allow rule covers the rest. `amail_invoke` runs another harness and `amail_endorse` approves work ahead of time, which makes them the two worth a prompt.
+
+The same order means a broad ask rule wins over the a-mail allow: with `"ask": ["mcp(*)"]` in either settings file, every a-mail tool call keeps prompting. Narrow that rule, or remove it, for the allow to take effect.
+
+**The claim wait.** A session that expects work (`/a-mail expect`) waits for it with a background `amail claim`. Antigravity's sandbox lets commands write only to project folders, temporary directories and build caches, so it blocks every write to `~/.a-mail`. It also refuses a launcher whose Python interpreter lives outside the system and workspace paths, which covers a-mail installed as a uv tool or with pipx. The skill therefore has the session start that wait outside the sandbox on the first try, always as `~/.a-mail/bin/amail claim --timeout 7200 --json` (a background `amail wait` starts the same way).
+
+A command outside the sandbox pauses for your approval unless a `command` allow rule covers it; the `mcp(a-mail/*)` rule does not. The rule for the claim wait is `command(~/.a-mail/bin/amail claim)`. You do not have to write it by hand: the approval prompt in both the app and `agy` offers to always allow commands that start the same way, and saves that rule.
+
 ### Updating
 
 `amail update` upgrades a-mail through whatever installed it, then runs the new version's `amail setup --from-record`, so a release that needs a new hook or config block gets it without another install step:

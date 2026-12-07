@@ -112,10 +112,14 @@ When you run `amail send --to <recipient>` (or MCP `amail_send` / `/a-mail <reci
 | Command | Default | Another address | Every session's mail |
 | :--- | :--- | :--- | :--- |
 | `check` / `amail_check` | The caller's inbox | `check <address>` | — |
-| `list` / `amail_list` | The caller's inbox; outside the inbox, mail to or from the caller | `list <address>` or `--agent <address>` / `agent` | `--all` / `all: true` |
+| `list` / `amail_list` | The caller's inbox; outside the inbox, mail to or from the caller. `--state all` applies each rule by the row's own state | `list <address>` or `--agent <address>` / `agent` | `--all` / `all: true` |
 | `read` / `amail_read` | A message to or from the caller; another session's is refused | `--agent <address>` / `agent` | `--all` / `all: true` |
 
-A transport holding the lease (`list --lease <token>`) lists the whole outbox. When the CLI cannot work out the caller's address, `list` and `read` refuse rather than show every session's mail; pass `--agent`, set `AMAIL_AGENT`, or pass `--all`. [POLICY.md](POLICY.md#scope-separates-mail-not-people) explains why this is a convenience and not isolation.
+An address without `@<node>` is on this machine's node. `list` and `read` count mail to or from another node as that node's: a message spooled in the outbox `to: claude@gpu-box`, or delivered here `from: claude@gpu-box`, is not mail of this machine's `claude` sessions, and a session sees it only when its address names the node (`list --agent claude@gpu-box`). A local sender's outbox mail is `from: <address>@<this node>`, so it stays the sender's own. `check` reads an inbox, which holds only this node's mail.
+
+`--state all` lists the four states together. Mail the caller sent to another session is that session's inbox mail, so it appears in the caller's `--state all` once the recipient moves it to `processing` or `archive`; `read <id>` opens it before then.
+
+A bare `/<scope>` (`list /my-repo`, `--agent /my-repo`) names the caller's own harness in that scope. An empty address is an error; MCP reads an `agent` of `""` as omitted, since MCP clients fill optional strings with `""`, and refuses one of spaces alone. A transport holding the lease (`list --state outbox --lease <token>`) lists the whole outbox; in any other state the lease does not widen the list. When the CLI cannot work out the caller's address, `list` and `read` refuse rather than show every session's mail; pass `--agent`, set `AMAIL_AGENT`, or pass `--all`. [POLICY.md](POLICY.md#scope-separates-mail-not-people) explains why this is a convenience and not isolation.
 
 ### Example Use Cases
 
