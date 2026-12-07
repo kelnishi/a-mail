@@ -6386,6 +6386,13 @@ emit({"status": "SUCCESS", "response": "too late"})
             "---\n\nBody.\n"
         ))
 
+    def test_node_matching_ignores_case_and_surrounding_spaces(self) -> None:
+        mod = self._load_amail_module()
+        self.assertTrue(mod.node_matches("claude@gpu-box", "GPU-BOX ", "mac"))
+        self.assertTrue(mod.node_matches("claude", None, "MAC"))
+        self.assertTrue(mod.node_matches("claude@mac", "Mac", " mac"))
+        self.assertFalse(mod.node_matches("claude@gpu-box", None, "MAC"))
+
     def test_list_and_read_hide_mail_on_another_node_unless_the_address_names_it(self) -> None:
         self.env["AMAIL_NODE"] = "mac"
         self.run_amail("init")

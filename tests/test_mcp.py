@@ -1568,6 +1568,13 @@ sys.exit(1)
         self.assertTrue(bad.get("isError"))
         self.assertIn("Invalid message identifier", bad["content"][0]["text"])
         self.assertEqual(self._subjects(call, {"all": True}), {"t-api", "t-web"})
+        # "" is omitted, as MCP clients send it; spaces alone are an empty address.
+        self.assertEqual(self._subjects(call, {"agent": "", "all": True}), {"t-api", "t-web"})
+        for name, arguments in (("amail_list", {"agent": "   "}), ("amail_list", {"agent": "   ", "all": True}),
+                                ("amail_read", {"id": "t-api", "agent": "   "})):
+            result = call(name, arguments)
+            self.assertTrue(result.get("isError"), (name, arguments))
+            self.assertIn("'agent' is empty", result["content"][0]["text"])
 
 
 if __name__ == "__main__":

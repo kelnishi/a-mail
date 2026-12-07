@@ -1305,7 +1305,12 @@ def _view_agent(
 ) -> Optional[str]:
     """The address amail_list and amail_read show mail for: 'agent', else this session's own;
     None with all=true. Without either they refuse, so one session never sees every other's mail."""
-    agent_raw = (_str_or_none(arguments.get("agent")) or "").strip()
+    # MCP clients fill an optional string with "", so "" means omitted; spaces alone are an empty
+    # address, refused as the CLI refuses `--agent " "`.
+    given = _str_or_none(arguments.get("agent")) or ""
+    agent_raw = given.strip()
+    if given and not agent_raw:
+        raise core.AmailError("'agent' is empty; pass an address such as 'claude/my-repo', or omit it.")
     show_all = bool(arguments.get("all", False))
     if agent_raw and show_all:
         raise core.AmailError("all=true shows every session's mail and 'agent' shows one; pass one or the other.")

@@ -757,7 +757,9 @@ def node_matches(address: Any, target_node: Optional[str], local_node: Optional[
     which is `check`'s rule: an inbox holds only this node's mail."""
     if local_node is None:
         return True
-    return (address_node(address) or local_node) == (target_node or local_node)
+    local = local_node.strip().lower()
+    target = (target_node or "").strip().lower() or local
+    return (address_node(address) or local) == target
 
 
 def matches_address_filter(
