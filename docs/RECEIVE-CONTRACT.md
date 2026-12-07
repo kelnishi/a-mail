@@ -262,7 +262,7 @@ The keys a transport and its owner set. `amail config get <key> --json` prints `
 | Setting | Set by | Meaning |
 | :--- | :--- | :--- |
 | `amail node set <node>` | the owner, or a transport that names machines (once) | This machine's name in addresses. `any` is refused: in a spender it means every node |
-| `transport.order` | the owner | JSON array of transport names, highest first (`'["izakaya", "ssh"]'`) |
+| `transport.order` | the owner | JSON array of transport names, highest first (`'["gateway", "ssh"]'`) |
 | `attachments.*` | the owner | The [attachment limits](#limits) this node accepts |
 | `attachments.allow_names` | the owner | JSON array of file names `send` attaches despite the secret-name check (`docs/CLI.md`) |
 | `transport.ticket_lookup` | the owner, rarely | JSON argument array; overrides the holder's lookup. Without it, the fresh holder's `--lookup` is used, and a lapsed holder's never is |
