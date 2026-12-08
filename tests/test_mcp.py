@@ -167,13 +167,21 @@ class TestAmailMCP(unittest.TestCase):
         self.assertTrue(text.startswith("rejected: "), text)
         self.assertIn("bus protocol 2", text)
 
+        # An empty body is a message without one; an empty or blank rejection reason is refused.
+        bare = self.call_tool("amail_send", {"from": "cli.claude/a-mail", "to": "codex", "subject": "Bare", "body": ""})
+        for blank in ("", "   "):
+            res = self.rpc("tools/call", {"name": "amail_reject", "arguments": {"target": bare["id"], "reason": blank}})
+            self.assertTrue(res["result"].get("isError"), res)
+            self.assertIn("A rejection needs a reason", res["result"]["content"][0]["text"])
+        self.assertTrue(Path(bare["path"]).exists())
+
         self.call_tool("amail_close", {"target": sent["id"], "cwd": str(repo)})
         for tool, args in (("amail_close", {"target": sent["id"]}),
                            ("amail_reject", {"target": sent["id"], "reason": "late"}),
                            ("amail_move", {"id": sent["id"], "destination": "archive"})):
             res = self.rpc("tools/call", {"name": tool, "arguments": args})
             self.assertTrue(res["result"].get("isError"), (tool, res))
-            self.assertIn(f"Message {sent['id']} is already archived (status=completed", res["result"]["content"][0]["text"])
+            self.assertIn(f"Message {sent['id']} is already archived (status=completed, by ", res["result"]["content"][0]["text"])
 
         listed = {tool["name"]: tool for tool in self.rpc("tools/list", {})["result"]["tools"]}
         for tool in ("amail_move", "amail_close", "amail_reject"):

@@ -5309,8 +5309,15 @@ def cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
+def require_rejection_reason(reason: Any, name: str) -> None:
+    """A rejection tells the sender why; an empty or blank reason tells it nothing."""
+    if not str(reason or "").strip():
+        raise AmailUsageError(f"A rejection needs a reason; {name} is empty.")
+
+
 def cmd_reject(args: argparse.Namespace) -> int:
     """Reject a message and archive it with a reason in one step."""
+    require_rejection_reason(args.reason, "--reason")
     home = get_amail_home(args.home)
     result = _move_core(
         home, args.target, "archive", status="rejected", reason=args.reason, archived_by=_self_address(home)

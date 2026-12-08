@@ -2370,6 +2370,14 @@ print(json.dumps(answer))
         self.assertIn("only an unread inbox message moves to processing", held.stderr)
         self.assertTrue(Path(away["path"]).exists())
 
+        # A rejection needs a reason; an empty or blank one is refused and the message stays put.
+        unread = send("Unread")
+        for blank in ("", "   "):
+            res = self.run_amail("reject", unread["id"], "--reason", blank, expect_ok=False)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("A rejection needs a reason", res.stderr)
+        self.assertTrue(Path(unread["path"]).exists())
+
         # Inbox mail moves to processing once; a second move is refused.
         fresh = send("Fresh")
         self.run_amail("move", fresh["id"], "processing")

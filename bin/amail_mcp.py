@@ -128,7 +128,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
             "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo'), local "
-            "node name, the server's version, and the bus protocol this bus speaks ('protocol')."
+            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols')."
         ),
         "inputSchema": {
             "type": "object",
@@ -819,7 +819,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["mint", "list", "revoke", "extend"], "default": "list"},
                 "minter": {
                     "type": "string",
-                    "description": "With list or revoke_all: the minter to filter by (revoke_all defaults to this session). Refused with mint.",
+                    "description": "With list or revoke_all: the minter to filter by (revoke_all defaults to this session). Refused with mint and extend.",
                 },
                 "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
                 "for": {
@@ -1993,6 +1993,7 @@ def amail_reject(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
     for req in ("target", "reason"):
         if arguments.get(req) is None:
             raise core.AmailError(f"Missing required argument: {req!r}.")
+    core.require_rejection_reason(arguments["reason"], "'reason'")
     return core._move_core(
         home,
         str(arguments["target"]),
