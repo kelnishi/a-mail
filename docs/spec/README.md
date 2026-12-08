@@ -45,10 +45,10 @@ Two buses on different releases must agree on what a message means before one fi
 The protocol defined by this specification is **bus protocol 1**.
 
 - Every message a bus writes MUST carry a `protocol` header naming the protocol it was written under (`protocol: 1`). The value is a bare decimal integer, 1 or greater.
-- A message without a `protocol` header is protocol 1, and a bus MUST accept it as such. Buses that write no header (a-mail 0.17.2 and earlier) write protocol 1.
+- A message without a `protocol` header is protocol 1, and a bus MUST accept it as such. Mail from a bus that writes no header is protocol 1.
 - A bus that receives mail from another bus (through the receive operation, attachment staging, or a relay's post) MUST read the header before it checks any other field, accept the versions it supports, and refuse any other version. The refusal is a permanent rejection ([gateway.md §6](gateway.md#6-error-classes)), and its reason MUST name both the message's version and the version the bus speaks. A bus MUST NOT file a message whose version it does not support, and MUST NOT rewrite the header to one it does.
-- A header that is not a bare integer of 1 or more (`"1"`, `0`, `one`, `true`), or that appears twice, makes the message malformed, and the bus refuses it as malformed.
-- A bus reports the protocol it writes, and the versions it accepts, in the transport lease handshake ([gateway.md §7](gateway.md#7-the-transport-lease)) and in MCP `amail_whoami` ([mcp.md](mcp.md#amail_whoami)).
+- The value is written in ASCII digits with no sign and no leading zero (`[1-9][0-9]*`). A header with any other value, including an empty one, `null` or `~`, a quoted number, `0`, `01`, or digits from another script, or a header that appears twice, makes the message malformed, and the bus refuses it as malformed. A present header with no value is not an absent header.
+- A bus reports the protocol it writes (`protocol`) and the versions it accepts (`protocols`, a list) in the transport lease handshake and status ([gateway.md §7](gateway.md#7-the-transport-lease)) and in MCP `amail_whoami` ([mcp.md](mcp.md#amail_whoami)).
 
 The field is named `protocol` because every other header is unprefixed and the frontmatter namespace belongs to the bus; a reader that sees the file alone can tell which rules wrote it. It is the first header a-mail writes, so a person reading the file sees it before the fields whose meaning it governs.
 
@@ -66,7 +66,9 @@ A change does not need a new version when a protocol-1 bus may ignore it safely:
 - A new command, tool, tool parameter or result field that does not change the message or a transition.
 - A tighter local limit, or a bug fix that brings a bus in line with this specification.
 
-A bus that speaks protocol *N* SHOULD accept every version from 1 to *N*. It writes protocol *N* only to a peer it knows accepts *N*; otherwise it writes the highest version the peer accepts, or holds the mail in the outbox.
+A bus that speaks protocol *N* SHOULD accept every version from 1 to *N*.
+
+**How each side learns the other's versions.** A transport learns the receiving bus's `protocols` from that bus's lease handshake or status ([gateway.md §12](gateway.md#12-protocol-versions-across-a-gateway)), before it carries anything. Protocol 1 gives the sending bus no way to learn a peer's versions before it writes a message, so a protocol-1 bus writes protocol 1 to every peer. A later protocol that lets a bus write a lower version for an older peer will define how the bus learns that peer's versions; until then, a message carries the version its bus wrote, and a transport never changes it.
 
 ## Documents
 

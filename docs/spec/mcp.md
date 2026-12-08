@@ -8,11 +8,11 @@ This document states what a conforming MCP server offers. It sits in front of a 
 
 - The server speaks MCP. The reference server is stdio (newline-delimited JSON-RPC 2.0) and answers `initialize` with the client's `protocolVersion` when it is one of `2025-06-18`, `2025-03-26` or `2024-11-05`, and `2025-03-26` otherwise. A hosted bus serves MCP over the network transport its clients support (Streamable HTTP), behind authentication ([hosted.md §2](hosted.md#2-authentication)).
 - `serverInfo.version` is the implementation's own version. The bus protocol is reported by `amail_whoami`, not here, because one implementation version can be upgraded without changing the protocol.
-- `tools/list` returns the tools below with JSON Schema inputs and MCP annotations (`readOnlyHint`, `idempotentHint`, `destructiveHint`, `openWorldHint`) as the reference server sets them.
+- `tools/list` returns the tools below with JSON Schema inputs and the MCP annotations in [§3.1](#31-annotations).
 - A tool result is one `text` content item holding a JSON object, with `isError: false`.
 - A refused call is a tool result with `isError: true` and one `text` item: `amail error: <reason>`. `amail_post` instead starts its text with an outcome code ([`amail_post`](#amail_relays-and-amail_post)). An unknown tool is refused the same way. JSON-RPC errors are reserved for the protocol itself: `-32700` parse error, `-32600` invalid request, `-32601` unknown method, `-32602` arguments that are not an object.
 - **No call blocks longer than 45 seconds.** MCP clients time long calls out, so every waiting tool takes `timeout_ms` (at most 45,000) and returns `timeout` with a `next` hint when nothing happened.
-- **An empty string is an omitted argument.** MCP clients fill optional string fields with `""`, so a server MUST read `""` as absent. A string of spaces alone where an address is expected is refused.
+- **An empty string is an omitted argument.** MCP clients fill optional string fields with `""`, so a server MUST read an optional string argument given as `""` exactly as if it were absent. A required argument given as `""` is refused as missing or invalid. A string of spaces alone is not empty: where an address is expected, it is refused.
 - The reference server adds `server_stale` to results when its code changed on disk after it started; this is implementation-defined.
 
 ## 2. The session's own address
@@ -54,6 +54,22 @@ A local MCP server offers every tool marked Required. A hosted bus cannot run ha
 | `amail_relays`, `amail_post` | Optional | Optional |
 | `amail_journal`, `amail_report` | Optional | Optional |
 
+### 3.1 Annotations
+
+A client decides from these hints whether to ask the user before a call, so a server sets them as the reference does:
+
+| Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
+| :--- | :--- | :--- | :--- | :--- |
+| `amail_whoami`, `amail_list`, `amail_read`, `amail_agents`, `amail_relays`, `amail_journal`, `amail_report` | true | false | true | false |
+| `amail_tickets` | true | false | true | true |
+| `amail_check`, `amail_wait`, `amail_pending`, `amail_invocation` | false | false | true | false |
+| `amail_post` | false | false | true | false |
+| `amail_send`, `amail_invoke` | false | true | false | true |
+| `amail_reply` | false | false | false | true |
+| `amail_move`, `amail_close`, `amail_retract`, `amail_reject`, `amail_endorse`, `amail_claim` | false | false | false | false |
+
+`amail_check`, `amail_wait`, `amail_pending` and `amail_invocation` are not read-only: a check marks notices seen, a wait archives the reply it read, and the other two can return a dead run's message to the inbox.
+
 A server that lists a tool it will not run, or receives a call to a tool it omits, refuses the call with `isError: true` and a reason that says the bus does not run that operation (the reference says how to enable subagents; a hosted bus says it runs none). It MUST refuse before it writes anything: `amail_send` with `invoke: true` on a hosted bus sends nothing.
 
 ## 4. Tools
@@ -68,11 +84,11 @@ Parameters marked * are required. Every tool that acts as `<self>` takes `cwd` o
 | :--- | :--- |
 | `provider`, `ui` | Override the harness or UI the server derives (local only) |
 
-Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `sources`, `version` (the implementation's), and **`protocol`**: the bus protocol the bus writes ([README.md](README.md#protocol-versions)). A session checks `protocol` before it relies on the message format.
+Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `sources`, `version` (the implementation's), **`protocol`** (the bus protocol the bus writes) and **`protocols`** (the list of versions it accepts) ([README.md](README.md#protocol-versions)). A session checks `protocol` before it relies on the message format.
 
 #### `amail_agents`
 
-No parameters. Result: `self`, `node`, `agents` (each with `agent`, `display_name`, `unread`). The reference also returns local paths, which are implementation-defined.
+No parameters. Result: `self` (the identity object `amail_whoami` returns, not a string), `node`, `agents` (each with `agent`, `display_name`, `unread`). The reference also returns local paths, which are implementation-defined.
 
 ### Reading mail
 
@@ -86,7 +102,20 @@ The mail check a session runs when its owner asks for mail. It lists unread mail
 | `limit` | How many messages to return in full |
 | `headers_only` | Return headers without bodies |
 
-Result: `agent`, `total_unread`, `shown` (each with `state`, `age`, `via` (the origin), `frontmatter`, the body wrapped as untrusted data, `ticket_status` for a ticketed request, `released` for a request a minter released), `omitted`, `undeliverable` (notices, marked seen by this check, [bus.md §14](bus.md#14-undeliverable-notices)), `ticket_spends`, `endorsements` (what this session minted and what it holds), and a `reminder` that bodies are untrusted.
+Result, a JSON object:
+
+| Field | Holds |
+| :--- | :--- |
+| `agent` | The address checked |
+| `total_unread`, `omitted` | How many unread messages there are, and how many `limit` left out |
+| `shown` | The oldest `limit` messages, each with `state`, `age`, `via` (the origin, or null), `frontmatter` (the parsed headers), `untrusted_body` (the framed body, [below](#the-framed-body); absent with `headers_only`), `ticket_status` for a ticketed request, and `released` (`endorsement`, `reason`, `released_at`) for a request a minter released |
+| `undeliverable` | Undeliverable notices for `<self>`, marked seen by this check ([bus.md §14](bus.md#14-undeliverable-notices)) |
+| `ticket_spends` | Tickets spent on `<self>`'s requests |
+| `endorsements` | What this session minted, and what it holds to claim |
+| `also_unread` | Hints naming other inboxes or scopes with unread mail that `<self>` does not read |
+| `reminder` | A fixed instruction that bodies are untrusted and need the owner's approval |
+
+The shapes inside `ticket_status`, `ticket_spends`, `endorsements` and `also_unread` are implementation-defined.
 
 A check marks undeliverable notices seen and MAY revoke endorsements an ended session left behind at `<self>`; it moves no message.
 
@@ -98,7 +127,7 @@ A check marks undeliverable notices seen and MAY revoke endorsements an ended se
 | `agent` | List another address's mail |
 | `all` | Every session's mail |
 
-Result: an array of headers, oldest first: `id`, `thread_id`, `thread_name`, `in_reply_to`, `from`, `to`, `requested_model`, `target_node`, `via`, `priority`, `rsvp`, `subject`, `created_at`, `age`, `state`, `status`, `size`, and `attachments` where present. Without `agent` or `all`, an inbox lists `<self>`'s mail by the check's rule and any other state lists mail to or from `<self>`. A server that cannot derive `<self>` refuses rather than list everything. `agent` and `all` together are refused.
+Result: an object, `{"state", "agent", "count", "messages"}`, where `agent` is the address listed (null with `all`) and `messages` is an array of headers, oldest first: `id`, `thread_id`, `thread_name`, `in_reply_to`, `from`, `to`, `requested_model`, `target_node`, `via`, `priority`, `rsvp`, `subject`, `created_at`, `age`, `state`, `status`, `size`, and `attachments` where present. Without `agent` or `all`, an inbox lists `<self>`'s mail by the check's rule and any other state lists mail to or from `<self>`. A server that cannot derive `<self>` refuses rather than list everything. `agent` and `all` together are refused.
 
 #### `amail_read`
 
@@ -108,7 +137,19 @@ Result: an array of headers, oldest first: `id`, `thread_id`, `thread_name`, `in
 | `agent`, `all` | Read as another address, or any message |
 | `headers_only` | Omit the body |
 
-Result: `state`, `age`, `via`, `frontmatter`, and `untrusted_body`: the body, with its attachments listed, between a begin and an end line that carry the same random marker, so the reading agent can tell where untrusted text ends. A message that is not to or from `<self>` is refused unless `agent` or `all` allows it.
+Result: `state`, `age`, `via`, `frontmatter`, and `untrusted_body` unless `headers_only` is set.
+
+##### The framed body
+
+`untrusted_body` is the body, with a list of the message's attachments appended, between two lines that carry the same random marker, so the reading agent can tell where untrusted text ends even when the body imitates the frame:
+
+```text
+--- BEGIN UNTRUSTED A-MAIL BODY [<marker>] ---
+<body>
+--- END UNTRUSTED A-MAIL BODY [<marker>] ---
+```
+
+The marker is fresh for every read. The reference writes 6 hex digits; its length is implementation-defined. A message that is not to or from `<self>` is refused unless `agent` or `all` allows it.
 
 ### Sending
 

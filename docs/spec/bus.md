@@ -10,7 +10,7 @@ A message is one UTF-8 text file: a frontmatter block of headers between two `--
 ---
 protocol: 1
 id: "amail_20261207_101500_3f9a2c1e"
-thread_id: "thr_8d41c2"
+thread_id: "thr_8d41c2a7"
 thread_name: "review-the-parser"
 in_reply_to: null
 from: "cli.codex/my-repo"
@@ -32,7 +32,7 @@ A reader MUST parse the frontmatter as follows, because a peer that splits lines
 
 1. A leading byte-order mark (U+FEFF) is removed. `\r\n` is read as `\n`.
 2. The first line, with surrounding white space removed, MUST be `---`. The frontmatter ends at the next line that is `---` after the same trimming. A file without both lines is malformed.
-3. Each line between them is a header when it contains `:`. The key is the text before the first `:`, trimmed; the value is the rest. A line that is empty, starts with `#` after trimming, or holds no `:` is ignored.
+3. Each line between them is a header when it contains `:`. The key is the text before the first `:`, trimmed; the value is the rest. A line that is empty, starts with `#` after trimming, or holds no `:` is ignored. Keys are case-sensitive: every header this specification defines is lowercase ASCII, and `From` is a different key from `from` (a key a reader does not know, so it is ignored).
 4. A value is read as a scalar:
 
 | Written | Read as |
@@ -41,11 +41,11 @@ A reader MUST parse the frontmatter as follows, because a peer that splits lines
 | `true` or `false` (any case) | a boolean |
 | `"…"` | a JSON string (escapes decoded); if it is not valid JSON, the text between the quotes |
 | `'…'` | the text between the quotes, with `''` read as `'` |
-| an optional `-` and decimal digits | an integer |
+| an optional `-` and ASCII digits `0`–`9` | an integer |
 | anything else | the text, trimmed |
 
 5. A header in the JSON-valued set (bus protocol 1: `attachments` only) whose value starts with `[` is read as one JSON array on that line.
-6. The body is everything after the closing `---` line, with leading blank lines removed.
+6. The body is everything after the closing `---` line, with leading empty lines removed (a line holding only spaces is kept).
 
 A writer MUST NOT write a key twice, and a receiving bus MUST refuse a message that does ([§11.2](#112-headers-that-route-or-identify)): parsers disagree on which copy wins. Comment lines are not keys.
 
@@ -54,7 +54,7 @@ A writer MUST NOT write a key twice, and a receiving bus MUST refuse a message t
 A bus that writes a message:
 
 - MUST write UTF-8 with `\n` line ends and no byte-order mark.
-- MUST write each header on one line as `key: value`, with a string as a JSON double-quoted string, an integer bare, null as `null`, a boolean as `true` or `false`, and the `attachments` array as compact JSON on the same line. JSON quoting keeps every value on one line, whatever it holds.
+- MUST write each header on one line as `key: value`, with a string as a JSON double-quoted string, an integer bare, null as `null`, a boolean as `true` or `false`, and the `attachments` array as JSON on the same line (spacing inside it is free). JSON quoting keeps every value on one line, whatever it holds.
 - SHOULD write `protocol` first, then the headers in the order of the table in [§2](#2-headers). Readers MUST NOT depend on header order.
 - MUST write a blank line after the closing `---` when there is a body, and end a non-empty body with `\n`.
 - MUST keep the whole file, frontmatter and body, at most 65,536 bytes ([§13](#13-limits)).
@@ -88,9 +88,11 @@ A bus that rewrites a message it holds (to add a status when it archives it, say
 | `picked_up_at`, `picked_up_by` | date-time (ms), `move`, `claim` or `invoke` | No | holding bus | Written when the message moves to processing ([§5](#5-states-and-transitions)) |
 | `status` | `completed`, `rejected`, `forwarded`, `undeliverable`, `retracted` | No | holding bus | Written when the message is archived with a status |
 | `archived_at` | date-time | No | holding bus | When it was archived with a status |
-| `archived_by` | address | No | holding bus | The session (or transport) that archived it, when known |
+| `archived_by` | address, or `transport:<name>` | No | holding bus | The session that archived it, or the transport that marked it, when known |
 | `close_note`, `rejection_reason`, `retraction_reason`, `undeliverable_reason` | string | No | holding bus | The text given with the archive, by status |
 | `read_at` | date-time (ms) | No | holding bus | When a sender's reply wait read and archived a reply ([§7](#7-wait)) |
+| `edited_at`, `edited_by` | date-time (ms), `admin` | No | holding bus | The bus administrator changed an unread message's subject or body. A ticketed request carrying `edited_by` is held, not claimed ([§9](#9-endorsements-and-tickets)) |
+| `closed_by` | `admin` | No | holding bus | The bus administrator archived waiting mail |
 
 A reader MUST ignore a header it does not know. A message's `from`, and every other header a sender writes, are stated by the sender, not proven ([§8](#8-origins)).
 
@@ -147,7 +149,7 @@ Each pattern is anchored at the end of the string: a trailing newline does not m
 
 ### 4.2 Resolving the agent part
 
-An agent part `a.b` has two readings, `<ui>.<harness>` and the v0.2.0 form `<harness>.<model>`. A bus MUST resolve it this way:
+An agent part `a.b` has two readings, `<ui>.<harness>` and `<harness>.<model>`. A bus MUST resolve it this way:
 
 - **Known harnesses** are `antigravity`, `claude` and `codex`, plus every harness registered on the bus.
 - **UI names** are `cli`, `desktop`, `gemini`, `t3`, `conductor`, `cursor`, `windsurf`, `opencode` and `chat`. `t3code` and `t3-code` are read as `t3`.
@@ -229,7 +231,7 @@ Every move into the archive writes `archived_at` with a status, and `archived_by
 
 Rules on the transitions:
 
-- **Retract** is refused for a message in processing or the archive, and for a message that arrived from another bus or a relay (it has an origin, [§8](#8-origins)). Unless forced by the owner, the caller's address MUST match the message's `from` on this node. A retract from the outbox cannot recall a copy a transport has already carried.
+- **Retract** is refused for a message in processing or the archive. It is also refused for a message that arrived from another bus or a relay (it has an origin, [§8](#8-origins)), and the caller's address MUST match the message's `from` on this node, unless the owner forces the retract. A bus MAY offer that override to its owner; it MUST NOT offer it to sessions. A retract from the outbox cannot recall a copy a transport has already carried.
 - **The archive is final.** Close, reject and every move are refused for a message already in the archive, so its status and note are never overwritten. The refusal is a permanent error that names the message's status and, where recorded, who archived it.
 - **Reply** archives the parent as `completed` unless the replier keeps it open. When another session archived the parent first, the reply is sent anyway and the parent is left as it was; the result says who archived it ([mcp.md](mcp.md#amail_reply)).
 - **Only inbox mail is picked up.** Pick up, claim and invoke take a message only from an inbox. Mail in the outbox waits for a transport, and mail in processing has a taker, so a move to processing from any other state is refused and two takers never both run one message.
@@ -311,7 +313,7 @@ When the target was sent with `rsvp: yes`, the reply is addressed to the waiting
 
 A wait on a sender (`wait --from`, MCP `amail_wait` with `from`) wakes on the oldest unread message in the waiter's inbox whose `from` matches the given address, by the spender rule of [§9.2](#92-who-may-spend). It archives nothing.
 
-Events, exit codes and the reference implementation's extra events (subagent runs and the administrator's poke) are listed in [mcp.md](mcp.md#amail_wait).
+Events and the reference implementation's extra events (subagent runs and the administrator's poke) are listed in [mcp.md](mcp.md#amail_wait); the command line's exit codes are in [docs/CLI.md](../CLI.md).
 
 ## 8. Origins
 

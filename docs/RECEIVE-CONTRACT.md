@@ -88,7 +88,7 @@ Both `amail receive` and `amail send` enforce a strict **64 KiB (`65536` bytes)*
 | `2` | Bad CLI arguments (`argparse`), including neither or both of `--via` and `--local` | **Do not retry** | nothing | usage |
 | `3` | Temporary I/O / OS failure (read-only inbox, full disk, permissions) | **Retry** | nothing | single-line `amail error: <reason>` (no traceback) |
 | `4` | Too large (> 64 KiB) | **Do not retry** | nothing | `amail error: <reason>` |
-| `5` | The message declares attachments, and no `stage open` holds it or a file is missing or short | **Retry**: `stage have`, carry what is missing, then deliver again | nothing | `amail error: <reason>` |
+| `5` | The message declares attachments, and no `stage open` holds it, the open recorded other message bytes, or a file is missing or short | **Retry**: `stage have`, carry what is missing, then deliver again; after an open with other bytes, `stage drop` and `open` this message first | nothing | `amail error: <reason>` |
 | `6` | An attachment fails its size or digest, a manifest fails, or a name breaks the rules | **Do not retry.** `receive` has removed the staging | nothing | `amail error: <reason>` |
 
 ## Writes
@@ -191,7 +191,7 @@ Every subcommand takes the origin and sender node that `receive` will get, so a 
 
 ### Receiving
 
-`receive` takes no extra flag. For a message that declares attachments it needs an `open` for that id with the same message digest, and then:
+`receive` takes no extra flag. For a message that declares attachments it needs an `open` for that id with the same message digest (otherwise exit `5`), and then:
 
 1. Each file must be present, of the declared size and digest. A folder's manifest must match its digest, and every file it lists must match its line.
 2. Everything moves to `~/.a-mail/attachments/<id>/<name>`. Staging and the attachments folder are both under `~/.a-mail/`, so each move is a rename on one filesystem.

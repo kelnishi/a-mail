@@ -129,7 +129,7 @@ Every refusal falls into one class, and the class tells the transport what to do
 | `usage` | any | The call itself is wrong (arguments, a stage id that is not portable) | Do not retry; the transport is at fault | `2` |
 | `temporary` | any | I/O failure, a lock held too long, a stream that ended early | Retry | `3` |
 | `too_large` | receive, stage | Over the message limit, or over the receiving bus's per-message attachment limits | Do not retry. Archive `undeliverable` | `4` |
-| `attachments_missing` | receive, stage | Staging not opened, a file missing or short, or a write offset past the bytes held | Carry what is missing ([§10](#10-attachment-staging)), then try again | `5` |
+| `attachments_missing` | receive, stage | Staging not opened, opened with other message bytes, a file missing or short, or a write offset past the bytes held | Carry what is missing ([§10](#10-attachment-staging)), then try again | `5` |
 | `attachments_invalid` | receive | A staged file fails its size or digest, or a manifest fails | Do not retry; the bus has dropped the staging. Archive `undeliverable` | `6` |
 | `staging_full` | stage | This sender's staging cap, or the bus's total, is reached | Retry later | `7` |
 | `lease` | list, mark, take | The token is not the current holder's, or another transport holds the lease | Stop draining; keep receiving; try to take the lease again later | `10` |
@@ -244,7 +244,7 @@ Caps count what `open` reserved, not what has arrived, so a peer cannot exceed i
 
 ### 10.5 Receiving
 
-For a message that declares attachments, receive needs an `open` for its id with the same message digest. Then:
+For a message that declares attachments, receive needs an `open` for its id with the same message digest. Without one, or when the open recorded other message bytes, receive refuses with `attachments_missing`: the transport drops the staging, opens it with this message, carries the files and delivers again. Then:
 
 1. Each file is present, of the declared size and digest; a folder's manifest matches its digest, and every file it lists matches its line. Any mismatch is `attachments_invalid`, and the staging is dropped.
 2. The files move into the bus's attachment store for that message id.
@@ -262,4 +262,6 @@ An `id` already held with another origin is `rejected`, because it is a differen
 
 ## 12. Protocol versions across a gateway
 
-The sending bus writes its protocol into every message, and the receiving bus refuses a version it does not accept ([README.md](README.md#protocol-versions)). A transport MAY read the receiving bus's `protocols` from its lease status and archive mail of another version `undeliverable` without calling receive; the outcome is the same. A transport MUST NOT change a message's `protocol` header.
+The sending bus writes its protocol into every message, and the receiving bus refuses a version it does not accept ([README.md](README.md#protocol-versions)). A transport learns the receiving bus's versions from that bus's `protocols`, in its lease handshake or status ([§7.1](#71-operations)); it needs no lease on the receiving bus to read the status.
+
+A transport that holds a message whose `protocol` is not in the receiving bus's `protocols` MUST NOT deliver it and MUST NOT change its `protocol` header. It archives the message `undeliverable` on the sending bus, with a reason naming the message's version and the versions the receiving bus accepts, so the sender's owner learns which node to upgrade. Calling receive instead gets the same outcome through the `rejected` class.

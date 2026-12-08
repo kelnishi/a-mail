@@ -34,7 +34,7 @@ A message's state is the folder it is in. A message is a file whose name ends in
 | `mint_pin.json` | The owner's mint PIN as a salted PBKDF2 hash |
 | `requests/<hash>.json` | Request-id markers for retried sends, kept 7 days |
 | `posting/<id>` | A relay post's exclusive claim on an id, stale after 120 seconds |
-| `staging/<from node>/<id>/`, `staging.json` | Attachment staging and its reservations |
+| `staging/<from node>/<id>/` | Attachment staging; `open.json` there holds the message's digest, its declared files and its reservation. `staging.json.lock` serializes reservations |
 | `invocations/` | Subagent runs |
 | `waits/`, `pokes/` | Running waits and the administrator's answers to them |
 | `install.json` | The `python` and `cli` a transport starts ([RECEIVE-CONTRACT.md](../RECEIVE-CONTRACT.md#finding-the-program-to-start)) |
