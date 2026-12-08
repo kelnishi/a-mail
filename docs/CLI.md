@@ -55,7 +55,7 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 - **Folders** are walked without following links, and `.git/` is skipped: a repository's history and its `config`, which can hold credentials, are not the work being handed over.
 - **Links** are refused, given to `--attach` or found inside a folder, because following one would send whatever it points at.
 - **Secret names** are refused, naming the file: `.env` and `.env.*` (except `.env.example` and `.env.sample`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` (their `.pub` files pass), `.netrc`, `.git-credentials`, `credentials`, `credentials.json`, an `.npmrc` with an `_authToken`, `_auth` or `_password` line, and a `.pypirc` with a `password` line in any case. Leave the file out, or have the owner allow its name: `amail config set attachments.allow_names '[".env"]'`. This is a name check with two small content checks, not a scan.
-- **Limits** are `attachments.max_bytes` (1 GiB) and `attachments.max_files` (10,000) per message; a send over either exits `4`.
+- **Limits** are `attachments.max_bytes` (1 GiB) and `attachments.max_files` (10,000) per message; a send or reply over either exits `4`.
 - **Tickets.** A request with attachments spends a ticket only from an endorsement minted with `--accept-attachments` ([ENDORSEMENTS.md](ENDORSEMENTS.md#attachments)).
 
 `check` and `read` list a message's attachments inside its untrusted-content boundary. A received file is data from another machine: opening, running or applying it waits for the owner's approval, as acting on a body does. A reply that refers to one names its `origin_path`, the sender's own path, so nothing travels back.

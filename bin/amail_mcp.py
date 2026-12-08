@@ -365,9 +365,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional file or folder paths to attach. Each is recorded with its size and SHA-256 and "
-                        "carried to another node by its transport. Links, secret names (.env, private keys, "
-                        "credentials) and non-portable names are refused; a folder's .git/ is skipped."
+                        "Optional file or folder paths to attach; a relative path resolves against 'cwd' when given. "
+                        "Each is recorded with its size and SHA-256 and carried to another node by its transport. "
+                        "Links, secret names (.env, private keys, credentials) and non-portable names are refused; "
+                        "a folder's .git/ is skipped."
                     ),
                 },
                 "request_id": {
@@ -553,8 +554,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional file or folder paths to attach, checked as amail_send checks them: each is recorded "
-                        "with its size and SHA-256; links, secret names and non-portable names are refused."
+                        "Optional file or folder paths to attach, checked as amail_send checks them (a relative path "
+                        "resolves against 'cwd' when given): each is recorded with its size and SHA-256; links, "
+                        "secret names and non-portable names are refused."
                     ),
                 },
                 "reply_to": {
@@ -1272,13 +1274,22 @@ def _start_mcp_invocation(
     return latest
 
 
-def _attachment_paths(core: Any, val: Any) -> Optional[list]:
-    """'attachments' on amail_send and amail_reply: a list of file or folder paths, as `send --attach` takes them."""
+def _attachment_paths(core: Any, val: Any, cwd: Optional[str] = None) -> Optional[list]:
+    """'attachments' on amail_send and amail_reply: a list of file or folder paths, as `send --attach` takes them.
+
+    A relative path resolves against the call's `cwd` when one is given, since one server can serve
+    sessions in several workspaces; otherwise against the server's own directory, as the CLI does."""
     if val is None:
         return None
     if not isinstance(val, list) or not all(isinstance(p, str) and p.strip() for p in val):
         raise core.AmailError("'attachments' must be a list of file or folder paths.")
-    return [str(p) for p in val]
+    out = []
+    for p in val:
+        path = os.path.expanduser(str(p))
+        if cwd and not os.path.isabs(path):
+            path = os.path.join(cwd, path)
+        out.append(path)
+    return out
 
 
 def _str_or_none(val: Any) -> Optional[str]:
@@ -1634,7 +1645,7 @@ def amail_send(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessio
         ticket=_str_or_none(arguments.get("ticket")),
         spend_code=_str_or_none(arguments.get("spend_code")),
         sender_explicit=bool(arguments.get("from")),
-        attach=_attachment_paths(core, arguments.get("attachments")),
+        attach=_attachment_paths(core, arguments.get("attachments"), cwd_arg),
         even_if_held=bool(arguments.get("even_if_held", False)),
     )
     if send_ns.even_if_held and not invoke_flag:
@@ -1937,7 +1948,7 @@ def amail_reply(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
         coda=False,
         no_coda=bool(arguments.get("no_coda", False)),
         strict_recipient=True,
-        attach=_attachment_paths(core, arguments.get("attachments")),
+        attach=_attachment_paths(core, arguments.get("attachments"), cwd_arg),
     )
     reply_res = core._send_core(home, send_ns)
     archived_res, already = core._archive_replied_parent(

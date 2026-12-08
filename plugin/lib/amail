@@ -9954,6 +9954,8 @@ def _check_wait_state(
             "state": r_state,
             "path": str(r_path),
         }
+        if isinstance(r_meta.get("attachments"), list) and r_meta["attachments"]:
+            reply_summary["attachments"] = r_meta["attachments"]
 
     is_archived = bool(target_state and target_state.startswith("archive"))
     archived_status = str((target_meta or {}).get("status") or "completed") if is_archived else None
@@ -12528,7 +12530,7 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
     if not caller_is_minter(waiter, str(reply.get("to") or ""), cfg):
         return hit
     try:
-        _, _, _, body = find_message(home, str(reply["id"]))
+        _, _, reply_meta, body = find_message(home, str(reply["id"]))
         moved = _close_core(
             home,
             str(reply["id"]),
@@ -12539,7 +12541,9 @@ def archive_awaited_reply(home: Path, hit: Dict[str, Any], waiter: Optional[str]
     except AmailError:
         return hit
     reply = dict(reply)
-    reply["body"] = body
+    reply["body"] = with_attachment_listing(body, reply_meta)
+    if isinstance(reply_meta.get("attachments"), list) and reply_meta["attachments"]:
+        reply["attachments"] = reply_meta["attachments"]
     reply["archived"] = True
     reply["state"] = moved.get("to_state") or "archive"
     reply["path"] = moved.get("path") or reply.get("path")
