@@ -63,7 +63,22 @@ class TestAmailMCP(unittest.TestCase):
             self.proc.stdout.close()
         if self.proc.stderr and not self.proc.stderr.closed:
             self.proc.stderr.close()
-        self._tmpdir.cleanup()
+        # An invocation's background worker can still hold its log open for a moment after it records
+        # its result, and Windows refuses to delete an open file. Retry briefly before failing.
+        # TemporaryDirectory.cleanup works only once, so the retries remove the folder themselves.
+        try:
+            self._tmpdir.cleanup()
+        except OSError:
+            for attempt in range(40):
+                time.sleep(0.25)
+                try:
+                    shutil.rmtree(self._tmpdir.name)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if attempt == 39:
+                        raise
 
     def rpc(self, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         req_id = self._next_id
@@ -125,6 +140,67 @@ class TestAmailMCP(unittest.TestCase):
             for stream in (proc.stdout, proc.stderr):
                 if stream:
                     stream.close()
+
+    def test_mcp_whoami_reports_the_bus_protocol_and_send_writes_it(self) -> None:
+        who = self.call_tool("amail_whoami", {"provider": "claude", "ui": "cli"})
+        self.assertEqual(who["protocol"], 1)
+        sent = self.call_tool(
+            "amail_send", {"from": "cli.claude/a-mail", "to": "codex", "subject": "Hi", "body": "x"}
+        )
+        head = Path(sent["path"]).read_text(encoding="utf-8").split("---\n", 2)[1].splitlines()
+        self.assertEqual(head[0], "protocol: 1")
+
+    def test_mcp_review_round_of_the_protocol_spec(self) -> None:
+        """whoami reports the accepted protocols; "" reads as an omitted argument; extend refuses a stated
+        minter; post refuses a newer protocol with rejected:; close, reject and move refuse archived mail;
+        the tools that act as the session take cwd."""
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "claude-code"}})
+        who = self.call_tool("amail_whoami", {"provider": "claude", "ui": "cli"})
+        self.assertEqual((who["protocol"], who["protocols"]), (1, [1]))
+
+        sent = self.call_tool("amail_send", {"from": "cli.claude/a-mail", "to": "codex", "subject": "Hi", "body": "x",
+                                             "request_id": "", "thread_name": "", "rsvp": ""})
+        self.assertNotIn("request_id", sent)
+
+        repo = (Path(self._tmpdir.name) / "alpha").resolve()
+        (repo / ".git").mkdir(parents=True)
+        minted = self.call_tool("amail_endorse", {"action": "mint", "cwd": str(repo), "for": "codex", "words": "w",
+                                                  "tickets": 1, "expires": "1h"})
+        named = self.rpc("tools/call", {"name": "amail_endorse", "arguments": {
+            "action": "extend", "cwd": str(repo), "endorsement": minted["id"], "expires": "2h",
+            "minter": "cli.codex/a-mail"}})
+        self.assertTrue(named["result"].get("isError"), named)
+        self.assertIn("'minter' only filters", named["result"]["content"][0]["text"])
+
+        att = Path(self._tmpdir.name) / "brief.md"
+        att.write_bytes(b"# Brief\n")
+        newer = self.rpc("tools/call", {"name": "amail_post", "arguments": {
+            "via": "gmail", "params": {"subject": "claude Newer", "message_id": "m-9"},
+            "body": "---\nprotocol: 2\nfrom: chat.claude@cloud\nto: claude\nattachment: brief.md\nrelay_skill: 1\n---\nB\n",
+            "attachments": [{"name": "brief.md", "path": str(att)}]}})
+        text = newer["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith("rejected: "), text)
+        self.assertIn("bus protocol 2", text)
+
+        # An empty body is a message without one; an empty or blank rejection reason is refused.
+        bare = self.call_tool("amail_send", {"from": "cli.claude/a-mail", "to": "codex", "subject": "Bare", "body": ""})
+        for blank in ("", "   "):
+            res = self.rpc("tools/call", {"name": "amail_reject", "arguments": {"target": bare["id"], "reason": blank}})
+            self.assertTrue(res["result"].get("isError"), res)
+            self.assertIn("A rejection needs a reason", res["result"]["content"][0]["text"])
+        self.assertTrue(Path(bare["path"]).exists())
+
+        self.call_tool("amail_close", {"target": sent["id"], "cwd": str(repo)})
+        for tool, args in (("amail_close", {"target": sent["id"]}),
+                           ("amail_reject", {"target": sent["id"], "reason": "late"}),
+                           ("amail_move", {"id": sent["id"], "destination": "archive"})):
+            res = self.rpc("tools/call", {"name": tool, "arguments": args})
+            self.assertTrue(res["result"].get("isError"), (tool, res))
+            self.assertIn(f"Message {sent['id']} is already archived (status=completed, by ", res["result"]["content"][0]["text"])
+
+        listed = {tool["name"]: tool for tool in self.rpc("tools/list", {})["result"]["tools"]}
+        for tool in ("amail_move", "amail_close", "amail_reject"):
+            self.assertIn("cwd", listed[tool]["inputSchema"]["properties"], tool)
 
     def test_mcp_full_lifecycle_and_round_trip(self) -> None:
         # 1. Initialize + initialized notification + ping

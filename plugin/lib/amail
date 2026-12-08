@@ -32,7 +32,14 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.17.2"
+VERSION = "0.18.0"
+
+# The bus protocol (docs/spec/README.md, "Protocol versions"): the version of the message format and
+# state rules that buses exchange, separate from the package version. Every message a-mail writes
+# carries it in its `protocol` header; a message without one is version 1. A bus accepts the versions
+# it supports and refuses a newer one, naming both, so mail is never filed under rules it misreads.
+BUS_PROTOCOL = 1
+SUPPORTED_BUS_PROTOCOLS = (1,)
 
 # Canonical address format: [<ui>.]<harness>[/<project>][@<node>]
 # Requested models travel in the 'requested_model' header, not the address.
@@ -282,7 +289,7 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "order",
         "names",
         None,
-        "The owner's ranking of transports for the lease, as a JSON array of names (e.g. [\"izakaya\", \"ssh\"]); an earlier name takes the lease from a later one.",
+        "The owner's ranking of transports for the lease, as a JSON array of names (e.g. [\"gateway\", \"ssh\"]); an earlier name takes the lease from a later one.",
     ),
     "transport.ticket_lookup": (
         "transport",
@@ -455,6 +462,7 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
 }
 
 FRONTMATTER_KEY_ORDER = (
+    "protocol",
     "id",
     "thread_id",
     "thread_name",
@@ -494,6 +502,12 @@ class AmailTooLargeError(AmailError):
     """Message exceeds MAX_MESSAGE_BYTES (exit code 4 — do not retry)."""
 
 
+class AmailProtocolError(AmailError):
+    """A message from another bus declares a bus protocol this bus does not speak (exit code 1, as
+    every other refusal of a message: do not retry; the transport archives it undeliverable, and the
+    reason names both versions so the sender's owner knows which node to upgrade)."""
+
+
 class AmailLeaseError(AmailError):
     """Another transport holds the lease, or a fencing token was replaced (exit code 10 — stop draining)."""
 
@@ -508,13 +522,14 @@ class AmailUsageError(AmailError):
 
 class AmailAlreadyArchived(AmailError):
     """The message is in archive/ already (exit code 1). `info` says when, with which status, and who
-    archived it (`archived_by`, or the monitor's `closed_by`; None where neither was recorded)."""
+    archived it (`archived_by`, or the monitor's `closed_by`; None where neither was recorded). `again`
+    names the refused operation in the message."""
 
-    def __init__(self, info: Dict[str, Any]) -> None:
+    def __init__(self, info: Dict[str, Any], again: str = "archive it") -> None:
         by = f", by {info['archived_by']}" if info.get("archived_by") else ""
         super().__init__(
             f"Message {info.get('id')} is already archived (status={info.get('status') or 'archived'}{by}); "
-            "refusing to archive it again."
+            f"refusing to {again} again."
         )
         self.info = info
 
@@ -1260,7 +1275,7 @@ def generate_message_id(dt: datetime.datetime) -> str:
 
 
 def generate_thread_id() -> str:
-    return f"thr_{secrets.token_hex(3)}"
+    return f"thr_{secrets.token_hex(4)}"
 
 
 def yaml_format_scalar(value: Any) -> str:
@@ -1293,7 +1308,7 @@ def yaml_parse_scalar(raw: str) -> Any:
             return text[1:-1]
     if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
         return text[1:-1].replace("''", "'")
-    if re.fullmatch(r"-?\d+", text):
+    if re.fullmatch(r"-?[0-9]+", text):
         return int(text)
     return text
 
@@ -1360,6 +1375,31 @@ def parse_message_file(path: Path) -> Tuple[Dict[str, Any], str]:
     except OSError as exc:
         raise AmailError(f"Failed to read {path}: {exc}") from exc
     return parse_message_text(content)
+
+
+def message_protocol(meta: Dict[str, Any]) -> int:
+    """The bus protocol a message declares: its `protocol` header, or 1 when it has none. The value
+    is a bare whole number from 1; anything else is malformed."""
+    if "protocol" not in meta:
+        return 1
+    raw = meta["protocol"]
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise AmailError(
+            f"The message's 'protocol' header is {raw!r}; a bus protocol version is a bare whole number from 1."
+        )
+    return raw
+
+
+def check_message_protocol(meta: Dict[str, Any]) -> int:
+    """Refuse a message whose bus protocol this bus does not speak, naming both versions."""
+    version = message_protocol(meta)
+    if version not in SUPPORTED_BUS_PROTOCOLS:
+        raise AmailProtocolError(
+            f"Message {str(meta.get('id') or '').strip()!r} is bus protocol {version}; this bus speaks protocol "
+            f"{BUS_PROTOCOL} (a-mail {VERSION}). Upgrade a-mail on this node to receive it; a retry before then "
+            "is refused the same way."
+        )
+    return version
 
 
 def wrap_untrusted_body(body: str) -> str:
@@ -2804,6 +2844,7 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
         body = f"{body_trimmed}\n\n{coda_block}" if body_trimmed else coda_block
 
     frontmatter: Dict[str, Any] = {
+        "protocol": BUS_PROTOCOL,
         "id": msg_id,
         "thread_id": thread_id,
         "thread_name": thread_name,
@@ -5268,8 +5309,15 @@ def cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
+def require_rejection_reason(reason: Any, name: str) -> None:
+    """A rejection tells the sender why; an empty or blank reason tells it nothing."""
+    if not str(reason or "").strip():
+        raise AmailUsageError(f"A rejection needs a reason; {name} is empty.")
+
+
 def cmd_reject(args: argparse.Namespace) -> int:
     """Reject a message and archive it with a reason in one step."""
+    require_rejection_reason(args.reason, "--reason")
     home = get_amail_home(args.home)
     result = _move_core(
         home, args.target, "archive", status="rejected", reason=args.reason, archived_by=_self_address(home)
@@ -5357,7 +5405,10 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
 # Inbound headers that route or identify a message. A transport that checks the first copy while
 # the parser keeps the last would let a message claim one sender and be stored as another.
-INBOUND_SINGLE_KEYS = ("id", "from", "to", "reply_to", "ticket", "spend_code", "attachments")
+# A bus protocol version as written: ASCII digits, no sign, no leading zero.
+PROTOCOL_VALUE_RE = re.compile(r"[1-9][0-9]*\Z", re.ASCII)
+
+INBOUND_SINGLE_KEYS = ("protocol", "id", "from", "to", "reply_to", "ticket", "spend_code", "attachments")
 
 # Characters that some line splitters treat as line ends (str.splitlines among them). The parser
 # splits on '\n' only, but a transport reading the same text another way would see extra headers.
@@ -5377,8 +5428,9 @@ INBOUND_FRONTMATTER_FORBIDDEN = {
 def check_inbound_frontmatter(raw_content: str) -> None:
     """Refuse inbound frontmatter that two parsers could read differently.
 
-    Each of INBOUND_SINGLE_KEYS appears at most once and starts its line exactly (`from:`, never
-    ` from:` or `from :`), and no header line holds a character another splitter treats as a line end.
+    Every key appears at most once, since parsers disagree on which copy wins; each of
+    INBOUND_SINGLE_KEYS also starts its line exactly (`from:`, never ` from:` or `from :`); and no
+    header line holds a character another splitter treats as a line end.
     """
     text = raw_content[1:] if raw_content.startswith("\ufeff") else raw_content
     lines = text.replace("\r\n", "\n").split("\n")
@@ -5391,14 +5443,17 @@ def check_inbound_frontmatter(raw_content: str) -> None:
         for ch, name in INBOUND_FRONTMATTER_FORBIDDEN.items():
             if ch in line:
                 raise AmailError(f"Inbound frontmatter holds a {name}; header lines end only at '\\n'.")
-        if ":" not in line:
+        if ":" not in line or line.strip().startswith("#"):
             continue
         raw_key = line.split(":", 1)[0]
         key = raw_key.strip()
-        if key not in INBOUND_SINGLE_KEYS:
-            continue
-        if raw_key != key:
+        if key in INBOUND_SINGLE_KEYS and raw_key != key:
             raise AmailError(f"Inbound frontmatter key {key!r} has text around it: {raw_key!r}.")
+        if key == "protocol" and not PROTOCOL_VALUE_RE.match(line.split(":", 1)[1].strip()):
+            raise AmailError(
+                f"The message's 'protocol' header is {line.split(':', 1)[1].strip()!r}; a bus protocol version is a "
+                "bare whole number from 1, in ASCII digits without leading zeros."
+            )
         seen[key] = seen.get(key, 0) + 1
         if seen[key] > 1:
             raise AmailError(f"Inbound frontmatter key {key!r} appears more than once.")
@@ -5432,6 +5487,8 @@ def check_inbound_message(
         )
     check_inbound_frontmatter(raw_content)
     meta, _ = parse_message_text(raw_content)
+    # First, so mail from a newer bus is refused for its version rather than for a field it reads differently.
+    check_message_protocol(meta)
     if via is None and str(meta.get("ticket") or "").strip():
         raise AmailError(
             "receive --local refuses a 'ticket' header: a ticket is spent only by `amail send --ticket`, "
@@ -7103,7 +7160,11 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
     lines = _lines_with_endings(text)
     if not lines or lines[0].strip() != "---":
         raise AmailError(f"The {label} message must start with a '---' frontmatter block.")
+    # The same shape and protocol checks delivery makes, first, so a newer bus's message is refused for its
+    # version rather than for a field it writes differently.
+    check_inbound_frontmatter(text)
     meta, _ = parse_message_text(text)
+    check_message_protocol(meta)
 
     def field(name: str) -> str:
         value = meta.get(name)
@@ -7150,14 +7211,27 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
 
     newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
     added: List[str] = []
-    if not field("created_at"):
-        added.append(f"created_at: {yaml_format_scalar(format_iso_timestamp(now_local()))}{newline}")
-    if not field("thread_id"):
-        added.append(f"thread_id: {generate_thread_id()}{newline}")
-    if not field("thread_name"):
-        added.append(f"thread_name: {derive_thread_name(field('subject'))}{newline}")
+    if "protocol" not in meta:
+        # A relay's message is filed by this bus, so it carries this bus's protocol; one that states its own
+        # is checked on delivery like any other.
+        added.append(f"protocol: {BUS_PROTOCOL}{newline}")
+    filled: List[str] = []
+    for name, value in (
+        ("created_at", format_iso_timestamp(now_local())),
+        ("thread_id", generate_thread_id()),
+        ("thread_name", derive_thread_name(field("subject"))),
+    ):
+        if not field(name):
+            added.append(f"{name}: {yaml_format_scalar(value)}{newline}")
+            filled.append(name)
+    # A field written empty is replaced, not repeated: every key appears once.
+    rest = lines[1:]
+    for idx, line in enumerate(rest):
+        if line.strip() == "---":
+            rest = [ln for ln in rest[:idx] if ln.split(":", 1)[0].strip() not in filled or ":" not in ln] + rest[idx:]
+            break
     opening = lines[0] if lines[0].endswith("\n") else lines[0] + newline
-    assembled = "".join([opening, *added, *lines[1:]])
+    assembled = "".join([opening, *added, *rest])
     return assembled.encode("utf-8"), msg_id
 
 
@@ -7737,7 +7811,7 @@ def parse_transport_names(raw: str, field: str) -> List[str]:
     try:
         value = json.loads(raw)
     except ValueError as exc:
-        raise AmailError(f'{field} takes a JSON array of transport names, such as \'["izakaya", "ssh"]\'.') from exc
+        raise AmailError(f'{field} takes a JSON array of transport names, such as \'["gateway", "ssh"]\'.') from exc
     if not isinstance(value, list) or len(value) > 16:
         raise AmailError(f"{field} takes a JSON array of at most 16 transport names.")
     names = [validate_transport_name(v, field=field) for v in value]
@@ -7841,7 +7915,12 @@ def transport_take_core(
             del history[:-TRANSPORT_HISTORY_MAX]
         if granted:
             atomic_write_text(path, json.dumps(table, indent=2) + "\n")
-    result: Dict[str, Any] = {"granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts)}
+    # The bus protocol rides on the handshake, so a transport learns before it carries anything which
+    # message versions this bus writes and accepts.
+    result: Dict[str, Any] = {
+        "granted": granted, "name": name, "order": order, "holder": _holder_view(holder, now_ts),
+        "protocol": BUS_PROTOCOL, "protocols": list(SUPPORTED_BUS_PROTOCOLS),
+    }
     if granted:
         result["token"] = holder["token"]
         result["epoch"] = holder["epoch"]
@@ -7876,6 +7955,8 @@ def transport_status_core(home: Path) -> Dict[str, Any]:
         "order": transport_order(cfg),
         "ticket_lookup": {"source": source, "argv": argv},
         "history": list(table.get("history") or [])[-5:],
+        "protocol": BUS_PROTOCOL,
+        "protocols": list(SUPPORTED_BUS_PROTOCOLS),
     }
 
 
@@ -9350,10 +9431,11 @@ def _move_core(
 
     The rename out of the source folder is the move: when another session moved the message
     first, the rename fails and nothing is overwritten. A move into archive/ that rewrites the
-    message publishes the rewritten file in one rename (_publish_moved_message). With
-    require_inbox (claim and invoke), a message no longer in inbox/ is refused, so two takers never
-    both run it. AmailAlreadyArchived reports a message that is in archive/ already, before the
-    move when refuse_archived is set, and whenever another session archived it during this one."""
+    message publishes the rewritten file in one rename (_publish_moved_message). Only an inbox
+    message moves to processing; with require_inbox (claim and invoke) the refusal says another
+    session took it. The archive is final: AmailAlreadyArchived reports a message that is in
+    archive/ already, before the move or when another session archived it during this one.
+    refuse_archived is accepted for callers that name the rule; it is always in force."""
     target_state = destination.strip().lower()
     if target_state not in ("processing", "archive"):
         raise AmailError(
@@ -9372,10 +9454,15 @@ def _move_core(
     source_state, source_path, meta, body = find_message(home, identifier)
 
     if target_state == "processing":
-        if require_inbox and not source_state.startswith("inbox"):
+        if not source_state.startswith("inbox"):
+            if require_inbox:
+                raise AmailError(
+                    f"Message {meta.get('id') or identifier} was already claimed or moved by another session "
+                    f"(now in {source_state})."
+                )
             raise AmailError(
-                f"Message {meta.get('id') or identifier} was already claimed or moved by another session "
-                f"(now in {source_state})."
+                f"Message {meta.get('id') or identifier} is in {source_state}; only an unread inbox message "
+                "moves to processing."
             )
         dest_dir = home / "processing"
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -9408,7 +9495,7 @@ def _move_core(
             )
     else:
         msg_id = str(meta.get("id") or source_path.stem)
-        if refuse_archived and source_state.startswith("archive"):
+        if source_state.startswith("archive"):
             raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path))
         created_dt = parse_created_at(meta, source_path)
         ym = created_dt.strftime("%Y-%m")
@@ -9441,8 +9528,7 @@ def _move_core(
                     meta["undeliverable_reason"] = close_note
                 else:
                     meta["close_note"] = close_note
-        # Moving an archived message within archive/ without a new status keeps who archived it.
-        stamp = bool(who) and (bool(resolved_status) or not source_state.startswith("archive"))
+        stamp = bool(who)
         if stamp:
             meta["archived_by"] = who
         rewrite = bool(resolved_status or had_code or stamp)
@@ -9540,10 +9626,7 @@ def _close_core(
     source_state, source_path, meta, _ = find_message(home, target)
     msg_id = str(meta.get("id") or source_path.stem)
     if source_state.startswith("archive"):
-        existing_status = str(meta.get("status") or "archived")
-        raise AmailError(
-            f"Message {msg_id} is already archived (status={existing_status}); refusing to close again."
-        )
+        raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path), again="close it")
 
     result = _move_core(
         home,
@@ -9633,10 +9716,7 @@ def _retract_core(
             f"Cannot retract {msg_id}: message is already in processing (claimed by receiver)."
         )
     if source_state.startswith("archive"):
-        existing_status = str(meta.get("status") or "archived")
-        raise AmailError(
-            f"Cannot retract {msg_id}: message is already archived (status={existing_status})."
-        )
+        raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path), again="retract it")
     if not (source_state.startswith("inbox") or source_state.startswith("outbox")):
         raise AmailError(f"Cannot retract {msg_id} from state {source_state!r}.")
 
@@ -9672,6 +9752,8 @@ def _retract_core(
     dest_dir = home / "archive" / ym
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / source_path.name
+    # An unsent request's spend code is unspent, and every session here can read the archive.
+    meta.pop("spend_code", None)
     meta["status"] = "retracted"
     meta["archived_at"] = format_iso_timestamp(now_local())
     if force and not actor_addr:
@@ -12105,6 +12187,8 @@ def cmd_endorse(args: argparse.Namespace) -> int:
                 print(f"Revoked {view['id']} ({tickets_label(view)} for {view['spender']}).")
         return 0
     if args.extend:
+        if args.minter:
+            raise AmailError("Only this session extends its own endorsements; --minter only filters --list and --revoke-all.")
         if not args.expires:
             raise AmailError("--extend needs --expires: the new expiry, counted from now.")
         caller = detect_session_identity(home).get("address")
@@ -12744,7 +12828,7 @@ def _config_value_str(type_name: str, value: Any) -> str:
 
 def parse_argv_config(raw: str, field: str) -> List[str]:
     """A command as a JSON array of strings: run without a shell, so no string is ever split or expanded."""
-    example = '\'["node", "/path/to/izakaya.mjs", "mail", "tickets"]\''
+    example = '\'["node", "/path/to/gateway.mjs", "mail", "tickets"]\''
     try:
         value = json.loads(raw)
     except ValueError as exc:
@@ -13559,7 +13643,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
         cwd=args.cwd,
     )
     if args.json:
-        print(json.dumps(info, indent=2))
+        print(json.dumps(dict(info, protocol=BUS_PROTOCOL, protocols=list(SUPPORTED_BUS_PROTOCOLS)), indent=2))
         return 0
     if not info.get("address"):
         raise AmailError(
@@ -15758,7 +15842,7 @@ def build_parser() -> argparse.ArgumentParser:
         "take",
         help="Take or renew the lease (exit 10 when another transport keeps it). Safe to repeat: a refused take changes nothing.",
     )
-    p_tclaim.add_argument("--name", required=True, help="The transport's name (e.g. izakaya, ssh).")
+    p_tclaim.add_argument("--name", required=True, help="The transport's name (e.g. gateway, ssh).")
     p_tclaim.add_argument("--lookup", help="The transport's ticket lookup command, as a JSON argument array.")
     p_tclaim.add_argument("--ttl", type=int, help=f"Seconds the lease lasts without renewal ({TRANSPORT_LEASE_MIN_TTL}-{TRANSPORT_LEASE_MAX_TTL}, default {TRANSPORT_LEASE_DEFAULT_TTL}); renew every third of it.")
     p_tclaim.add_argument("--json", action="store_true", help="Output JSON.")

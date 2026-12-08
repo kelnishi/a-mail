@@ -132,7 +132,7 @@ class TestAmailCLI(unittest.TestCase):
         )
         sent = json.loads(proc.stdout)
         self.assertRegex(sent["id"], r"^amail_\d{8}_\d{6}_[0-9a-f]{8}$")
-        self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertRegex(sent["thread_id"], r"^thr_[0-9a-f]{8}$")
         self.assertIsNone(sent["in_reply_to"])
         self.assertEqual(sent["from"], "antigravity")
         self.assertEqual(sent["to"], "claude")
@@ -1739,6 +1739,9 @@ class TestAmailCLI(unittest.TestCase):
         self.assertIn("give a later --expires", earlier.stderr)
         too_far = self._as(minter, "expect", "--extend", eid, "--expires", "8d", expect_ok=False)
         self.assertIn("at most 7 days", too_far.stderr)
+        named = self._as(minter, "expect", "--extend", eid, "--expires", "4h", "--minter", "cli.codex/x", expect_ok=False)
+        self.assertEqual(named.returncode, 1)
+        self.assertIn("--minter only filters", named.stderr)
         ext = json.loads(self._as(minter, "expect", "--extend", eid, "--expires", "4h", "--json").stdout)
         self.assertGreater(ext["expires_at"], view["expires_at"])
         self._edit_endorsement(eid, warn_ts=time.time() - 1)
@@ -1950,6 +1953,11 @@ print(json.dumps(answer))
         self.assertNotIn("spend_code", Path(archived["path"]).read_text(encoding="utf-8"))
         forwarded = json.loads(as_box("move", good["id"], "archive", "--json").stdout)
         self.assertNotIn("spend_code", Path(forwarded["path"]).read_text(encoding="utf-8"))
+        unsent = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
+                                   "--spend-code", code, "--subject", "Unsent", "--body", "b", "--json").stdout)
+        self.assertIn("spend_code", Path(unsent["path"]).read_text(encoding="utf-8"))
+        retracted = json.loads(as_box("retract", unsent["id"], "--force", "--json").stdout)
+        self.assertNotIn("spend_code", Path(retracted["path"]).read_text(encoding="utf-8"))
         # A code written twice is refused at delivery, as a doubled ticket is.
         doubled = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", coded["id"],
                                     "--spend-code", code, "--subject", "Doubled", "--body", "b", "--json").stdout)
@@ -2212,6 +2220,192 @@ print(json.dumps(answer))
         )
         delivered = sorted(p.name for p in (self.home / "inbox" / "claude").glob("*.md"))
         self.assertEqual(len(delivered), 1, delivered)
+
+    def test_bus_protocol_is_written_and_a_newer_one_is_refused(self) -> None:
+        """Every message a-mail writes says protocol 1; mail without the header is protocol 1; a bus refuses
+        a newer protocol on every path that takes mail from another bus, naming both versions."""
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        def header_lines(path: str) -> list:
+            text = Path(path).read_text(encoding="utf-8")
+            return text.split("---\n", 2)[1].splitlines()
+
+        sent = json.loads(self.run_amail(
+            "send", "--from", "codex", "--to", "claude", "--subject", "Hi", "--body", "x", "--json").stdout)
+        self.assertEqual(header_lines(sent["path"])[0], "protocol: 1")
+        replied = json.loads(self.run_amail(
+            "reply", sent["id"], "--from", "claude", "--body", "ok", "--json").stdout)["reply"]
+        self.assertIn("protocol: 1", header_lines(replied["path"]))
+
+        def mail(msg_id: str, protocol_line: str = "") -> str:
+            return (
+                f"---\n{protocol_line}id: \"{msg_id}\"\nfrom: \"codex@laptop\"\nto: \"claude@gpu-box\"\n"
+                "subject: \"Versioned\"\ncreated_at: \"2026-12-07T10:00:00-08:00\"\n---\n\nBody.\n"
+            )
+
+        def receive(text: str) -> subprocess.CompletedProcess:
+            return self.run_amail(
+                "receive", "--file", "-", "--via", "gateway:laptop", "--expected-from-node", "laptop", "--json",
+                stdin_text=text, expect_ok=False,
+            )
+
+        # No header is protocol 1, and is stored as sent; so is an explicit 1.
+        self.assertEqual(receive(mail("amail_p1")).returncode, 0)
+        ok = receive(mail("amail_p2", "protocol: 1\n"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(header_lines(json.loads(ok.stdout)["path"])[0], "protocol: 1")
+
+        # A newer protocol is refused with exit 1, naming both versions, and nothing is written.
+        before = sorted((self.home / "inbox" / "claude").glob("*.md"))
+        newer = receive(mail("amail_p3", "protocol: 2\n"))
+        self.assertEqual(newer.returncode, 1, newer.stderr)
+        self.assertIn("bus protocol 2", newer.stderr)
+        self.assertIn("speaks protocol 1", newer.stderr)
+        self.assertEqual(newer.stdout, "")
+        # A malformed value, and a header written twice, are refused too.
+        for bad in ('protocol: "1"\n', "protocol: 0\n", "protocol: one\n", "protocol: true\n",
+                    "protocol: 1\nprotocol: 2\n", "protocol: null\n", "protocol: ~\n", "protocol:\n",
+                    "protocol: \u0661\n", "protocol: 01\n"):
+            res = receive(mail("amail_p4", bad))
+            self.assertEqual(res.returncode, 1, f"{bad!r}: {res.stderr}")
+        self.assertEqual(sorted((self.home / "inbox" / "claude").glob("*.md")), before)
+        origins = json.loads((self.home / "state" / "origins.json").read_text(encoding="utf-8"))
+        self.assertNotIn("amail_p3", origins)
+
+        # `stage open` makes receive's checks, so a carry of newer mail ends before any file moves.
+        staged = self.run_amail(
+            "stage", "open", "--id", "amail_p5", "--via", "gateway:laptop", "--expected-from-node", "laptop",
+            "--json", stdin_text=mail("amail_p5", "protocol: 2\n"), expect_ok=False,
+        )
+        self.assertEqual(staged.returncode, 1, staged.stderr)
+        self.assertIn("bus protocol 2", staged.stderr)
+        odd = "---\nprotocol: 2\nid: \"amail_p6\"\nfrom: \"codex+v2@laptop\"\nto: \"claude#v2@gpu-box\"\n---\n\nB.\n"
+        res = receive(odd)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("bus protocol 2", res.stderr)
+
+        # A relay's message is filed with this bus's protocol when it states none, and refused when newer.
+        self.add_user_relay("partner", {"name": "partner", "nodes": ["partner"], "direction": "inbound"})
+        relay_mail = "---\n{p}id: rel-{n}\nfrom: codex@partner\nto: claude\nsubject: Hi\n---\nHello.\n"
+        posted = json.loads(self.run_amail(
+            "post", "--via", "partner", "--file", "-", "--json", stdin_text=relay_mail.format(p="", n=1)).stdout)
+        self.assertEqual(header_lines(posted["path"])[0], "protocol: 1")
+        res = self.run_amail("post", "--via", "partner", "--file", "-",
+                             stdin_text=relay_mail.format(p="protocol: 2\n", n=2), expect_ok=False)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("speaks protocol 1", res.stderr)
+        # Checked before the relay's id, to and from, which a newer bus may write differently.
+        newer_relay = "---\nprotocol: 2\nid: rel/3\nfrom: codex+v2@partner\nto: claude#v2\n---\nHello.\n"
+        res = self.run_amail("post", "--via", "partner", "--file", "-", stdin_text=newer_relay, expect_ok=False)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("bus protocol 2", res.stderr)
+        res = self.run_amail("post", "--via", "partner", "--file", "-",
+                             stdin_text=relay_mail.format(p="protocol: null\n", n=4), expect_ok=False)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        # Threading fields a relay leaves empty are filled in place, so no key appears twice.
+        blank = "---\nid: rel-5\nfrom: codex@partner\nto: claude\nsubject: Blank\nthread_id:\nthread_name: \"\"\n---\nHi.\n"
+        filed = json.loads(self.run_amail("post", "--via", "partner", "--file", "-", "--json",
+                                          stdin_text=blank).stdout)
+        keys = [ln.split(":", 1)[0] for ln in header_lines(filed["path"])]
+        self.assertEqual(len(keys), len(set(keys)), keys)
+        self.assertEqual(json.loads(self.run_amail("read", "--all", "rel-5", "--json").stdout)["frontmatter"]["thread_name"],
+                         "blank")
+        # A relay message that repeats a key is refused before it is filed.
+        twice = "---\nid: rel-6\nfrom: codex@partner\nto: claude\nsubject: A\nsubject: B\n---\nHi.\n"
+        res = self.run_amail("post", "--via", "partner", "--file", "-", stdin_text=twice, expect_ok=False)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("'subject' appears more than once", res.stderr)
+
+        # The lease handshake, its status and whoami report the protocol the bus speaks.
+        take = json.loads(self.run_amail("transport", "take", "--name", "alpha", "--json").stdout)
+        self.assertEqual((take["protocol"], take["protocols"]), (1, [1]))
+        status = json.loads(self.run_amail("transport", "status", "--json").stdout)
+        self.assertEqual((status["protocol"], status["protocols"]), (1, [1]))
+        refused = self.run_amail("transport", "take", "--name", "beta", "--json", expect_ok=False)
+        self.assertEqual(refused.returncode, 10)
+        self.assertEqual(json.loads(refused.stdout)["protocol"], 1)
+        self.env["AMAIL_AGENT"] = "cli.claude/a-mail"
+        who = json.loads(self.run_amail("whoami", "--json").stdout)
+        self.assertEqual((who["protocol"], who["protocols"]), (1, [1]))
+
+    def test_archive_is_final_and_only_inbox_mail_is_picked_up(self) -> None:
+        """reject and a plain move refuse archived mail, as close does; a move to processing takes an
+        unread inbox message only; receive refuses any frontmatter key written twice."""
+        self.run_amail("init")
+        self.run_amail("node", "set", "gpu-box")
+
+        def send(subject: str, to: str = "claude") -> dict:
+            return json.loads(self.run_amail(
+                "send", "--from", "codex", "--to", to, "--subject", subject, "--body", "x", "--json").stdout)
+
+        done = send("Done")
+        # A named closer, so the archived copy records who closed it wherever the suite runs: a
+        # runner outside any harness resolves no session address, and close then records nobody.
+        self._as("cli.claude/a-mail", "close", done["id"])
+        archived_path = next((self.home / "archive").rglob(f"*done*.md"))
+        before = archived_path.read_text(encoding="utf-8")
+        closed_again = self.run_amail("close", done["id"], expect_ok=False)
+        self.assertEqual(closed_again.returncode, 1)
+        self.assertIn(f"Message {done['id']} is already archived (status=completed, by cli.claude/a-mail)",
+                      closed_again.stderr)
+        self.assertIn("refusing to close it again", closed_again.stderr)
+        retracted_again = self.run_amail("retract", done["id"], "--force", expect_ok=False)
+        self.assertEqual(retracted_again.returncode, 1)
+        self.assertIn("is already archived (status=completed, by cli.claude/a-mail)", retracted_again.stderr)
+        for argv in (("reject", done["id"], "--reason", "late"),
+                     ("move", done["id"], "archive", "--status", "rejected", "--reason", "late"),
+                     ("move", done["id"], "archive")):
+            refused = self.run_amail(*argv, expect_ok=False)
+            self.assertEqual(refused.returncode, closed_again.returncode, (argv, refused.stderr))
+            self.assertIn(f"Message {done['id']} is already archived (status=completed", refused.stderr)
+            self.assertEqual(archived_path.read_text(encoding="utf-8"), before)
+        reopened = self.run_amail("move", done["id"], "processing", expect_ok=False)
+        self.assertEqual(reopened.returncode, 1)
+        self.assertIn("only an unread inbox message moves to processing", reopened.stderr)
+        self.assertEqual(archived_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(list((self.home / "processing").glob("*.md")), [])
+
+        # Mail for another node waits in the outbox; no session picks it up from there.
+        away = send("Away", to="claude@laptop")
+        held = self.run_amail("move", away["id"], "processing", expect_ok=False)
+        self.assertEqual(held.returncode, 1)
+        self.assertIn("only an unread inbox message moves to processing", held.stderr)
+        self.assertTrue(Path(away["path"]).exists())
+
+        # A rejection needs a reason; an empty or blank one is refused and the message stays put.
+        unread = send("Unread")
+        for blank in ("", "   "):
+            res = self.run_amail("reject", unread["id"], "--reason", blank, expect_ok=False)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("A rejection needs a reason", res.stderr)
+        self.assertTrue(Path(unread["path"]).exists())
+
+        # Inbox mail moves to processing once; a second move is refused.
+        fresh = send("Fresh")
+        self.run_amail("move", fresh["id"], "processing")
+        again = self.run_amail("move", fresh["id"], "processing", expect_ok=False)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("is in processing", again.stderr)
+
+        # Every frontmatter key appears once on receive, not only the routing keys.
+        def inbound(msg_id: str, extra: str) -> subprocess.CompletedProcess:
+            text = (f"---\nid: \"{msg_id}\"\nfrom: \"codex@laptop\"\nto: \"claude@gpu-box\"\n"
+                    f"subject: \"Twice\"\n{extra}created_at: \"2026-12-07T10:00:00-08:00\"\n---\n\nBody.\n")
+            return self.run_amail("receive", "--file", "-", "--via", "gateway:laptop", "--expected-from-node",
+                                  "laptop", "--json", stdin_text=text, expect_ok=False)
+
+        doubled = inbound("amail_twice", 'priority: "low"\npriority: "urgent"\n')
+        self.assertEqual(doubled.returncode, 1, doubled.stderr)
+        self.assertIn("'priority' appears more than once", doubled.stderr)
+        commented = inbound("amail_once", "# note: a\n# note: b\n")
+        self.assertEqual(commented.returncode, 0, commented.stderr)
+        staged_twice = self.run_amail(
+            "stage", "open", "--id", "amail_twice", "--via", "gateway:laptop", "--expected-from-node", "laptop",
+            "--json", stdin_text=(f"---\nid: \"amail_twice\"\nfrom: \"codex@laptop\"\nto: \"claude@gpu-box\"\n"
+                                  "rsvp: \"no\"\nrsvp: \"yes\"\n---\n\nB.\n"), expect_ok=False)
+        self.assertEqual(staged_twice.returncode, 1, staged_twice.stderr)
+        self.assertIn("'rsvp' appears more than once", staged_twice.stderr)
 
     def test_security_permissions_and_receive_hardening(self) -> None:
         self.run_amail("init")
@@ -2833,9 +3027,11 @@ print(json.dumps(answer))
         self.assertRegex(posted["id"], r"^gmail-[0-9a-f]{16}$")
         stored = Path(posted["path"]).read_bytes()
         # The adapter keeps the block (leading blanks and signature dropped), adds id and subject in the
-        # block's own line endings, then the attachment byte for byte; the core adds the threading fields.
+        # block's own line endings, then the attachment byte for byte; the core adds the bus protocol
+        # (first, in the block's line endings) and the threading fields.
         expected = (
             "---\r\n"
+            "protocol: 1\r\n"
             f"id: {posted['id']}\r\n"
             'subject: "Review the parser: now"\r\n'
             "from: chat.claude@cloud\r\n"
@@ -2849,7 +3045,7 @@ print(json.dumps(answer))
         read = json.loads(self.run_amail("read", "--all", posted["id"], "--json").stdout)
         self.assertEqual(read["frontmatter"]["subject"], "Review the parser: now")
         self.assertEqual(read["frontmatter"]["thread_name"], "review-the-parser-now")
-        self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{6}$")
+        self.assertRegex(read["frontmatter"]["thread_id"], r"^thr_[0-9a-f]{8}$")
         self.assertTrue(read["frontmatter"]["created_at"])
         self.assertTrue(read["body"].startswith("# Review"))
         # The thread name works as a handle.
@@ -3018,6 +3214,11 @@ print(json.dumps(answer))
             {"params": params, "body": body, "attachments": [{"name": "brief.md", "content_base64": ""}]}
         )
         self.assertTrue(message.endswith(b"---\n"))
+        # An empty `subject:` in the draft is replaced by the email subject's title, not repeated.
+        blank = adapter.build_message({"params": params, "body": body.replace("to: claude\n", "to: claude\nsubject:\n"),
+                                       "attachments": [{"name": "brief.md", "content_base64": ""}]})
+        head = blank.decode("utf-8").split("---\n")[1].splitlines()
+        self.assertEqual([ln for ln in head if ln.startswith("subject:")], ['subject: "Hi"'])
 
     def test_relay_modules(self) -> None:
         """Relays are modules: a manifest, an optional external adapter, and rules the core enforces."""
@@ -3088,8 +3289,8 @@ print(json.dumps(answer))
         )
         self.assertEqual(posted["via"], "partner")
         stored = Path(posted["path"]).read_bytes()
-        self.assertEqual(self.strip_thread_fields(stored), partner_mail.encode("utf-8"))
-        self.assertIn(b"thread_name: from-a-partner\n", stored)
+        self.assertEqual(self.strip_thread_fields(stored), partner_mail.replace("---\n", "---\nprotocol: 1\n", 1).encode("utf-8"))
+        self.assertIn(b"thread_name: \"from-a-partner\"\n", stored)
 
         # Mail to a node owned by an inbound-only relay is refused, and the name is reserved.
         res = self.run_amail(
@@ -4426,7 +4627,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.17.2")
+        self.assertEqual(ver_out, "amail 0.18.0")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)

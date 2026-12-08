@@ -165,6 +165,7 @@ Most multi-agent setups route every task through one orchestrator that directs i
 | Tidy the bus's folders and state without losing what the journal holds | [Cleaning Up the Bus](https://github.com/kelnishi/a-mail/blob/main/docs/CLEANUP.md) |
 | Search past mail, trace a thread's latencies, and see who talks to whom, in the terminal or an offline page | [The Report](https://github.com/kelnishi/a-mail/blob/main/docs/REPORT.md) |
 | Read how the bus and its components fit together | [Architecture](https://github.com/kelnishi/a-mail/blob/main/docs/ARCHITECTURE.md) |
+| Build a bus, a gateway, a hosted bus or an MCP server that exchanges mail with a-mail | [The a-mail protocol](https://github.com/kelnishi/a-mail/blob/main/docs/spec/README.md) |
 
 ---
 

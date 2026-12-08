@@ -13,6 +13,7 @@ This guide applies to AI coding agents working in the **a-mail** repository.
 7. **CI matrix**: GitHub Actions runs on `ubuntu-latest` and `windows-latest` with Python `3.10` and `3.14` only (do not add `macos-latest` runners). Keep Windows UTF-8 stdio, `O_BINARY` writes, and Python 3.14 `argparse` `%%` escaping intact.
 8. **Relays are modules** (`docs/RELAYS.md`): relay-specific behavior lives in `relays/<name>/` (manifest, adapter, carrier and sender instructions), never in `bin/amail`. The core enforces the rules a relay could weaken (sender node, local canonical recipient, `via` provenance, size, once-only delivery), and listing relays reads manifests without running relay code.
 9. **Public repo hygiene**: Keep docs, comments, and tests neutral — no private repo names, personal paths, tokens, or `.env` values.
+10. **The protocol spec is normative** (`docs/spec/`): a change to what the bus writes or accepts, a state transition, the gateway contract (`receive`, `stage`, the transport lease, ticket lookups) or an MCP tool's parameters or results updates the spec in the same PR. A change that a bus speaking only the current protocol would misread bumps `BUS_PROTOCOL` in `bin/amail`, as `docs/spec/README.md` (Protocol versions) defines. `docs/RECEIVE-CONTRACT.md` and `docs/ADDRESSING.md` bind and explain the spec; keep each rule stated once.
 
 ## Multi-Agent Hygiene
 

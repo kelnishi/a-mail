@@ -2,6 +2,8 @@
 
 How the bus is laid out and which component does what, for when you need to read or extend it.
 
+The rules these components implement, which another bus, gateway or MCP server follows to exchange mail with them, are specified in [docs/spec/](spec/README.md): the message and its states ([bus.md](spec/bus.md)), the gateway protocol ([gateway.md](spec/gateway.md)), the MCP tools ([mcp.md](spec/mcp.md)) and a bus on the internet ([hosted.md](spec/hosted.md)). The layout below is the reference binding ([local-bus.md](spec/local-bus.md)).
+
 ## The Bus
 
 Messages live as Markdown files with YAML frontmatter inside a shared local bus at `~/.a-mail/` (overrideable via `$AMAIL_HOME`):

@@ -2,6 +2,35 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.18.0] - 2026-12-07
+
+### Added
+
+- **The a-mail protocol specification**, `docs/spec/`: the normative rules a bus, a gateway or an MCP server follows to exchange mail with a-mail, for an implementer who will not read `bin/amail`. `bus.md` covers the message and every header, ids and threads, addressing, states and transitions, rsvp, `wait`, endorsements and tickets, origins, attachments, duplicates, concurrency and limits; `gateway.md` what crosses between buses, the receive guards, the error classes, the transport lease, ticket lookups and attachment staging; `mcp.md` each tool's parameters, results and errors, and what a hosted bus offers, omits or refuses; `hosted.md` the requirements on a bus reachable from the internet; `local-bus.md` describes the reference implementation's `~/.a-mail/` layout. Behaviour the reference has and the spec does not require is marked implementation-defined.
+- **Bus protocol 1**, a version for the message format and state rules, separate from the package version. Every message a-mail writes (`send`, `reply`, a subagent's reply, the monitor's mail, and a relay's message `post` files) carries `protocol: 1` as its first header. `amail transport take` and `transport status` report `protocol` (the version this bus writes) and `protocols` (the versions it accepts), and so do `whoami --json` and MCP `amail_whoami` (`protocol` and `protocols`).
+- **Per-session nodes and node aliases in the spec.** A hosted bus may give each session its own generated node (`claude/a-mail@cloud-08bdbfaaaa6c41e2`), and a session may give its node an alias (`@cloudy`) that the sender's bus resolves from a node table the transport stores; messages always name the real node. A bus that holds node tables advertises `node_tables: true`, and mail from a session's own node goes only to such buses (`docs/spec/bus.md` §4.7, `gateway.md` §13, `hosted.md` §9, MCP `amail_alias` and `amail_aliases`). The `amail` command line holds no node tables and advertises none.
+
+### Changed
+
+- **`receive`, `stage open` and `post` refuse a bus protocol they do not accept**, with exit `1` (MCP `amail_post`: `rejected:`) and a reason naming the message's version and this bus's, so a transport archives the message `undeliverable` and the sender's owner learns which node to upgrade. A message without the header is protocol 1 and is accepted as before. A `protocol` value that is not a bare whole number from 1, or a `protocol` header written twice, is refused as malformed. **Upgrade:** a peer that writes `protocol` with another value, or quotes it, is refused until it writes `protocol: 1`.
+- `docs/RECEIVE-CONTRACT.md` is the command line's binding of `docs/spec/gateway.md`, and `docs/ADDRESSING.md` explains `docs/spec/bus.md`'s addressing rules; each links to the spec for the rules it no longer restates (the message format's parsing rules, the address patterns, the origin label table, who holds the lease).
+- The hosted-relay design note (`docs/design/hosted-relay.md`) is retired: a hosted bus that peers through the gateway protocol and serves the standard MCP tools takes the place of a separate relay server. Its decisions that hold, on authentication, the local side's credential, retention, privacy and passive opt-in carrying, are requirements in `docs/spec/hosted.md`.
+
+### Fixed
+
+- **`retract` removes a `spend_code` from the archived copy**, as every other move into the archive does. A retracted request to another node kept its unspent code in the archive, which every session on the bus can read.
+- **The archive is final.** `reject` and `move <id> archive` (CLI and MCP) refuse a message already in the archive with exit `1` and `Message <id> is already archived (status=…)`, as `close` does, instead of rewriting its status and reason.
+- **`move <id> processing` takes only an unread inbox message.** It took mail from the outbox, which then never reached its node, and from the archive. Mail outside an inbox is refused with exit `1`.
+- **`receive`, `stage open` and `post` refuse any frontmatter key written twice**, not only the routing keys, since parsers disagree on which copy wins. Comment lines are not keys. **Upgrade:** a peer or relay adapter that repeats a header is refused until it writes each once.
+- **A `protocol` header is a bare whole number in ASCII digits without a leading zero.** `protocol: null`, `protocol: ~` and an empty `protocol:` were read as protocol 1, and `protocol: 01` or digits from another script as a number; each is refused as malformed. A message without the header is protocol 1.
+- **`post` checks a relay message's frontmatter and protocol first**, before its `id`, `to` and `from`, so a newer bus's message is refused for its version. Threading fields a relay writes empty (`thread_id:`, `thread_name: ""`, `created_at:`) are filled in place instead of added a second time, which the duplicate-key refusal would refuse; the ones `post` adds are quoted like every other string. The Gmail relay replaces an empty `subject:` line in a draft the same way.
+- **`close` and `retract` name who archived a message** when they refuse archived mail (`Message <id> is already archived (status=…, by …)`), as `reject` and `move` do.
+- **`amail expect --extend` and MCP `amail_endorse` extend refuse a stated minter**, as a mint does; only the session that minted an endorsement extends it.
+- **MCP reads an optional string argument given as `""` as omitted**, in every tool. `amail_send` with `request_id: ""` was refused, and a `tokens_*: ""` on `amail_send` or `amail_reply` counted as telemetry (refused with `no_coda`, or beside a body's own Coda); both now proceed as if the argument were absent.
+- **`reject` (CLI and MCP) refuses an empty or blank reason** with exit `2`, since the reason is what tells the sender why; it archived the message with no `rejection_reason`.
+- **MCP `amail_move`, `amail_close` and `amail_reject` list `cwd`** in their input schemas; each already read it to record `archived_by`.
+- **Thread ids carry 32 random bits** (`thr_<8 hex digits>`) instead of 24. Thread ids are opaque, and existing six-digit ids still match.
+
 ## [0.17.2] - 2026-12-07
 
 ### Added

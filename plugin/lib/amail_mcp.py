@@ -127,8 +127,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "amail_whoami",
         "description": (
             "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
-            "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo') and local "
-            "node name."
+            "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo'), local "
+            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols')."
         ),
         "inputSchema": {
             "type": "object",
@@ -568,7 +568,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "amail_move",
-        "description": "Move an a-mail message (by ID or thread_name) to 'processing' or 'archive'.",
+        "description": "Move an a-mail message (by ID or thread_name) to 'processing' (an unread inbox message only) or 'archive'. An archived message is final and is refused.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -589,6 +589,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "reason": {
                     "type": "string",
                     "description": "Optional rejection, undeliverable, or archival reason.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
                 },
             },
             "required": ["id", "destination"],
@@ -621,6 +625,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "note": {
                     "type": "string",
                     "description": "Optional brief completion note (or rejection reason) surfaced to any waiting sender.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
                 },
             },
             "required": ["target"],
@@ -662,7 +670,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "amail_reject",
-        "description": "Reject an a-mail (by ID or thread_name) and archive it with a reason in one call.",
+        "description": "Reject an a-mail (by ID or thread_name) and archive it with a reason in one call. An archived message is refused.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -673,6 +681,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "reason": {
                     "type": "string",
                     "description": "Brief rejection reason.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
                 },
             },
             "required": ["target", "reason"],
@@ -807,7 +819,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["mint", "list", "revoke", "extend"], "default": "list"},
                 "minter": {
                     "type": "string",
-                    "description": "With list or revoke_all: the minter to filter by (revoke_all defaults to this session). Refused with mint.",
+                    "description": "With list or revoke_all: the minter to filter by (revoke_all defaults to this session). Refused with mint and extend.",
                 },
                 "cwd": {"type": "string", "description": "Optional workspace path to auto-derive the project /<scope>."},
                 "for": {
@@ -1262,7 +1274,8 @@ def _attachment_paths(core: Any, val: Any) -> Optional[list]:
 
 
 def _str_or_none(val: Any) -> Optional[str]:
-    if val is None:
+    """An optional string argument; MCP clients fill an omitted one with "", so "" reads as omitted."""
+    if val is None or val == "":
         return None
     return str(val)
 
@@ -1300,8 +1313,9 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
         provider=_str_or_none(arguments.get("provider")),
         ui=_str_or_none(arguments.get("ui")),
     )
-    # The server's own version: a long-running server can be older than the installed CLI.
-    return dict(who, version=core.VERSION)
+    # The server's own version: a long-running server can be older than the installed CLI. The bus
+    # protocol is what a session (or a hosted bus's peer) checks before it relies on the message format.
+    return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL, protocols=list(core.SUPPORTED_BUS_PROTOCOLS))
 
 
 def amail_agents(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
@@ -1774,6 +1788,8 @@ def amail_endorse(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Ses
     core._check_read_only_session("endorse or revoke")
     minter = _str_or_none(arguments.get("minter"))
     if action == "extend":
+        if minter:
+            raise core.AmailError("Only this session extends its own endorsements; 'minter' only filters list and revoke_all.")
         for req in ("endorsement", "expires"):
             if arguments.get(req) in (None, ""):
                 raise core.AmailError(f"Missing required argument for extend: {req!r}.")
@@ -1977,6 +1993,7 @@ def amail_reject(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
     for req in ("target", "reason"):
         if arguments.get(req) is None:
             raise core.AmailError(f"Missing required argument: {req!r}.")
+    core.require_rejection_reason(arguments["reason"], "'reason'")
     return core._move_core(
         home,
         str(arguments["target"]),
