@@ -522,13 +522,14 @@ class AmailUsageError(AmailError):
 
 class AmailAlreadyArchived(AmailError):
     """The message is in archive/ already (exit code 1). `info` says when, with which status, and who
-    archived it (`archived_by`, or the monitor's `closed_by`; None where neither was recorded)."""
+    archived it (`archived_by`, or the monitor's `closed_by`; None where neither was recorded). `again`
+    names the refused operation in the message."""
 
-    def __init__(self, info: Dict[str, Any]) -> None:
+    def __init__(self, info: Dict[str, Any], again: str = "archive it") -> None:
         by = f", by {info['archived_by']}" if info.get("archived_by") else ""
         super().__init__(
             f"Message {info.get('id')} is already archived (status={info.get('status') or 'archived'}{by}); "
-            "refusing to archive it again."
+            f"refusing to {again} again."
         )
         self.info = info
 
@@ -1307,7 +1308,7 @@ def yaml_parse_scalar(raw: str) -> Any:
             return text[1:-1]
     if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
         return text[1:-1].replace("''", "'")
-    if re.fullmatch(r"-?\d+", text):
+    if re.fullmatch(r"-?[0-9]+", text):
         return int(text)
     return text
 
@@ -1379,10 +1380,10 @@ def parse_message_file(path: Path) -> Tuple[Dict[str, Any], str]:
 def message_protocol(meta: Dict[str, Any]) -> int:
     """The bus protocol a message declares: its `protocol` header, or 1 when it has none. The value
     is a bare whole number from 1; anything else is malformed."""
-    raw = meta.get("protocol")
-    if raw is None:
+    if "protocol" not in meta:
         return 1
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+    raw = meta["protocol"]
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         raise AmailError(
             f"The message's 'protocol' header is {raw!r}; a bus protocol version is a bare whole number from 1."
         )
@@ -5397,6 +5398,9 @@ def cmd_receive(args: argparse.Namespace) -> int:
 
 # Inbound headers that route or identify a message. A transport that checks the first copy while
 # the parser keeps the last would let a message claim one sender and be stored as another.
+# A bus protocol version as written: ASCII digits, no sign, no leading zero.
+PROTOCOL_VALUE_RE = re.compile(r"[1-9][0-9]*\Z", re.ASCII)
+
 INBOUND_SINGLE_KEYS = ("protocol", "id", "from", "to", "reply_to", "ticket", "spend_code", "attachments")
 
 # Characters that some line splitters treat as line ends (str.splitlines among them). The parser
@@ -5438,6 +5442,11 @@ def check_inbound_frontmatter(raw_content: str) -> None:
         key = raw_key.strip()
         if key in INBOUND_SINGLE_KEYS and raw_key != key:
             raise AmailError(f"Inbound frontmatter key {key!r} has text around it: {raw_key!r}.")
+        if key == "protocol" and not PROTOCOL_VALUE_RE.match(line.split(":", 1)[1].strip()):
+            raise AmailError(
+                f"The message's 'protocol' header is {line.split(':', 1)[1].strip()!r}; a bus protocol version is a "
+                "bare whole number from 1, in ASCII digits without leading zeros."
+            )
         seen[key] = seen.get(key, 0) + 1
         if seen[key] > 1:
             raise AmailError(f"Inbound frontmatter key {key!r} appears more than once.")
@@ -7144,7 +7153,11 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
     lines = _lines_with_endings(text)
     if not lines or lines[0].strip() != "---":
         raise AmailError(f"The {label} message must start with a '---' frontmatter block.")
+    # The same shape and protocol checks delivery makes, first, so a newer bus's message is refused for its
+    # version rather than for a field it writes differently.
+    check_inbound_frontmatter(text)
     meta, _ = parse_message_text(text)
+    check_message_protocol(meta)
 
     def field(name: str) -> str:
         value = meta.get(name)
@@ -7195,14 +7208,23 @@ def finalize_relay_message(raw: bytes, relay: Dict[str, Any], cfg: Dict[str, Any
         # A relay's message is filed by this bus, so it carries this bus's protocol; one that states its own
         # is checked on delivery like any other.
         added.append(f"protocol: {BUS_PROTOCOL}{newline}")
-    if not field("created_at"):
-        added.append(f"created_at: {yaml_format_scalar(format_iso_timestamp(now_local()))}{newline}")
-    if not field("thread_id"):
-        added.append(f"thread_id: {generate_thread_id()}{newline}")
-    if not field("thread_name"):
-        added.append(f"thread_name: {derive_thread_name(field('subject'))}{newline}")
+    filled: List[str] = []
+    for name, value in (
+        ("created_at", format_iso_timestamp(now_local())),
+        ("thread_id", generate_thread_id()),
+        ("thread_name", derive_thread_name(field("subject"))),
+    ):
+        if not field(name):
+            added.append(f"{name}: {yaml_format_scalar(value)}{newline}")
+            filled.append(name)
+    # A field written empty is replaced, not repeated: every key appears once.
+    rest = lines[1:]
+    for idx, line in enumerate(rest):
+        if line.strip() == "---":
+            rest = [ln for ln in rest[:idx] if ln.split(":", 1)[0].strip() not in filled or ":" not in ln] + rest[idx:]
+            break
     opening = lines[0] if lines[0].endswith("\n") else lines[0] + newline
-    assembled = "".join([opening, *added, *lines[1:]])
+    assembled = "".join([opening, *added, *rest])
     return assembled.encode("utf-8"), msg_id
 
 
@@ -9597,10 +9619,7 @@ def _close_core(
     source_state, source_path, meta, _ = find_message(home, target)
     msg_id = str(meta.get("id") or source_path.stem)
     if source_state.startswith("archive"):
-        existing_status = str(meta.get("status") or "archived")
-        raise AmailError(
-            f"Message {msg_id} is already archived (status={existing_status}); refusing to close again."
-        )
+        raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path), again="close it")
 
     result = _move_core(
         home,
@@ -9690,10 +9709,7 @@ def _retract_core(
             f"Cannot retract {msg_id}: message is already in processing (claimed by receiver)."
         )
     if source_state.startswith("archive"):
-        existing_status = str(meta.get("status") or "archived")
-        raise AmailError(
-            f"Cannot retract {msg_id}: message is already archived (status={existing_status})."
-        )
+        raise AmailAlreadyArchived(archived_info(msg_id, meta, source_path), again="retract it")
     if not (source_state.startswith("inbox") or source_state.startswith("outbox")):
         raise AmailError(f"Cannot retract {msg_id} from state {source_state!r}.")
 
@@ -12164,6 +12180,8 @@ def cmd_endorse(args: argparse.Namespace) -> int:
                 print(f"Revoked {view['id']} ({tickets_label(view)} for {view['spender']}).")
         return 0
     if args.extend:
+        if args.minter:
+            raise AmailError("Only this session extends its own endorsements; --minter only filters --list and --revoke-all.")
         if not args.expires:
             raise AmailError("--extend needs --expires: the new expiry, counted from now.")
         caller = detect_session_identity(home).get("address")
@@ -13618,7 +13636,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
         cwd=args.cwd,
     )
     if args.json:
-        print(json.dumps(dict(info, protocol=BUS_PROTOCOL), indent=2))
+        print(json.dumps(dict(info, protocol=BUS_PROTOCOL, protocols=list(SUPPORTED_BUS_PROTOCOLS)), indent=2))
         return 0
     if not info.get("address"):
         raise AmailError(

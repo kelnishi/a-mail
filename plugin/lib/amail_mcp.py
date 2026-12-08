@@ -590,6 +590,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional rejection, undeliverable, or archival reason.",
                 },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
+                },
             },
             "required": ["id", "destination"],
         },
@@ -621,6 +625,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "note": {
                     "type": "string",
                     "description": "Optional brief completion note (or rejection reason) surfaced to any waiting sender.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
                 },
             },
             "required": ["target"],
@@ -673,6 +681,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "reason": {
                     "type": "string",
                     "description": "Brief rejection reason.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional workspace path to derive project /<scope> when the MCP server is shared globally.",
                 },
             },
             "required": ["target", "reason"],
@@ -1262,7 +1274,8 @@ def _attachment_paths(core: Any, val: Any) -> Optional[list]:
 
 
 def _str_or_none(val: Any) -> Optional[str]:
-    if val is None:
+    """An optional string argument; MCP clients fill an omitted one with "", so "" reads as omitted."""
+    if val is None or val == "":
         return None
     return str(val)
 
@@ -1302,7 +1315,7 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
     )
     # The server's own version: a long-running server can be older than the installed CLI. The bus
     # protocol is what a session (or a hosted bus's peer) checks before it relies on the message format.
-    return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL)
+    return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL, protocols=list(core.SUPPORTED_BUS_PROTOCOLS))
 
 
 def amail_agents(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
@@ -1775,6 +1788,8 @@ def amail_endorse(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Ses
     core._check_read_only_session("endorse or revoke")
     minter = _str_or_none(arguments.get("minter"))
     if action == "extend":
+        if minter:
+            raise core.AmailError("Only this session extends its own endorsements; 'minter' only filters list and revoke_all.")
         for req in ("endorsement", "expires"):
             if arguments.get(req) in (None, ""):
                 raise core.AmailError(f"Missing required argument for extend: {req!r}.")

@@ -187,9 +187,11 @@ def build_message(request: Dict[str, Any]) -> bytes:
 
     newline = "\r\n" if block[0].endswith("\r\n") else "\n"
     added: List[str] = [f"id: {message_id(draft_message_id, subject, fields, attachment)}{newline}"]
+    inner = [without_address(line, to) for line in block[1:-1]]
     if not fields.get("subject", "").strip() and title:
         added.append(f"subject: {json.dumps(title, ensure_ascii=False)}{newline}")
-    inner = [without_address(line, to) for line in block[1:-1]]
+        # An empty `subject:` line is replaced, not repeated: a message writes each key once.
+        inner = [line for line in inner if line.split(":", 1)[0].strip() != "subject" or ":" not in line]
     closing = block[-1] if block[-1].endswith("\n") else block[-1] + newline
     text = "".join([block[0], *added, *inner, closing])
     return text.encode("utf-8") + attachment
