@@ -202,7 +202,7 @@ A message to a node the bus serves is local mail, delivered to the inbox at once
 A bus that gives each session its own node ([hosted.md §1](hosted.md#1-shape)) generates names nobody can remember (`cloud-08bdbfaaaa6c41e2`). A **node alias** is a second name for one node, one a person can type (`cloudy`), so a sender writes `claude/a-mail@cloudy` and the mail reaches that session.
 
 - **Grammar.** An alias follows the `node` pattern of [§4.1](#41-grammar) and is lowercased like every address.
-- **One namespace.** One name means one node across the owner's fleet. An alias MUST NOT equal another alias or any node name the owner uses: a local bus's node, a node a relay owns (such as `cloud`), a node a bus has a route to, `any`, or a node another bus serves. A bus that publishes aliases learns its peers' names from their stored tables ([gateway.md §13.3](gateway.md#133-storing-a-peers-table)) and refuses an alias that collides with one. A bus that stores a table whose names collide with names it knows resolves the name for neither side, as gateway.md §13.3 says.
+- **One namespace.** One name means one node across the owner's fleet. An alias MUST NOT equal another alias or any node name the owner uses: a local bus's node, a node a relay owns (such as `cloud`), a node a bus has a route to, `any`, or a node another bus serves. A bus that publishes aliases learns its peers' names from their stored tables ([gateway.md §13.3](gateway.md#133-storing-a-peers-table)) and refuses an alias that collides with one. A peer's name that collides with one of the bus's own names is ignored for that peer, and two peers' colliding names are ignored for both ([gateway.md §13.3](gateway.md#133-storing-a-peers-table)).
 - **Published by the bus that serves the node.** That bus decides which alias names which of its nodes ([hosted.md §9](hosted.md#9-node-aliases)) and publishes them in its node table ([gateway.md §13](gateway.md#13-node-tables)).
 - **Resolved by the sender's bus, when the address is used.** A bus that holds node tables replaces an alias with its node, from a fresh copy of the table ([gateway.md §13.4](gateway.md#134-freshness)), wherever a session gives an address:
 
@@ -508,6 +508,8 @@ A bus is read and written by many sessions and transports at once. A conforming 
 | Attachments of one message | 1 GiB and 10,000 files by default; each bus sets its own ([gateway.md §10.4](gateway.md#104-limits)) |
 | A relay's attached file | 65,536 bytes |
 | Endorsement | 1–100 tickets; expiry 1 minute to 7 days; words up to 2,000 characters |
+| Node table | 4,096 nodes, 4 aliases per node, 256 reserved names, 262,144 bytes ([gateway.md §13.2](gateway.md#132-the-table)) |
+| Node aliases of one per-session node | 4, counting names it released within their hold ([hosted.md §9](hosted.md#9-node-aliases)) |
 
 A message over the size limit is refused, never truncated.
 

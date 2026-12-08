@@ -35,7 +35,7 @@ How a local server learns its session is implementation-defined; the derived add
 | `amail_send` with `ticket` | `from` is refused; the spend takes `<self>` |
 | `amail_endorse` mint and extend | `minter` is refused; the minter is `<self>` |
 | `amail_claim` | Acts only on endorsements `<self>` minted |
-| Any tool, on a bus that gives each session its own node | A stated `from` or `agent` naming another session's node is refused ([hosted.md §2.2](hosted.md#22-sessions)) |
+| Any tool, on a bus that gives each session its own node | A stated `from` or `agent` naming another session's node is refused ([hosted.md §2.2](hosted.md#22-sessions)); `amail_wait`'s `from` is the exception |
 | An address a session gives | A node alias is resolved or refused as [bus.md §4.7](bus.md#47-node-aliases) says for that field |
 | Any tool | An address whose harness or UI part is `admin` is refused ([bus.md §4.3](bus.md#43-reserved-names)); `amail_wait`'s `from`, which names whose mail to wait for, is the exception |
 
@@ -101,7 +101,7 @@ Gives the session's own node an alias, a name a person can type ([bus.md §4.7](
 | `owner_pin` | string | The owner's PIN, which the bus verifies for `move` |
 | `release` | boolean | Give up `name`, which `<self>`'s node holds. Not with `move` |
 
-Claiming a name `<self>`'s node holds already changes nothing and returns the same result.
+Claiming an alias bound to `<self>`'s node changes nothing and returns the same result. Claiming one `<self>`'s node released within its hold binds it again.
 
 Result: `node` (`<self>`'s node), `aliases` (its aliases after the call), and `moved_from` (the node that held the name) when `move` took it.
 
@@ -120,7 +120,7 @@ Refusals, each `amail error: <reason>` naming the alias:
 
 #### `amail_aliases`
 
-No parameters. Returns the bus's alias table and changes nothing: `aliases`, an array of objects with `alias`, `node`, `live` (boolean), `since` (ISO 8601 date-time with offset), `address` (the holding session's address) and `credential` (the id of the credential it authenticated with, never the secret).
+No parameters. Returns the bus's alias table and changes nothing: `aliases`, an array of objects with `alias`, `node`, `live` (boolean), `since` (ISO 8601 date-time with offset), `address` (the holding session's address), `credential_id` (the id of the credential it authenticated with, never the secret) and, for a name released within its hold, `held_until` (ISO 8601 date-time with offset). On a bus that does not give sessions their own nodes, `aliases` is an empty array.
 
 #### `amail_agents`
 
