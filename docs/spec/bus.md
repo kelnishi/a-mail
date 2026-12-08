@@ -187,6 +187,7 @@ A session reads its harness's inbox and sees a message when the message's `to` m
 | no UI | Always |
 | scope given | It names the same scope, or no scope |
 | no scope | Always |
+| node, on a bus that serves several | It names the session's own node. Mail to another node the bus serves belongs to that node's session |
 
 Outside the inbox, a message is the session's own when its `to` or its `from` matches by the same rule, and an address on another node matches only an address that names that node. These rules keep one project's session from acting on another's mail. They are not isolation: on a local bus every session runs as the same user and can read every file ([POLICY.md](../POLICY.md#scope-separates-mail-not-people)). A hosted bus enforces isolation between owners separately ([hosted.md §3](hosted.md#3-isolation-between-owners)).
 
@@ -194,20 +195,30 @@ Outside the inbox, a message is the session's own when its `to` or its `from` ma
 
 A message to another node names that node in `to`. Its bus MUST then name the sender's node in `from` and in `reply_to` when they name none, so a reply finds its way back. A receiving bus refuses mail whose `to` does not name a node it serves ([gateway.md §4](gateway.md#4-the-receive-operation)), so mail between buses always names both ends.
 
-A message to an address on the bus's own node is local mail, delivered to the inbox at once.
+A message to a node the bus serves is local mail, delivered to the inbox at once; on a bus that serves several nodes, `from` and `reply_to` name the sender's node, so the recipient's reply returns to that session.
 
 ### 4.7 Node aliases
 
-A bus that gives each session its own node ([hosted.md §1](hosted.md#1-shape)) generates names nobody can remember (`cloud-08bdbfaaaa6`). A **node alias** is a second name for one node, one a person can type (`cloudy`), so a sender writes `claude/a-mail@cloudy` and the mail reaches that session.
+A bus that gives each session its own node ([hosted.md §1](hosted.md#1-shape)) generates names nobody can remember (`cloud-08bdbfaaaa6c41e2`). A **node alias** is a second name for one node, one a person can type (`cloudy`), so a sender writes `claude/a-mail@cloudy` and the mail reaches that session.
 
 - **Grammar.** An alias follows the `node` pattern of [§4.1](#41-grammar) and is lowercased like every address.
-- **One namespace.** An alias MUST NOT equal a node name the owner uses or another alias: not a local bus's node, not a node a relay owns (such as `cloud`), not `any`, not a node or alias another hosted bus serves. A bus that receives a node table ([gateway.md §13](gateway.md#13-node-tables)) whose alias collides with a name it already knows MUST NOT resolve that alias, and SHOULD tell its owner.
-- **Published by the bus that serves the node.** That bus decides which alias names which of its nodes ([hosted.md §9](hosted.md#9-node-aliases)) and publishes the table to its peers through the gateway handshake ([gateway.md §13](gateway.md#13-node-tables)).
-- **Resolved by the sender's bus, at send.** When a sender's `to` names an alias, the sender's bus replaces it with the node from its current copy of the table before it writes the message. The node goes into `to`, and the message is filed in that node's outbox.
-- **Never in a message.** `to`, `from` and `reply_to` always carry a node, never an alias, so a reply, a thread and the journal keep naming the same node after an alias moves. A receiving bus refuses mail whose `to` names an alias instead of a node it serves. A display MAY show the alias beside the node.
-- **An unknown name is refused.** When a bus holds node tables, a node part that is neither the bus's own node, nor a node or alias in one of its tables, nor a node its owner has configured a route to, MUST be refused at send, with a reason naming it. Spooling the mail would leave it in an outbox no transport serves. How an owner configures routes is implementation-defined.
+- **One namespace.** One name means one node across the owner's fleet. An alias MUST NOT equal another alias or any node name the owner uses: a local bus's node, a node a relay owns (such as `cloud`), a node a bus has a route to, `any`, or a node another bus serves. A bus that publishes aliases learns its peers' names from their stored tables ([gateway.md §13.3](gateway.md#133-storing-a-peers-table)) and refuses an alias that collides with one. A bus that stores a table whose names collide with names it knows resolves the name for neither side, as gateway.md §13.3 says.
+- **Published by the bus that serves the node.** That bus decides which alias names which of its nodes ([hosted.md §9](hosted.md#9-node-aliases)) and publishes them in its node table ([gateway.md §13](gateway.md#13-node-tables)).
+- **Resolved by the sender's bus, when the address is used.** A bus that holds node tables replaces an alias with its node, from a fresh copy of the table ([gateway.md §13.4](gateway.md#134-freshness)), wherever a session gives an address:
 
-A node alias changes nothing in the message format, so it needs no new protocol version ([README.md](README.md#protocol-versions)).
+| Where the address is given | Alias |
+| :--- | :--- |
+| `to` and `reply_to` on a send; `to` on a reply | Resolved before the message is written |
+| `from` on a send (a stated sender) | Refused: a sender's own node is never an alias |
+| A wait's `from`, a ticket lookup's node | Resolved when the call is made |
+| An endorsement's spender | Refused: an endorsement outlives the alias, and resolving it would pin whichever node held the alias at mint |
+| A reply's default recipient (the parent's `reply_to` or `from`) | Not applicable: it is a node already, and is sent verbatim |
+
+- **Never in a message.** `to`, `from` and `reply_to` always carry a node, never an alias, so a reply, a thread and the journal keep naming the same node after an alias moves. A receiving bus refuses mail whose `to` names an alias instead of a node it serves. A display MAY show the alias beside the node.
+- **An unknown name is refused.** When a bus holds node tables, a node part that is neither a node the bus serves, nor a node or alias in one of its stored tables, nor a node its owner has configured a route to, MUST be refused at send, with a reason naming it. Spooling the mail would leave it in an outbox no transport serves. How an owner configures routes is implementation-defined.
+
+Node aliases change nothing in the message format, so they need no new protocol version ([README.md](README.md#protocol-versions)).
+
 
 ## 5. States and transitions
 

@@ -75,7 +75,7 @@ A reader must never see a partial message or one without its status ([bus.md §1
 
 ## Node tables
 
-The reference holds no node tables ([gateway.md §13](gateway.md#13-node-tables)). It resolves no node aliases, and it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
+The reference holds no node tables and advertises no `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)). It resolves no node aliases; it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; and its receive accepts mail only from the expected sender node. So it can send mail to a session's own node on a hosted bus, but a hosted bus does not send it mail from one. [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
 
 ## Who may do what
 

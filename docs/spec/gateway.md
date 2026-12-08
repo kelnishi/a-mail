@@ -13,7 +13,7 @@ A bus never talks to another bus directly. Mail for another node waits in the se
 | Attachment staging | Receiving bus | Open, query, write and drop the files a message declares ([§10](#10-attachment-staging)) |
 | Transport lease | Sending bus | Decide which one transport drains the outbox and answers ticket lookups ([§7](#7-the-transport-lease)) |
 | Ticket lookup | Both | Ask another node which endorsements a session may spend ([§8](#8-ticket-lookups)) |
-| Node table | Both | Publish the nodes a bus serves and their aliases; keep a copy of each peer's ([§13](#13-node-tables)) |
+| Node table | Both | Publish the nodes a bus serves and their aliases; store a copy of each peer's ([§13](#13-node-tables)) |
 
 A transport authenticates the peer it talks to by whatever means its network provides. The protocol does not define that step; it defines what the transport then tells the receiving bus about it ([§5](#5-origin-labels)).
 
@@ -32,8 +32,8 @@ The message as carried:
 
 The sending bus holds mail for node `<node>` in that node's outbox until a transport reports what happened to it. Only the transport that holds the lease drains ([§7](#7-the-transport-lease)), so two transports never carry one message twice.
 
-1. **List.** The bus returns every message in the outbox, with: `id`, `target_node` (the destination node), the path or handle to read its bytes, `size` in bytes, `from`, `to`, `subject`, `created_at`, `state`, and, for a message with attachments, its `attachments` entries (for a folder, where its manifest is). A list with a token that is not the current holder's is refused with the lease error ([§6](#6-error-classes)).
-2. **Carry** each message to its node's receiving bus: stage its attachments first ([§10](#10-attachment-staging)), then call receive.
+1. **List.** The bus returns every message in the outbox, with: `id`, `target_node` (the destination node), the path or handle to read its bytes, `size` in bytes, `from`, `to`, `subject`, `created_at`, `state`, and, for a message with attachments, its `attachments` entries (for a folder, where its manifest is). A hosted bus adds `credential_id`, recorded when the message was sent ([hosted.md §2.3](hosted.md#23-peers)). A list with a token that is not the current holder's is refused with the lease error ([§6](#6-error-classes)).
+2. **Carry** each message to the bus that serves its `target_node`: a node the transport is configured to reach, or a node in a peer's node table, which names the bus that serves it ([§13](#13-node-tables)). Stage its attachments first ([§10](#10-attachment-staging)), then call receive.
 3. **Mark** the outcome on the sending bus:
 
 | Receive answered | The transport | The sending bus |
@@ -57,8 +57,9 @@ Receive files one message from another bus into the receiving bus's inbox. It ne
 | The message | Yes | The bytes as carried, at most 65,536 |
 | Origin | Exactly one of the two | A label ([§5](#5-origin-labels)) recorded as the message's origin |
 | Local delivery | | No origin: the message is delivered as if sent on this bus. Only for a caller on this machine; a transport MUST pass an origin |
-| Expected node | No | The node `to` must name. Default: the receiving bus's own node. A caller MAY waive the check explicitly |
-| Expected sender node | No | The node `from` must name. A transport that authenticated its peer MUST pass the peer's node |
+| Expected node | No | The node `to` must name, on a bus that serves one node. Default: the receiving bus's own node. A caller MAY waive the check explicitly |
+| Expected sender node | No | The node `from` must name. A transport that authenticated its peer MUST pass the peer's node, or, for mail from one of the peer's per-session nodes, that node after checking it against the peer's table ([§13.5](#135-mail-from-a-peers-per-session-node)) |
+| Sending bus | With a per-session sender node | The peer's `bus`, whose stored table must list the sender node ([§13](#13-node-tables)) |
 | Allow unregistered | No | Waives the registered-harness check |
 
 The origin is required because a transport that forgot it would deliver mail the bus treats as local, which a session may act on without its owner.
@@ -77,8 +78,8 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | 6 | `id` | Missing, empty, or holding `/`, `\` or `..` |
 | 7 | `to` | Missing or not an address |
 | 8 | `from` | Missing or not an address; or its harness or UI part is `admin` |
-| 9 | Node guard | `to` does not name the expected node, or names a node this bus does not serve (an alias is not a node) |
-| 10 | Sender node guard | `from` does not name the expected sender node, or one of the nodes in the sending bus's node table |
+| 9 | Node guard | On a bus that serves one node: `to` does not name the expected node. On a bus that serves several: `to` does not name a live node it serves. On either, `to` names no node or names an alias |
+| 10 | Sender node guard | `from` does not name the expected sender node; or, with a sending bus given, that bus's stored table lists the node neither live nor ended, or this bus holds no node tables |
 | 11 | Registered harness | `to`'s harness ([bus.md §4.2](bus.md#42-resolving-the-agent-part)) is not registered on this bus, unless waived |
 
 The protocol check comes before every field check, so mail from a newer bus is refused for its version rather than for a field the older bus reads differently.
@@ -102,7 +103,7 @@ The stored message is the bytes as carried, except that `spend_code` lines are r
 | `duplicate` | `true` when the bus already held it |
 | `state` | Where it is (`inbox/<harness>` for a new delivery) |
 | `agent` | The harness whose inbox holds it |
-| `node` | The receiving bus's node |
+| `node` | The node `to` names, which this bus serves |
 | `via` | The origin recorded |
 | `path` | Where it is stored (informative) |
 | `spend_code_bound` | Present when the message carried a code: whether it was bound |
@@ -133,7 +134,8 @@ Every refusal falls into one class, and the class tells the transport what to do
 | `attachments_missing` | receive, stage | Staging not opened, opened with other message bytes, a file missing or short, or a write offset past the bytes held | Carry what is missing ([§10](#10-attachment-staging)), then try again | `5` |
 | `attachments_invalid` | receive | A staged file fails its size or digest, or a manifest fails | Do not retry; the bus has dropped the staging. Archive `undeliverable` | `6` |
 | `staging_full` | stage | This sender's staging cap, or the bus's total, is reached | Retry later | `7` |
-| `lease` | list, mark, take | The token is not the current holder's, or another transport holds the lease | Stop draining; keep receiving; try to take the lease again later | `10` |
+| `lease` | list, mark, take, node_table, node_table_drop | The token is not the current holder's, or another transport holds the lease | Stop draining; keep receiving; try to take the lease again later | `10` |
+| `rejected` from `node_table` | node_table | A table whose `bus` is not the peer, a malformed or repeated name, or a table over its limits ([§13.3](#133-storing-a-peers-table)) | Do not store; tell the owner | `1` |
 
 A refusal's reason is one line of text a person can act on. A bus MUST NOT put the message body in it.
 
@@ -145,9 +147,9 @@ Two transports draining one outbox race to send and archive the same message, an
 
 | Operation | Input | Answer |
 | :--- | :--- | :--- |
-| **take** | Transport name (`^[a-z0-9][a-z0-9_-]{0,31}$`), TTL (15–1,800 seconds, default 90), optional ticket lookup command | Granted: `granted: true`, `name`, `token`, `epoch`, `renew_every`, `order`, `holder`, `protocol`, `protocols`, and `nodes` where [§13](#13-node-tables) requires it. Refused: the `lease` class, with `granted: false`, `name`, `order`, `holder`, `protocol`, `protocols`, `nodes` as above, and no token |
+| **take** | Transport name (`^[a-z0-9][a-z0-9_-]{0,31}$`), TTL (15–1,800 seconds, default 90), optional ticket lookup command | Granted: `granted: true`, `name`, `token`, `epoch`, `renew_every`, `order`, `holder`, `protocol`, `protocols`, and `node_tables` with `node_table` where the bus implements [§13](#13-node-tables). Refused: the `lease` class, with `granted: false`, `name`, `order`, `holder`, `protocol`, `protocols`, `node_tables` and `node_table` as above, and no token |
 | **release** | Token | `released: true`, `name`, `epoch`; or `released: false` and a reason when the token is not current (not an error) |
-| **status** | — | `holder`, `order`, `ticket_lookup` (`source`, `argv`), recent `history`, `protocol`, `protocols`, and `nodes` where [§13](#13-node-tables) requires it |
+| **status** | — | `holder`, `order`, `ticket_lookup` (`source`, `argv`), recent `history`, `protocol`, `protocols`, and `node_tables` with `node_table` where the bus implements [§13](#13-node-tables) |
 
 `holder` is `name`, `epoch`, `since`, `heartbeat_at`, `expires_at`, `ttl`, `lookup` and `fresh`, or null when no transport has held the lease. `protocol` is the bus protocol the bus writes and `protocols` the versions it accepts, so a transport learns both before it carries anything.
 
@@ -164,7 +166,7 @@ The owner's **order** is a list of transport names, highest first. Names absent 
 
 ### 7.3 Heartbeat and fencing
 
-A transport renews every `renew_every` seconds (a third of the TTL, at least 5). A list or mark with the current token also counts as a renewal. The TTL sets how long mail waits after a holder stops without releasing; correctness comes from fencing, not from the TTL.
+A transport renews every `renew_every` seconds (a third of the TTL, at least 5). A list, mark or node_table with the current token also counts as a renewal. The TTL sets how long mail waits after a holder stops without releasing; correctness comes from fencing, not from the TTL.
 
 A list or mark with a token that is not current is refused with the `lease` class and moves nothing, and its answer names the holder, its expiry and epoch. A transport that loses the lease in the middle of a carry therefore cannot archive what the new holder carries; at worst a message is carried twice and dropped by `id` at the receiver.
 
@@ -174,7 +176,7 @@ The token fences; it is not a secret, and the lease grants no permission. A bus 
 
 1. At start, take the lease with its name, TTL and lookup command.
 2. While it holds the lease, drain with the token and renew on a timer.
-3. On a `lease` refusal from take, list or mark: drop the token and stop draining. Keep receiving and answering other nodes' lookups. Try to take again at each renewal interval.
+3. On a `lease` refusal from take, list, mark or node_table: drop the token and stop draining. Keep receiving and answering other nodes' lookups. Try to take again at each renewal interval.
 4. When the owner turns it off, release. A restart need not release: the same name renews.
 
 ## 8. Ticket lookups
@@ -182,9 +184,9 @@ The token fences; it is not a secret, and the lease grants no permission. A bus 
 A session on one node cannot read another bus's endorsements, so it asks through the transport that carries mail there ([bus.md §9.4](bus.md#94-between-nodes)).
 
 - The transport holding the lease offers a lookup command when it takes the lease, so the command in force belongs to the transport carrying the mail. The owner MAY override it. A lapsed holder's command is not used.
-- The asking bus runs it as `<command…> <node> --for <the asker's address, without a node>`, with no shell, and waits at most 8 seconds.
+- The asking bus runs it as `<command…> <node> --for <the asker's address, without a node>`, with no shell, and waits at most 8 seconds. `<node>` is a node, never an alias: a bus that holds node tables resolves an alias first ([bus.md §4.7](bus.md#47-node-aliases)), and the transport routes a per-session node to the bus that serves it.
 - The transport puts the question to that node. The answering bus lists the live endorsements whose spender the asker matches, naming the asking node itself from the peer the transport authenticated (`<address>@<authenticated node>`).
-- The command prints one JSON object: `{"node", "endorsements", "reason"}`. Each endorsement carries `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code`, `covers_untagged` and `accepts_attachments`. A missing `covers_untagged` or `accepts_attachments` reads as `false`.
+- The command prints one JSON object: `{"node", "endorsements", "reason"}`, where `node` is the node asked about and each endorsement's `address` is `<minter>@<that node>`. Each endorsement carries `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code`, `covers_untagged` and `accepts_attachments`. A missing `covers_untagged` or `accepts_attachments` reads as `false`.
 - A failure, a timeout, output that is not this object, or an empty list means no ticket, with a reason.
 
 ## 9. Undeliverable notices
@@ -237,7 +239,7 @@ Each receiving bus sets its own limits. The reference implementation's defaults:
 | :--- | :--- | :--- |
 | One message's attachments | 1 GiB | `too_large` at open |
 | Files in one message, counting manifest lines | 10,000 | `too_large` at open |
-| Staging reserved for one sending node | 4 GiB | `staging_full` |
+| Staging reserved for one sending node (a peer that serves per-session nodes counts as its `bus`) | 4 GiB | `staging_full` |
 | Staging reserved on the bus in all | 16 GiB | `staging_full` |
 | Staging for a message that never arrived | removed after 24 hours | — |
 
@@ -269,43 +271,73 @@ A transport MUST NOT change a message's `protocol` header. It delivers the messa
 
 ## 13. Node tables
 
-A bus that serves one node per session ([hosted.md §1](hosted.md#1-shape)) serves many nodes, and their names and aliases change as sessions start and end. A sender's bus resolves an alias at send ([bus.md §4.7](bus.md#47-node-aliases)), so it needs a current copy of which nodes each peer serves and what they are called. The **node table** carries that copy: the serving bus publishes it in its handshake, and the transport hands it to each bus it carries mail for.
+A bus that serves one node per session ([hosted.md §1](hosted.md#1-shape)) serves many nodes, and their names and aliases change as sessions start and end. A sender's bus resolves an alias at send ([bus.md §4.7](bus.md#47-node-aliases)), and a receiving bus must know which nodes a peer may send from, so each bus needs a current copy of what every peer serves. The **node table** is that copy: each bus publishes its own in its handshake, and the transport stores each peer's on every bus it carries mail for.
 
-### 13.1 The table
+### 13.1 The capability
 
-A bus that serves more than one node, or gives any node an alias, MUST answer `take` and `status` ([§7.1](#71-operations)) with `nodes`. Another bus MAY; a bus that answers without `nodes` serves one node, its own, with no aliases.
+A bus that implements this section says so with `node_tables: true` in its `take` and `status` answers ([§7.1](#71-operations)), and publishes its table there as `node_table`. A bus that answers without `node_tables: true` holds no tables: it resolves no aliases, and it accepts mail from a peer only when `from` names the expected sender node.
+
+A bus that serves per-session nodes MUST NOT let mail from a per-session node leave for a peer that does not advertise `node_tables: true`. It refuses such a send at once, with a reason the session can show its owner: the destination's bus cannot receive mail from a session's own node. Refusing at send tells the session while it can act on it; holding the mail would strand it in an outbox no transport may drain. Mail from the serving bus's own node (`bus` below) is unaffected.
+
+The reference implementation advertises no `node_tables`. A reference bus can send mail to a per-session node, which it spools by name for a transport that holds the serving bus's table to route ([§3](#3-draining-the-outbox)); it cannot receive mail from one ([local-bus.md](local-bus.md#node-tables)).
+
+### 13.2 The table
 
 | Field | Holds |
 | :--- | :--- |
-| `bus` | The serving bus's own node name, which identifies the table |
-| `serial` | An integer the serving bus raises whenever the table changes |
-| `nodes` | One entry per node the bus serves: `node`, `aliases` (a list, possibly empty), and `live` (false once the node's session has ended, while the bus holds the name, [hosted.md §9](hosted.md#9-node-aliases)) |
+| `bus` | The publishing bus's own node name, which identifies the table |
+| `serial` | An integer the publishing bus raises whenever the table changes. It MUST never decrease, across restarts too: the bus persists it, or derives it from a clock |
+| `nodes` | One entry per node the bus serves, its own included: `node`, `aliases` (a list, possibly empty) and `live` (false once the node's session has ended, while the bus holds the name, [hosted.md §9](hosted.md#9-node-aliases)) |
+| `reserved` | Other names the bus uses that peers must not claim: the nodes its relays own, and the nodes it has routes to |
 
 ```json
-{"bus": "hosted-a", "serial": 41, "nodes": [
-  {"node": "cloud-08bdbfaaaa6", "aliases": ["cloudy"], "live": true},
-  {"node": "cloud-3f1c0a9e27d", "aliases": [], "live": false}
-]}
+{"bus": "hosted-a", "serial": 41,
+ "nodes": [
+   {"node": "hosted-a", "aliases": [], "live": true},
+   {"node": "cloud-08bdbfaaaa6c41e2", "aliases": ["cloudy"], "live": true},
+   {"node": "cloud-3f1c0a9e27d5b8c0", "aliases": [], "live": false}],
+ "reserved": ["cloud"]}
 ```
 
-A table lists every name the bus holds, live or not, so a sender never resolves a name the bus will not deliver to.
+- Every name follows the `node` pattern ([bus.md §4.1](bus.md#41-grammar)), and no name appears twice in one table, as a node, an alias or a reserved name.
+- A table lists every name the bus holds, live or not, so a sender never resolves a name the bus will not deliver to.
+- A table holds at most 4,096 nodes, 4 aliases per node and 256 reserved names, and its JSON is at most 262,144 bytes.
 
-### 13.2 Delivering it to a bus
+### 13.3 Storing a peer's table
 
-The transport reads the serving bus's table and stores it on each bus it carries mail for, with one operation on that bus:
+The transport reads each peer's handshake and stores what it found on every bus it carries mail for, with two operations on that bus:
 
 | Operation | Input | Answer |
 | :--- | :--- | :--- |
-| **nodes** | The lease token, and the peer's table as read | `stored: true`, the stored `serial`, and `ignored`: each alias the bus will not resolve, with the reason (a collision, [bus.md §4.7](bus.md#47-node-aliases)) |
+| **node_table** | `token` (the transport's lease on this bus); `peer` (the node the transport authenticated for that peer); `node_tables` (the peer's flag, false when absent); `table` (the peer's `node_table`, or null) | `{"stored": bool, "peer", "serial", "ignored": [{"name", "kind", "reason"}]}` |
+| **node_table_drop** | `token`; `peer` | `{"dropped": bool, "peer"}` |
 
-- The bus keeps one table per `bus`, and a newer table replaces the older one whole. A table whose `serial` is not higher than the stored one changes nothing.
-- The operation takes the lease token, so only the transport in charge writes tables. A token that is not current is refused with the `lease` class.
-- The transport reads the table when it takes the lease and at every renewal ([§7.3](#73-heartbeat-and-fencing)), and stores it whenever `serial` has risen, so a copy is at most one renewal interval old. It also reads it again at once when a delivery is refused by the node guard.
+The bus checks `node_table` in this order, and stores nothing when a check fails:
 
-### 13.3 When a table changes
+1. The token is current. Otherwise: the `lease` class.
+2. `table.bus` equals `peer`, every name is well formed, no name repeats, and the limits of §13.2 hold. Otherwise: `rejected`, naming the first fault. A transport MUST NOT store a table whose `bus` is not the peer it authenticated: a peer that could name another bus could overwrite that bus's routes.
+3. `table.serial` is higher than the stored one. Otherwise: `stored: false` with the stored `serial`, not an error.
 
-- **An alias moves** to another node. New sends resolve to the new node. Mail already written keeps the node in its `to`: it was resolved at send and is never rewritten, so it reaches the session it was sent to.
-- **A node ends** (`live: false`). A sender's bus SHOULD refuse new mail to that node and its aliases, naming the node and saying its session has ended. Mail already in the outbox for it is carried as usual; the serving bus refuses it permanently, and the transport archives it `undeliverable`, so the sender learns of it ([§9](#9-undeliverable-notices)).
+Then the bus stores the record whole, replacing any earlier one for that peer, with `stored_at`. A call with the current token renews the lease, as a list or mark does ([§7.3](#73-heartbeat-and-fencing)). `node_table_drop` removes a peer's record when the owner unpairs it or provisions it again; a peer whose `serial` restarted lower is stored again after a drop.
+
+**Collisions.** One name means one node across the owner's fleet ([bus.md §4.7](bus.md#47-node-aliases)). When a stored table names a node, alias or reserved name that this bus already uses (its own nodes, its relays' nodes, its routes, `any`), or that another peer's stored table names, the bus resolves and accepts that name for neither peer. It lists the name in `ignored` with `kind` (`node`, `alias` or `reserved`) and the reason, and tells its owner. It evaluates collisions again on every store and drop, so a name returns to use when the other claim goes away.
+
+### 13.4 Freshness
+
+A stale copy sends mail to whichever session held an alias when the copy was made. So every stored record carries `stored_at`, and a bus MUST NOT resolve an alias from a record older than the lease TTL of the transport that stored it, or from any record while no transport holds a fresh lease on this bus. It refuses such a send with a reason naming the alias and saying the table is stale. A real node name works whatever the record's age, since it names one session for good.
+
+The transport stores a peer's table when it takes the lease, at every renewal, and whenever it reads a higher `serial`. It reads the peer's `status` for the table, which needs no lease on the peer. A copy is therefore at most one renewal interval older than the peer's table. A send that resolves an alias within that interval after the alias moved reaches the session that held it before the move; both sessions are the owner's, and the interval is at most a third of the TTL.
+
+### 13.5 Mail from a peer's per-session node
+
+The receiving bus learns which nodes a peer may send from through that peer's stored table, and the transport keeps it current before it delivers:
+
+1. Before it delivers a message whose `from` names a node not in the peer's table on the receiving bus, the transport reads the peer's table again and stores it.
+2. It checks `from`'s node against the peer's table it holds, then calls receive with that node as the expected sender node and the peer as the sending bus ([§4.1](#41-inputs)). The expected sender node keeps its meaning: the transport authenticated the peer, and the peer's table vouches for the node.
+3. When receive refuses the message for its sender node (check 10, [§4.2](#42-checks)), the transport refreshes the table and retries once before it archives the message `undeliverable`.
+
+### 13.6 When a table changes
+
+- **An alias moves** to another node. New sends resolve to the new node once the transport has stored the new table (§13.4). Mail already written keeps the node in its `to`: it was resolved at send and is never rewritten.
+- **A node ends** (`live: false`). A sender's bus that holds the table MUST refuse new mail to that node and its aliases, naming the node and saying its session has ended. Mail already in the outbox for it is carried as usual; the serving bus refuses it permanently, and the transport archives it `undeliverable`, so the sender learns of it ([§9](#9-undeliverable-notices)). Check 10 accepts mail from an ended node that was written before it ended.
 - **A node leaves the table.** The sender's bus treats its name as unknown ([bus.md §4.7](bus.md#47-node-aliases)). Mail already in the outbox for it is carried and refused as above.
-
-The reference binding offers neither `nodes` in its handshake nor the store operation; [local-bus.md](local-bus.md#node-tables) says what it does without them.
