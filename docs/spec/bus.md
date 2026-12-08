@@ -358,7 +358,7 @@ Two label prefixes say the transport authenticated the sending node. Only mail w
 | `ssh:<node>` | The sender's SSH key is the one the receiving account pins to `<node>` | Yes |
 | any other (`relay:…`, `guest:…`, a relay's name) | What that transport or relay states | No |
 
-A transport MUST use an authenticated prefix only when it verified the node, and then MUST pass the same node as the sender node guard ([gateway.md §4](gateway.md#4-the-receive-operation)). `gateway:any` and `ssh:any` authenticate nothing.
+A transport MUST use an authenticated prefix only when it verified the node, and then MUST pass the same node as the sender node guard ([gateway.md §4](gateway.md#4-the-receive-operation)), or as the sending bus when the sender is one of that bus's per-session nodes ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). `gateway:any` and `ssh:any` authenticate nothing.
 
 Within one bus, an address is stated, not proven; the bounds that apply are set out in [ENDORSEMENTS.md](../ENDORSEMENTS.md#what-an-address-proves).
 
@@ -416,7 +416,7 @@ A request claimed under an endorsement is answered to its `from` only. The bus M
 
 ### 9.4 Between nodes
 
-A ticket minted on another bus cannot be checked by the asker's bus. The asker's bus writes `ticket` (and `spend_code`, [§9.5](#95-spend-codes)) into the request and spools it; the minter's bus checks everything at claim. A claim takes a request from another node only when its origin is `gateway:<node>` or `ssh:<node>`, its `from` names that same node, and the spender names that node or `any`. Mail from a relay or a guest origin never spends a ticket, `any` included.
+A ticket minted on another bus cannot be checked by the asker's bus. The asker's bus writes `ticket` (and `spend_code`, [§9.5](#95-spend-codes)) into the request and spools it; the minter's bus checks everything at claim. A claim takes a request from another node only when its origin is `gateway:<node>` or `ssh:<node>`, its `from` names that same node, and the spender names that node or `any`. Mail from a relay or a guest origin never spends a ticket, `any` included. Nor does mail from a per-session node: its origin names the bus the transport authenticated, not the session's node in `from`, so the claim's node check refuses it, as it refuses all hosted mail ([hosted.md §2.3](hosted.md#23-peers)).
 
 Asking another node which tickets it offers is a ticket lookup, carried by the transport ([gateway.md §8](gateway.md#8-ticket-lookups)).
 
@@ -508,7 +508,7 @@ A bus is read and written by many sessions and transports at once. A conforming 
 | Attachments of one message | 1 GiB and 10,000 files by default; each bus sets its own ([gateway.md §10.4](gateway.md#104-limits)) |
 | A relay's attached file | 65,536 bytes |
 | Endorsement | 1–100 tickets; expiry 1 minute to 7 days; words up to 2,000 characters |
-| Node table | 4,096 nodes, 4 aliases per node, 256 reserved names, 262,144 bytes ([gateway.md §13.2](gateway.md#132-the-table)) |
+| Node table | 4,096 nodes, 4 aliases per node (active and held), 256 reserved names, 262,144 bytes ([gateway.md §13.2](gateway.md#132-the-table)) |
 | Node aliases of one per-session node | 4, counting names it released within their hold ([hosted.md §9](hosted.md#9-node-aliases)) |
 
 A message over the size limit is refused, never truncated.

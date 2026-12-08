@@ -79,7 +79,7 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | 7 | `to` | Missing or not an address |
 | 8 | `from` | Missing or not an address; or its harness or UI part is `admin` |
 | 9 | Node guard | On a bus that serves one node: `to` does not name the expected node, unless the caller waived it. On a bus that serves several: `to` does not name a live node it serves. On either, `to` names no node or names an alias |
-| 10 | Sender node guard | `from` does not name the expected sender node; or, with a sending bus given, this bus holds no node tables, or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). A node that the stored table does not list is refused as `table_behind`, which the transport retries ([§13.5](#135-mail-from-a-peers-per-session-node)) |
+| 10 | Sender node guard | `from` does not name the expected sender node. With a sending bus given: this bus holds no node tables; its record for that bus has no table, so that bus serves only its own node; or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). Two cases are `table_behind` instead, which the transport may retry ([§13.5](#135-mail-from-a-peers-per-session-node)): this bus holds no record for that bus, or its stored table does not list the node |
 | 11 | Registered harness | `to`'s harness ([bus.md §4.2](bus.md#42-resolving-the-agent-part)) is not registered on this bus, unless waived |
 
 The protocol check comes before every field check, so mail from a newer bus is refused for its version rather than for a field the older bus reads differently.
@@ -136,7 +136,7 @@ Every refusal falls into one class, and the class tells the transport what to do
 | `staging_full` | stage | This sender's staging cap, or the bus's total, is reached | Retry later | `7` |
 | `lease` | list, mark, take, node_table, node_table_drop | The token is not the current holder's, or another transport holds the lease | Stop draining; keep receiving; try to take the lease again later | `10` |
 | `rejected` from `node_table` | node_table | A malformed `peer`, a flag that disagrees with the table, a table whose `bus` is not the peer, a malformed or repeated name, a table over its limits, or a different table under the stored `serial` ([§13.3](#133-storing-a-peers-table)) | Do not store; tell the owner | `1` |
-| `table_behind` | receive, stage | The sending bus's stored table does not list `from`'s node | Retry once the stored `serial` reaches the one in which the transport found the node ([§13.5](#135-mail-from-a-peers-per-session-node)) | — (the reference holds no node tables) |
+| `table_behind` | receive, stage | This bus holds no record for the sending bus, or its stored table does not list `from`'s node. The answer carries `serial`, the stored table's serial or null | Retry while `serial` is below the one in which the transport found the node, as ([§13.5](#135-mail-from-a-peers-per-session-node)) bounds it; otherwise archive `undeliverable` | — (the reference holds no node tables) |
 
 A refusal's reason is one line of text a person can act on. A bus MUST NOT put the message body in it.
 
@@ -202,7 +202,7 @@ A message's files travel before the message, into the receiving bus's staging ar
 
 ### 10.1 Carrying a message with attachments
 
-1. **Open** staging with the message's bytes. A refusal ends the carry before any file moves: archive the message `undeliverable` with the reason. A duplicate answer means the receiving bus has the message; go to step 5.
+1. **Open** staging with the message's bytes. A permanent refusal ends the carry before any file moves: archive the message `undeliverable` with the reason. A refusal whose class allows a retry (`temporary`, `staging_full`, `table_behind`) keeps the message for a later carry, as [§6](#6-error-classes) says. A duplicate answer means the receiving bus has the message; go to step 5.
 2. **Have**: ask which files the message declares and how many bytes of each are held.
 3. **Put** what is missing, reading each file from the held offset. Hash every file from its first byte, re-reading the held prefix locally, so a file changed since the send is caught. On a size or digest mismatch, drop the staging and archive the message `undeliverable` with a reason naming the file.
 4. Repeat 2–3 until `have` reports complete. A folder's files appear once its manifest is held, so the first put carries the manifests.
@@ -288,21 +288,23 @@ The reference implementation advertises no `node_tables`. A reference bus can se
 | :--- | :--- |
 | `bus` | The publishing bus's own node name, which identifies the table |
 | `serial` | An integer the publishing bus raises whenever the table changes. It MUST never decrease, across restarts too: the bus persists it, or derives it from a clock |
-| `nodes` | One entry per node the bus serves, its own included: `node`, `aliases` (a list, possibly empty) and `live` (false once the node's session has ended, while the bus holds the name, [hosted.md §9](hosted.md#9-node-aliases)) |
-| `reserved` | Other names the bus uses that peers must not claim: the nodes its relays own, the nodes it has routes to, and aliases held after release ([hosted.md §9](hosted.md#9-node-aliases)) |
+| `nodes` | One entry per node the bus serves, its own included: `node`; `aliases` (a list, possibly empty); `held` (aliases the node released and holds until `until`, an ISO 8601 date-time; a list of `{"alias", "until"}`, possibly empty, [hosted.md §9](hosted.md#9-node-aliases)); and `live` (false once the node's session has ended, while the bus holds the name) |
+| `reserved` | Other names the bus uses that peers must not claim: the nodes its relays own and the nodes it has routes to |
 
 ```json
 {"bus": "hosted-a", "serial": 41,
  "nodes": [
-   {"node": "hosted-a", "aliases": [], "live": true},
-   {"node": "cloud-08bdbfaaaa6c41e2", "aliases": ["cloudy"], "live": true},
-   {"node": "cloud-3f1c0a9e27d5b8c0", "aliases": [], "live": false}],
+   {"node": "hosted-a", "aliases": [], "held": [], "live": true},
+   {"node": "cloud-08bdbfaaaa6c41e2", "aliases": ["cloudy"],
+    "held": [{"alias": "fog", "until": "2026-12-08T09:00:00Z"}], "live": true},
+   {"node": "cloud-3f1c0a9e27d5b8c0", "aliases": [], "held": [], "live": false}],
  "reserved": ["cloud"]}
 ```
 
-- Every name follows the `node` pattern ([bus.md §4.1](bus.md#41-grammar)), and no name appears twice in one table, as a node, an alias or a reserved name.
+- Every name follows the `node` pattern ([bus.md §4.1](bus.md#41-grammar)), and no name appears twice in one table, as a node, an alias, a held alias or a reserved name.
+- A bus SHOULD publish every list sorted (`nodes` by `node`, `held` by `alias`, the others by value), so equal tables print alike; a bus that stores a table compares lists as sets (§13.3).
 - A table lists every name the bus holds, live or not, so a sender never resolves a name the bus will not deliver to.
-- A table holds at most 4,096 nodes, 4 aliases per node and 256 reserved names, and its JSON is at most 262,144 bytes.
+- A table holds at most 4,096 nodes, 4 aliases per node counting active and held together, and 256 reserved names, and its JSON is at most 262,144 bytes.
 
 ### 13.3 Storing a peer's table
 
@@ -326,19 +328,19 @@ Each record holds `peer`, `node_tables`, the table or null, `serial`, `stored_at
 | `node_tables: false` | Any, or none | Replaces it with a record that has no table | `stored: true`, `serial: null` |
 | A table | None, or one with no table | Stores it | `stored: true` |
 | A table | A lower `serial` | Replaces it | `stored: true` |
-| A table | The same `serial`, an equal table (compared as JSON values) | Sets `stored_at` and the TTL afresh, and changes nothing else | `stored: false`, `refreshed: true` |
+| A table | The same `serial`, an equal table (compared as JSON values, with every list compared as a set, so order does not matter) | Sets `stored_at` and the TTL afresh, and changes nothing else | `stored: false`, `refreshed: true` |
 | A table | The same `serial`, a different table | Nothing: a bus never publishes two tables under one serial | `rejected` |
 | A table | A higher `serial` | Nothing; `stored_at` keeps its value, so a replayed old table cannot make a record look fresh | `stored: false`, the stored `serial` |
 
 A record with no table names one node, `peer`, which counts as that peer's only node for routing and collisions. A peer that stops advertising `node_tables` loses what its table gave: its aliases stop resolving, and check 10 stops accepting its per-session nodes. `node_table_drop` removes a peer's record when the owner unpairs it or provisions it again; a peer whose `serial` restarted lower is stored again after a drop.
 
-**Collisions.** One name means one node across the owner's fleet ([bus.md §4.7](bus.md#47-node-aliases)). A table's **claims** are the names it serves: each entry's `node` and `aliases`, or `peer` alone for a record with no table. Its `reserved` names are not claims: they tell the publishing bus's own sessions which names are taken, and a bus that stores them only counts them when it decides whether an alias is free ([hosted.md §9](hosted.md#9-node-aliases)). The bus evaluates every claim:
+**Collisions.** One name means one node across the owner's fleet ([bus.md §4.7](bus.md#47-node-aliases)). A table's **claims** are the names it serves: each entry's `node` and `aliases`, or `peer` alone for a record with no table. Its **reservations** are not claims: its `reserved` names and its nodes' `held` aliases mark names that peers must not claim. A bus that stores them counts them in two places: against another peer's claims (the third row below), and when it decides whether an alias is free ([hosted.md §9](hosted.md#9-node-aliases)). The bus evaluates every claim:
 
 | A peer's claim | Equals | Result |
 | :--- | :--- | :--- |
-| Its `bus` | This bus's route to that peer, or a name in any peer's `reserved` | No collision: that route and that reservation name the peer |
-| Any claim | One of this bus's own names: a node it serves, its relays' nodes, `any`, or a route to a node other than this peer's `bus` | The claim is ignored for that peer; this bus's own name keeps working |
-| An alias, or a node other than its `bus` | A name in another peer's `reserved` | The claim is ignored for that peer |
+| Its `bus` | This bus's route to that peer, or another peer's reservation | No collision: that route and that reservation name the peer |
+| Any claim | One of this bus's own names: a node it serves, its aliases (active or held), its relays' nodes, `any`, or a route to a node other than this peer's `bus` | The claim is ignored for that peer; this bus's own name keeps working |
+| An alias, or a node other than its `bus` | Another peer's reservation | The claim is ignored for that peer |
 | Any claim | Another peer's claim | Ignored for both peers |
 
 An ignored claim is neither resolved at send nor accepted by check 10 ([§4.2](#42-checks)). The bus lists it in `ignored` with `kind` (`node` or `alias`) and the reason, and tells its owner. It evaluates collisions again on every store and drop, so a name returns to use when the other claim goes away.
@@ -353,11 +355,17 @@ The transport stores a peer's table when it takes the lease, at every renewal, a
 
 The receiving bus learns which nodes a peer may send from through that peer's stored table. The transport checks the node itself and keeps the table current where it can:
 
-1. It reads the peer's table and checks `from`'s node against it. A node the peer's table does not list, or lists as ignored, is refused by the transport, which archives the message `undeliverable` without calling receive.
+1. It reads the peer's table and checks `from`'s node against it. A node the peer's table does not list is refused by the transport, which archives the message `undeliverable` without calling receive.
 2. A transport that holds this bus's lease stores the peer's table before it delivers, when the receiving bus's stored `serial` is lower than the one it read.
 3. It calls receive with that node as the expected sender node and the peer as the sending bus ([§4.1](#41-inputs)). The expected sender node keeps its meaning: the transport authenticated the peer, and the peer's table vouches for the node.
 
-A transport without this bus's lease delivers without storing; receive is never lease-fenced. When the stored table does not list the node, check 10 refuses with the `table_behind` class and names the stored `serial`. The transport keeps the message and retries at each renewal interval until the stored `serial` reaches the one in which it found the node; the lease holder stores a newer table within one renewal interval (§13.4). A transport that holds the lease stores the table and retries once.
+Receive is never lease-fenced, so a transport without this bus's lease delivers without storing. When the stored table is behind, check 10 refuses with `table_behind` and answers with `serial`, this bus's stored serial for that peer, or null when it holds no record. Every retry ends:
+
+| The transport | On `table_behind` |
+| :--- | :--- |
+| Holds this bus's lease | Stores the peer's table and retries once. A second `table_behind` archives the message `undeliverable` |
+| Holds no lease here, and `serial` is null or below the one in which it found the node | Keeps the message and retries at each renewal interval, since the lease holder stores a newer table within one interval (§13.4). After 24 hours of refusals it archives the message `undeliverable` |
+| Holds no lease here, and `serial` is not below that one | Archives the message `undeliverable`: the table it found the node in is stored, so the node has left it |
 
 ### 13.6 When a table changes
 
