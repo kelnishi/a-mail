@@ -25,7 +25,8 @@ All notable changes to **a-mail** are documented in this file.
 - **`post` checks a relay message's frontmatter and protocol first**, before its `id`, `to` and `from`, so a newer bus's message is refused for its version. Threading fields a relay writes empty (`thread_id:`, `thread_name: ""`, `created_at:`) are filled in place instead of added a second time, which the duplicate-key refusal would refuse; the ones `post` adds are quoted like every other string. The Gmail relay replaces an empty `subject:` line in a draft the same way.
 - **`close` and `retract` name who archived a message** when they refuse archived mail (`Message <id> is already archived (status=…, by …)`), as `reject` and `move` do.
 - **`amail expect --extend` and MCP `amail_endorse` extend refuse a stated minter**, as a mint does; only the session that minted an endorsement extends it.
-- **MCP reads an optional string argument given as `""` as omitted**, in every tool. `amail_send` and `amail_reply` with `request_id: ""`, and `amail_invoke` with `rsvp: ""`, were refused and now proceed as if the argument were absent.
+- **MCP reads an optional string argument given as `""` as omitted**, in every tool. `amail_send` with `request_id: ""` was refused, and a `tokens_*: ""` on `amail_send` or `amail_reply` counted as telemetry (refused with `no_coda`, or beside a body's own Coda); both now proceed as if the argument were absent.
+- **`reject` (CLI and MCP) refuses an empty or blank reason** with exit `2`, since the reason is what tells the sender why; it archived the message with no `rejection_reason`.
 - **MCP `amail_move`, `amail_close` and `amail_reject` list `cwd`** in their input schemas; each already read it to record `archived_by`.
 - **Thread ids carry 32 random bits** (`thr_<8 hex digits>`) instead of 24. Thread ids are opaque, and existing six-digit ids still match.
 

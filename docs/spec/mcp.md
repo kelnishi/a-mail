@@ -12,7 +12,7 @@ This document states what a conforming MCP server offers. It sits in front of a 
 - A tool result is one `text` content item holding a JSON object, with `isError: false`.
 - A refused call is a tool result with `isError: true` and one `text` item: `amail error: <reason>`. `amail_post` instead starts its text with an outcome code ([`amail_post`](#amail_relays-and-amail_post)). An unknown tool is refused the same way. JSON-RPC errors are reserved for the protocol itself: `-32700` parse error, `-32600` invalid request, `-32601` unknown method, `-32602` arguments that are not an object.
 - **No call blocks longer than 45 seconds.** MCP clients time long calls out, so every waiting tool takes `timeout_ms` (at most 45,000) and returns `timeout` with a `next` hint when nothing happened.
-- **An empty string is an omitted argument.** MCP clients fill optional string fields with `""`, so a server MUST read an optional string argument given as `""` exactly as if it were absent. A required argument given as `""` is refused as missing or invalid. A string of spaces alone is not empty: where an address is expected, it is refused.
+- **An empty string is an omitted argument.** MCP clients fill optional string fields with `""`, so a server MUST read an optional string argument given as `""` exactly as if it were absent. A required argument given as `""` is refused as missing or invalid, with one exception: `body` on `amail_send` and `amail_reply` may be `""`, which sends a message without a body ([bus.md §1.2](bus.md#12-writing-a-message)). A string of spaces alone is not empty: where an address or a rejection reason is expected, it is refused.
 - The reference server adds `server_stale` to results when its code changed on disk after it started; this is implementation-defined.
 
 ## 2. The session's own address
@@ -88,7 +88,7 @@ Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `source
 
 #### `amail_agents`
 
-No parameters. Result: `self` (the identity object `amail_whoami` returns, not a string), `node`, `agents` (each with `agent`, `display_name`, `unread`). The reference also returns local paths, which are implementation-defined.
+No parameters. Result: `self`, an object with `amail_whoami`'s identity fields (`address`, `agent`, `ui`, `harness`, `scope`, `node`, `sources`; not `version`, `protocol` or `protocols`), then `node`, `agents` (each with `agent`, `display_name`, `unread`). The reference also returns local paths, which are implementation-defined.
 
 ### Reading mail
 
@@ -137,7 +137,7 @@ Result: an object, `{"state", "agent", "count", "messages"}`, where `agent` is t
 | `agent`, `all` | Read as another address, or any message |
 | `headers_only` | Omit the body |
 
-Result: `state`, `age`, `via`, `frontmatter`, and `untrusted_body` unless `headers_only` is set.
+Result: `state`, `age`, `via`, `frontmatter`, and `untrusted_body` unless `headers_only` is set. A message that is not to or from `<self>` is refused unless `agent` or `all` allows it.
 
 ##### The framed body
 
@@ -149,7 +149,7 @@ Result: `state`, `age`, `via`, `frontmatter`, and `untrusted_body` unless `heade
 --- END UNTRUSTED A-MAIL BODY [<marker>] ---
 ```
 
-The marker is fresh for every read. The reference writes 6 hex digits; its length is implementation-defined. A message that is not to or from `<self>` is refused unless `agent` or `all` allows it.
+The marker is fresh for every read. The reference writes 6 hex digits; its length is implementation-defined.
 
 ### Sending
 
@@ -193,7 +193,7 @@ Result: `reply` (send's result), `archived` (the parent's move, or null), and `a
 | Tool | Parameters | Does ([bus.md §5.1](bus.md#51-transitions)) |
 | :--- | :--- | :--- |
 | `amail_close` | `target`*, `status` (`completed` default, or `rejected`), `note` | Archives without a reply; records `<self>` as `archived_by` |
-| `amail_reject` | `target`*, `reason`* | Archives as `rejected` with the reason |
+| `amail_reject` | `target`*, `reason`* | Archives as `rejected` with the reason; an empty or blank reason is refused |
 | `amail_retract` | `target`*, `reason`, `from` | Archives the caller's own unread or unsent message as `retracted` |
 | `amail_move` | `id`*, `destination`* (`processing` or `archive`), `status`, `reason` | Picks up an inbox message, or archives a message with a status |
 

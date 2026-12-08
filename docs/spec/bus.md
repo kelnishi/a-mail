@@ -222,7 +222,7 @@ Reading a message does not change its state. Unread mail is mail in an inbox.
 | run failed or stopped | processing → inbox | — | The bus, when a subagent run ends without a reply |
 | reply | inbox or processing → archive (the parent) | `completed` | A session answering; the reply itself is a send |
 | close | inbox, processing or outbox → archive | `completed` or `rejected`, with `close_note` or `rejection_reason` | A session finishing without a reply |
-| reject | inbox, processing or outbox → archive | `rejected`, `rejection_reason` | A session refusing the request |
+| reject | inbox, processing or outbox → archive | `rejected`, `rejection_reason` (required, not blank) | A session refusing the request |
 | retract | inbox or outbox → archive | `retracted`, `retraction_reason` | The message's sender, before anyone takes it |
 | forward | outbox → archive | `forwarded` | The transport, once the receiving bus filed it |
 | undeliverable | outbox → archive | `undeliverable`, `undeliverable_reason` | The transport, when the receiving bus refused it for good |

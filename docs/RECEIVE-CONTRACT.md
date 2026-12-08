@@ -46,7 +46,7 @@ UTF-8 text: a flat YAML frontmatter block between `---` lines, followed by a Mar
 
 ### Address Patterns
 
-`to` and `from` follow [spec/bus.md §4](spec/bus.md#4-addressing): the grammar `[<ui>.]<harness>[/<project>][@<node>]`, each part's pattern, and how `<ui>.<harness>` is told from the v0.2.0 form `<harness>.<model>`, which `receive` accepts from peers and MCP `amail_send`/`amail_reply` refuse. `<harness>` owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`; mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved.
+`to` and `from` follow [spec/bus.md §4](spec/bus.md#4-addressing): the grammar `[<ui>.]<harness>[/<project>][@<node>]`, each part's pattern, and how `<ui>.<harness>` is told from `<harness>.<model>`, which `receive` accepts from peers and MCP `amail_send`/`amail_reply` refuse. `<harness>` owns `inbox/<harness>/` and is the key checked against `config.json["agents"]`; mail to `t3.claude/my-repo@node` delivers into `inbox/claude/` with the full `to` preserved.
 
 ## Duplicates
 
