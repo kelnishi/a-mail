@@ -549,6 +549,14 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "Set true to keep the original message unarchived after replying.",
                 },
+                "attachments": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional file or folder paths to attach, checked as amail_send checks them: each is recorded "
+                        "with its size and SHA-256; links, secret names and non-portable names are refused."
+                    ),
+                },
                 "reply_to": {
                     "type": "string",
                     "description": "Optional reply-to address for answers to this reply (defaults to 'from').",
@@ -1265,7 +1273,7 @@ def _start_mcp_invocation(
 
 
 def _attachment_paths(core: Any, val: Any) -> Optional[list]:
-    """amail_send's 'attachments': a list of file or folder paths, as `send --attach` takes them."""
+    """'attachments' on amail_send and amail_reply: a list of file or folder paths, as `send --attach` takes them."""
     if val is None:
         return None
     if not isinstance(val, list) or not all(isinstance(p, str) and p.strip() for p in val):
@@ -1929,6 +1937,7 @@ def amail_reply(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
         coda=False,
         no_coda=bool(arguments.get("no_coda", False)),
         strict_recipient=True,
+        attach=_attachment_paths(core, arguments.get("attachments")),
     )
     reply_res = core._send_core(home, send_ns)
     archived_res, already = core._archive_replied_parent(

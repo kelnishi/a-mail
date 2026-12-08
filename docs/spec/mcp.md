@@ -218,7 +218,7 @@ Result: `id`, `thread_id`, `thread_name`, `in_reply_to`, `from`, `to`, `reply_to
 | `body`* | |
 | `to` | Another recipient; the default is the parent's `reply_to`, else its `from`, as written |
 | `keep_open` | Do not archive the parent |
-| `subject`, `priority`, `rsvp`, `reply_to`, `requested_model`, `thread_id`, `thread_name`, `from`, telemetry | As for send |
+| `subject`, `priority`, `rsvp`, `reply_to`, `requested_model`, `thread_id`, `thread_name`, `attachments`, `from`, telemetry | As for send |
 
 A reply inherits the parent's thread and subject (`Re: …`). A reply to a request claimed under an endorsement goes to that request's `from` only, and refuses any other `to` ([bus.md §9.3](bus.md#replies)).
 

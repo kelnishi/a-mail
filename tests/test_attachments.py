@@ -247,6 +247,49 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
         finally:
             os.environ.pop("AMAIL_AGENT", None)
 
+    def _request_from_codex(self) -> str:
+        sent = self.js(self.amail(self.mac, "send", "--from", "codex/a-mail", "--to", AGENT, "--subject", "Need files",
+                                  "--body", "Send them back.", "--json"))
+        return sent["id"]
+
+    def test_reply_takes_attach_with_send_checks(self) -> None:
+        parent = self._request_from_codex()
+        a_file = self.write("answer.txt", b"answer\n")
+        out = self.js(self.amail(self.mac, "reply", parent, "--body", "Attached.", "--attach", str(a_file),
+                                 "--attach", str(self.src), "--json"))
+        reply = out["reply"]
+        self.assertEqual(reply["to"], "codex/a-mail")
+        self.assertEqual(reply["in_reply_to"], parent)
+        self.assertEqual(sorted(a["name"] for a in reply["attachments"]), ["answer.txt", "src"])
+        read = self.js(self.amail(self.mac, "read", "--all", reply["id"], "--json"))
+        self.assertEqual(read["frontmatter"]["attachments"][0]["path"], str(a_file))
+        self.assertEqual(read["frontmatter"]["attachments"][0]["sha256"], hashlib.sha256(b"answer\n").hexdigest())
+
+        secret = self.write(".env", b"TOKEN=x\n")
+        parent = self._request_from_codex()
+        refused = self.amail(self.mac, "reply", parent, "--body", "b", "--attach", str(secret), expect=1)
+        self.assertIn(".env", refused.stderr.decode())
+        still = self.js(self.amail(self.mac, "read", "--all", parent, "--json"))
+        self.assertTrue(still["state"].startswith("inbox"), still["state"])
+
+    def test_mcp_reply_takes_attachments(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        a_file = self.write("r.txt", b"reply\n")
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            sess = amail_mcp.SessionIdentity()
+            parent = self._request_from_codex()
+            out = amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": [str(a_file)]},
+                                        sess, None)
+            self.assertEqual(out["reply"]["attachments"][0]["name"], "r.txt")
+            parent = self._request_from_codex()
+            with self.assertRaises(core.AmailError):
+                amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": "r.txt"}, sess, None)
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+
 
 class TestStageRefusals(AttachmentTestBase):
     def test_open_refuses_an_unregistered_recipient_or_a_wrong_sender_node(self) -> None:

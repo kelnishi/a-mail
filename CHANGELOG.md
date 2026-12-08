@@ -2,6 +2,12 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.18.1] - 2026-12-08
+
+### Fixed
+
+- **`amail reply` attaches files** with `--attach PATH` (repeatable), and MCP `amail_reply` takes `attachments`, with the checks `send` applies: links, secret names and non-portable names refused, each file's size and SHA-256 recorded, a folder's `.git/` skipped. A reply that carried a file had to be written with `send --thread-id … --in-reply-to …` and its recipient worked out by hand ([#85](https://github.com/kelnishi/a-mail/issues/85)).
+
 ## [0.18.0] - 2026-12-07
 
 ### Added

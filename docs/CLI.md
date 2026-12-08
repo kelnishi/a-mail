@@ -44,7 +44,7 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 
 ## Attachments
 
-`--attach` (repeatable) names a file or folder for the recipient. To a session on this machine it sends the path, sizes and digests; to another node a transport carries the files, and the recipient reads them under `~/.a-mail/attachments/<id>/`. [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments) has the carry, the name rules and the limits.
+`--attach` (repeatable, on `send` and `reply`) names a file or folder for the recipient. To a session on this machine it sends the path, sizes and digests; to another node a transport carries the files, and the recipient reads them under `~/.a-mail/attachments/<id>/`. [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments) has the carry, the name rules and the limits.
 
 ```bash
 ~/.a-mail/bin/amail send --to claude/my-repo@desk --subject "Build output" \

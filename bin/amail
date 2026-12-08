@@ -32,7 +32,7 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.18.0"
+VERSION = "0.18.1"
 
 # The bus protocol (docs/spec/README.md, "Protocol versions"): the version of the message format and
 # state rules that buses exchange, separate from the package version. Every message a-mail writes
@@ -5282,6 +5282,7 @@ def cmd_reply(args: argparse.Namespace) -> int:
         coda_note=args.coda_note,
         coda=args.coda,
         no_coda=args.no_coda,
+        attach=getattr(args, "attach", None),
     )
     reply_result = _send_core(home, send_ns)
     archived_result, already_archived = _archive_replied_parent(
@@ -15370,6 +15371,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reply expectation ('yes' = reply expected, 'optional' = reply only if needed, 'no' = FYI / closes thread).",
     )
     p_reply.add_argument("--keep-open", dest="keep_open", action="store_true", help="Do not archive the original message after replying.")
+    p_reply.add_argument(
+        "--attach",
+        action="append",
+        metavar="PATH",
+        help=(
+            "Attach a file or folder (repeatable), with the same checks as send --attach: recorded with its "
+            "size and SHA-256, links, secret names and non-portable names refused, a folder's .git/ skipped."
+        ),
+    )
     p_reply.add_argument("--model", help="Coda: model name reported by the sending agent.")
     p_reply.add_argument("--tokens-in", dest="tokens_in", help="Coda: input tokens spent.")
     p_reply.add_argument("--tokens-out", dest="tokens_out", help="Coda: output tokens spent.")
