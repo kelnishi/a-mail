@@ -75,7 +75,7 @@ A reader must never see a partial message or one without its status ([bus.md §1
 
 ## Node tables
 
-The reference implements node tables ([gateway.md §13](gateway.md#13-node-tables)) in a later release. It will keep one file per peer bus, `state/nodes/<bus>.json`, holding the table as the transport stored it with the time it was stored, and resolve an alias at `send` by reading every table. A name found in no table, and not the node of a configured route, will be refused at send.
+The reference holds no node tables ([gateway.md §13](gateway.md#13-node-tables)). It resolves no node aliases, and it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
 
 ## Who may do what
 

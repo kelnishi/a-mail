@@ -308,4 +308,4 @@ The transport reads the serving bus's table and stores it on each bus it carries
 - **A node ends** (`live: false`). A sender's bus SHOULD refuse new mail to that node and its aliases, naming the node and saying its session has ended. Mail already in the outbox for it is carried as usual; the serving bus refuses it permanently, and the transport archives it `undeliverable`, so the sender learns of it ([§9](#9-undeliverable-notices)).
 - **A node leaves the table.** The sender's bus treats its name as unknown ([bus.md §4.7](bus.md#47-node-aliases)). Mail already in the outbox for it is carried and refused as above.
 
-The reference binding stores tables as [local-bus.md](local-bus.md#node-tables) describes.
+The reference binding offers neither `nodes` in its handshake nor the store operation; [local-bus.md](local-bus.md#node-tables) says what it does without them.
