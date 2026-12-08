@@ -2340,16 +2340,19 @@ print(json.dumps(answer))
                 "send", "--from", "codex", "--to", to, "--subject", subject, "--body", "x", "--json").stdout)
 
         done = send("Done")
-        self.run_amail("close", done["id"])
+        # A named closer, so the archived copy records who closed it wherever the suite runs: a
+        # runner outside any harness resolves no session address, and close then records nobody.
+        self._as("cli.claude/a-mail", "close", done["id"])
         archived_path = next((self.home / "archive").rglob(f"*done*.md"))
         before = archived_path.read_text(encoding="utf-8")
         closed_again = self.run_amail("close", done["id"], expect_ok=False)
         self.assertEqual(closed_again.returncode, 1)
-        self.assertIn(f"Message {done['id']} is already archived (status=completed, by ", closed_again.stderr)
+        self.assertIn(f"Message {done['id']} is already archived (status=completed, by cli.claude/a-mail)",
+                      closed_again.stderr)
         self.assertIn("refusing to close it again", closed_again.stderr)
         retracted_again = self.run_amail("retract", done["id"], "--force", expect_ok=False)
         self.assertEqual(retracted_again.returncode, 1)
-        self.assertIn("is already archived (status=completed, by ", retracted_again.stderr)
+        self.assertIn("is already archived (status=completed, by cli.claude/a-mail)", retracted_again.stderr)
         for argv in (("reject", done["id"], "--reason", "late"),
                      ("move", done["id"], "archive", "--status", "rejected", "--reason", "late"),
                      ("move", done["id"], "archive")):
