@@ -63,7 +63,22 @@ class TestAmailMCP(unittest.TestCase):
             self.proc.stdout.close()
         if self.proc.stderr and not self.proc.stderr.closed:
             self.proc.stderr.close()
-        self._tmpdir.cleanup()
+        # An invocation's background worker can still hold its log open for a moment after it records
+        # its result, and Windows refuses to delete an open file. Retry briefly before failing.
+        # TemporaryDirectory.cleanup works only once, so the retries remove the folder themselves.
+        try:
+            self._tmpdir.cleanup()
+        except OSError:
+            for attempt in range(40):
+                time.sleep(0.25)
+                try:
+                    shutil.rmtree(self._tmpdir.name)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    if attempt == 39:
+                        raise
 
     def rpc(self, method: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
         req_id = self._next_id
