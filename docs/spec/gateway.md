@@ -13,6 +13,7 @@ A bus never talks to another bus directly. Mail for another node waits in the se
 | Attachment staging | Receiving bus | Open, query, write and drop the files a message declares ([§10](#10-attachment-staging)) |
 | Transport lease | Sending bus | Decide which one transport drains the outbox and answers ticket lookups ([§7](#7-the-transport-lease)) |
 | Ticket lookup | Both | Ask another node which endorsements a session may spend ([§8](#8-ticket-lookups)) |
+| Node table | Both | Publish the nodes a bus serves and their aliases; keep a copy of each peer's ([§13](#13-node-tables)) |
 
 A transport authenticates the peer it talks to by whatever means its network provides. The protocol does not define that step; it defines what the transport then tells the receiving bus about it ([§5](#5-origin-labels)).
 
@@ -76,8 +77,8 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | 6 | `id` | Missing, empty, or holding `/`, `\` or `..` |
 | 7 | `to` | Missing or not an address |
 | 8 | `from` | Missing or not an address; or its harness or UI part is `admin` |
-| 9 | Node guard | `to` does not name the expected node |
-| 10 | Sender node guard | `from` does not name the expected sender node |
+| 9 | Node guard | `to` does not name the expected node, or names a node this bus does not serve (an alias is not a node) |
+| 10 | Sender node guard | `from` does not name the expected sender node, or one of the nodes in the sending bus's node table |
 | 11 | Registered harness | `to`'s harness ([bus.md §4.2](bus.md#42-resolving-the-agent-part)) is not registered on this bus, unless waived |
 
 The protocol check comes before every field check, so mail from a newer bus is refused for its version rather than for a field the older bus reads differently.
@@ -144,9 +145,9 @@ Two transports draining one outbox race to send and archive the same message, an
 
 | Operation | Input | Answer |
 | :--- | :--- | :--- |
-| **take** | Transport name (`^[a-z0-9][a-z0-9_-]{0,31}$`), TTL (15–1,800 seconds, default 90), optional ticket lookup command | Granted: `granted: true`, `name`, `token`, `epoch`, `renew_every`, `order`, `holder`, `protocol`, `protocols`. Refused: the `lease` class, with `granted: false`, `name`, `order`, `holder`, `protocol`, `protocols` and no token |
+| **take** | Transport name (`^[a-z0-9][a-z0-9_-]{0,31}$`), TTL (15–1,800 seconds, default 90), optional ticket lookup command | Granted: `granted: true`, `name`, `token`, `epoch`, `renew_every`, `order`, `holder`, `protocol`, `protocols`, and `nodes` where [§13](#13-node-tables) requires it. Refused: the `lease` class, with `granted: false`, `name`, `order`, `holder`, `protocol`, `protocols`, `nodes` as above, and no token |
 | **release** | Token | `released: true`, `name`, `epoch`; or `released: false` and a reason when the token is not current (not an error) |
-| **status** | — | `holder`, `order`, `ticket_lookup` (`source`, `argv`), recent `history`, `protocol`, `protocols` |
+| **status** | — | `holder`, `order`, `ticket_lookup` (`source`, `argv`), recent `history`, `protocol`, `protocols`, and `nodes` where [§13](#13-node-tables) requires it |
 
 `holder` is `name`, `epoch`, `since`, `heartbeat_at`, `expires_at`, `ttl`, `lookup` and `fresh`, or null when no transport has held the lease. `protocol` is the bus protocol the bus writes and `protocols` the versions it accepts, so a transport learns both before it carries anything.
 
@@ -265,3 +266,46 @@ An `id` already held with another origin is `rejected`, because it is a differen
 The sending bus writes its protocol into every message, and the receiving bus refuses a version it does not accept ([README.md](README.md#protocol-versions)). A transport learns the receiving bus's versions from that bus's `protocols`, in its lease handshake or status ([§7.1](#71-operations)); it needs no lease on the receiving bus to read the status.
 
 A transport MUST NOT change a message's `protocol` header. It delivers the message as written: a receiving bus that does not accept the version refuses it with the `rejected` class, and a reason naming the message's version and the one the bus speaks. The transport then archives the message `undeliverable` with that reason, as for any rejection, so the sender's owner learns which node to upgrade.
+
+## 13. Node tables
+
+A bus that serves one node per session ([hosted.md §1](hosted.md#1-shape)) serves many nodes, and their names and aliases change as sessions start and end. A sender's bus resolves an alias at send ([bus.md §4.7](bus.md#47-node-aliases)), so it needs a current copy of which nodes each peer serves and what they are called. The **node table** carries that copy: the serving bus publishes it in its handshake, and the transport hands it to each bus it carries mail for.
+
+### 13.1 The table
+
+A bus that serves more than one node, or gives any node an alias, MUST answer `take` and `status` ([§7.1](#71-operations)) with `nodes`. Another bus MAY; a bus that answers without `nodes` serves one node, its own, with no aliases.
+
+| Field | Holds |
+| :--- | :--- |
+| `bus` | The serving bus's own node name, which identifies the table |
+| `serial` | An integer the serving bus raises whenever the table changes |
+| `nodes` | One entry per node the bus serves: `node`, `aliases` (a list, possibly empty), and `live` (false once the node's session has ended, while the bus holds the name, [hosted.md §9](hosted.md#9-node-aliases)) |
+
+```json
+{"bus": "hosted-a", "serial": 41, "nodes": [
+  {"node": "cloud-08bdbfaaaa6", "aliases": ["cloudy"], "live": true},
+  {"node": "cloud-3f1c0a9e27d", "aliases": [], "live": false}
+]}
+```
+
+A table lists every name the bus holds, live or not, so a sender never resolves a name the bus will not deliver to.
+
+### 13.2 Delivering it to a bus
+
+The transport reads the serving bus's table and stores it on each bus it carries mail for, with one operation on that bus:
+
+| Operation | Input | Answer |
+| :--- | :--- | :--- |
+| **nodes** | The lease token, and the peer's table as read | `stored: true`, the stored `serial`, and `ignored`: each alias the bus will not resolve, with the reason (a collision, [bus.md §4.7](bus.md#47-node-aliases)) |
+
+- The bus keeps one table per `bus`, and a newer table replaces the older one whole. A table whose `serial` is not higher than the stored one changes nothing.
+- The operation takes the lease token, so only the transport in charge writes tables. A token that is not current is refused with the `lease` class.
+- The transport reads the table when it takes the lease and at every renewal ([§7.3](#73-heartbeat-and-fencing)), and stores it whenever `serial` has risen, so a copy is at most one renewal interval old. It also reads it again at once when a delivery is refused by the node guard.
+
+### 13.3 When a table changes
+
+- **An alias moves** to another node. New sends resolve to the new node. Mail already written keeps the node in its `to`: it was resolved at send and is never rewritten, so it reaches the session it was sent to.
+- **A node ends** (`live: false`). A sender's bus SHOULD refuse new mail to that node and its aliases, naming the node and saying its session has ended. Mail already in the outbox for it is carried as usual; the serving bus refuses it permanently, and the transport archives it `undeliverable`, so the sender learns of it ([§9](#9-undeliverable-notices)).
+- **A node leaves the table.** The sender's bus treats its name as unknown ([bus.md §4.7](bus.md#47-node-aliases)). Mail already in the outbox for it is carried and refused as above.
+
+The reference binding stores tables as [local-bus.md](local-bus.md#node-tables) describes.

@@ -73,6 +73,10 @@ A reader must never see a partial message or one without its status ([bus.md §1
 | `config.json` `node` | Set by `amail node set`; `any` and a relay's node are refused |
 | The host name | Its first label, lowercased, with every run of characters other than `a-z`, `0-9` and `-` replaced by `-`, at most 63 characters; `localhost` when nothing is left |
 
+## Node tables
+
+The reference implements node tables ([gateway.md §13](gateway.md#13-node-tables)) in a later release. It will keep one file per peer bus, `state/nodes/<bus>.json`, holding the table as the transport stored it with the time it was stored, and resolve an alias at `send` by reading every table. A name found in no table, and not the node of a configured route, will be refused at send.
+
 ## Who may do what
 
 Every session on a local bus runs as the same operating-system user, so the bus cannot authenticate one session to another. Checks that compare addresses (retract's sender check, read's own-mail rule, the claim's minter brand) keep cooperating sessions from acting on the wrong mail; they do not stop a session set on it. [POLICY.md](../POLICY.md#scope-separates-mail-not-people) and [ENDORSEMENTS.md](../ENDORSEMENTS.md#what-an-address-proves) set out the consequences.

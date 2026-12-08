@@ -26,7 +26,7 @@ Most tools act as the calling session, written `<self>` below: the sender of a s
 
 How a local server learns its session is implementation-defined; the derived address must follow [bus.md §4](bus.md#4-addressing).
 
-**On a hosted bus** `<self>` comes from the authenticated connection ([hosted.md §2.2](hosted.md#22-sessions)), never from a `cwd`, environment or process.
+**On a hosted bus** `<self>` comes from the authenticated connection ([hosted.md §2.2](hosted.md#22-sessions)), never from a `cwd`, environment or process. On a bus that gives each session its own node, `<self>` names that node, never one of its aliases.
 
 **Stated addresses.** Several tools take `from`, `agent` or `minter` to act as or for another address on the same bus. Every session of one bus works for one owner, so a stated address is accepted where it grants nothing. It is refused where it would:
 
@@ -49,6 +49,7 @@ A local MCP server offers every tool marked Required. A hosted bus cannot run ha
 | `amail_close`, `amail_reject`, `amail_retract`, `amail_move` | Required | Required |
 | `amail_wait` | Required | Required |
 | `amail_agents` | Required | Recommended |
+| `amail_alias` | Optional | Recommended where the bus gives each session its own node |
 | `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending` | Recommended | Optional. If offered, they follow [bus.md §9](bus.md#9-endorsements-and-tickets) |
 | `amail_invoke`, `amail_invocation` | Optional (the reference offers them, off until the owner enables subagents) | MUST NOT run anything. SHOULD omit both from `tools/list` |
 | `amail_relays`, `amail_post` | Optional | Optional |
@@ -67,6 +68,7 @@ A client decides from these hints whether to ask the user before a call, so a se
 | `amail_send`, `amail_invoke` | false | true | false | true |
 | `amail_reply` | false | false | false | true |
 | `amail_move`, `amail_close`, `amail_retract`, `amail_reject`, `amail_endorse`, `amail_claim` | false | false | false | false |
+| `amail_alias` | false | false | true | false |
 
 `amail_check`, `amail_wait`, `amail_pending` and `amail_invocation` are not read-only: a check marks notices seen, a wait archives the reply it read, and the other two can return a dead run's message to the inbox.
 
@@ -84,7 +86,30 @@ Parameters marked * are required. Every tool that acts as `<self>` takes `cwd` o
 | :--- | :--- |
 | `provider`, `ui` | Override the harness or UI the server derives (local only) |
 
-Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `sources`, `version` (the implementation's), **`protocol`** (the bus protocol the bus writes) and **`protocols`** (the list of versions it accepts) ([README.md](README.md#protocol-versions)). A session checks `protocol` before it relies on the message format.
+Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `sources`, `version` (the implementation's), **`protocol`** (the bus protocol the bus writes) and **`protocols`** (the list of versions it accepts), and `aliases`: the node aliases of `node`, an empty list when it has none ([bus.md §4.7](bus.md#47-node-aliases)) ([README.md](README.md#protocol-versions)). A session checks `protocol` before it relies on the message format.
+
+#### `amail_alias`
+
+Gives the session's own node an alias, a name a person can type ([bus.md §4.7](bus.md#47-node-aliases)), or lists who holds which alias. [hosted.md §9](hosted.md#9-node-aliases) sets the rules a bus enforces.
+
+| Parameter | Meaning |
+| :--- | :--- |
+| `name` | The alias to claim for `<self>`'s node. Lowercased; follows the `node` pattern |
+| `move` | Take a name another node holds, or one an ended session held. Only after the owner confirmed it in chat |
+| `release` | Give up `name` instead of claiming it |
+| `list` | Return the bus's alias table and change nothing |
+
+Result: `node` (`<self>`'s node), `aliases` (its aliases after the call), and `moved_from` (the node that held the name) when `move` took it. With `list`: `aliases`, an array of `alias`, `node`, `live`, `since`, and the holding session's address.
+
+Refusals, each `amail error: <reason>` naming the alias:
+
+| Case | Reason says |
+| :--- | :--- |
+| Malformed | It does not follow the `node` pattern |
+| Reserved | It equals a node name the owner uses, `any`, or a name the bus reserves |
+| Taken | Which node holds it and whether that session is live; pass `move` after the owner confirms |
+| Move without confirmation | The bus needs the owner's confirmation (a PIN or a prompt the client shows the user) |
+| No node of its own | This bus does not give sessions their own nodes |
 
 #### `amail_agents`
 

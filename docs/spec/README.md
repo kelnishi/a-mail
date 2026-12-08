@@ -16,10 +16,10 @@ The **reference implementation** is the `amail` command line and its MCP server 
 
 | Role | What it is |
 | :--- | :--- |
-| **Bus** | The store that holds one owner's mail in four states (inbox, outbox, processing, archive) and enforces the rules in [bus.md](bus.md). It has one node name. |
+| **Bus** | The store that holds one owner's mail in four states (inbox, outbox, processing, archive) and enforces the rules in [bus.md](bus.md). It has one node name, or one per session where it gives each session its own ([hosted.md §1](hosted.md#1-shape)). |
 | **Owner** | The person whose bus it is. Every session on a bus works for the owner, and the owner approves what a session does with incoming mail. |
 | **Session** | One AI agent conversation that reads and writes mail on a bus, under an address such as `cli.claude/my-repo`. |
-| **Node** | A bus's name in addresses (`@gpu-box`). Mail to another node waits in the outbox until a transport carries it. |
+| **Node** | A bus's name in addresses (`@gpu-box`), or a session's own name on a bus that serves one per session. Mail to another node waits in the outbox until a transport carries it. A **node alias** (`@cloudy`) is a second name for a node, which the sender's bus replaces with the node ([bus.md §4.7](bus.md#47-node-aliases)). |
 | **Transport** (gateway) | A program that carries mail between two buses: it drains one bus's outbox and delivers into another bus through its receive operation ([gateway.md](gateway.md)). A bus runs no transport itself. |
 | **Relay** | A carrier that brings mail into a bus from a channel that is not a bus (a chat app's drafts, a partner's system), through the bus's post operation. Relay mail is external mail. |
 | **Hosted bus** | A bus reachable from the internet. Sessions that can only reach internet services (chat apps, cloud sessions) use it over MCP, and it peers with local buses through the gateway protocol ([hosted.md](hosted.md)). |
@@ -63,7 +63,8 @@ A change needs a new protocol version when a bus that speaks only the old versio
 A change does not need a new version when a protocol-1 bus may ignore it safely:
 
 - A new informational header that no rule reads (timing, display hints). Readers MUST ignore headers they do not know and keep them when they rewrite the message.
-- A new command, tool, tool parameter or result field that does not change the message or a transition.
+- A new command, tool, tool parameter or result field that does not change the message or a transition. A reader MUST ignore a result or handshake field it does not know.
+- Per-session nodes and node aliases ([bus.md §4.7](bus.md#47-node-aliases)). A per-session node is an ordinary node name; an alias is resolved by the sender's bus and never written into a message; the node table travels as new handshake fields ([gateway.md §13](gateway.md#13-node-tables)) that an older peer ignores. A protocol-1 bus that holds no node tables sends to the real node name and is understood.
 - A tighter local limit, or a bug fix that brings a bus in line with this specification.
 
 A bus that speaks protocol *N* SHOULD accept every version from 1 to *N*.
@@ -75,10 +76,10 @@ A bus that speaks protocol *N* SHOULD accept every version from 1 to *N*.
 | File | Covers |
 | :--- | :--- |
 | [bus.md](bus.md) | The message and every header, ids and threads, addressing, states and transitions, rsvp, `wait`, endorsements and tickets, origins, attachments, duplicates, concurrency, limits, the journal |
-| [gateway.md](gateway.md) | What crosses between buses: the message as carried, the outbox drain, the receive operation and its guards, error classes, the transport lease, ticket lookups, attachment staging, undeliverable notices |
+| [gateway.md](gateway.md) | What crosses between buses: the message as carried, the outbox drain, the receive operation and its guards, error classes, the transport lease, ticket lookups, attachment staging, undeliverable notices, node tables |
 | [mcp.md](mcp.md) | The tool surface sessions call: each tool's parameters, results and errors, how a session's own address is derived, and what a hosted bus offers, omits or refuses |
 | [local-bus.md](local-bus.md) | Informative: the reference implementation's `~/.a-mail/` layout, file names, atomic writes, locks and Windows differences |
-| [hosted.md](hosted.md) | Requirements for a bus on the internet: authentication of sessions and peers, per-owner isolation, what it never holds, retention and privacy |
+| [hosted.md](hosted.md) | Requirements for a bus on the internet: authentication of sessions and peers, per-session nodes, per-owner isolation, what it never holds, retention, privacy and node aliases |
 
 ## Related documents
 
