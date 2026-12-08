@@ -9,8 +9,9 @@ A hosted bus follows every rule for a bus ([bus.md](bus.md)). Being reachable by
 - A hosted bus has its own node name, chosen by its owner. It MUST NOT take the name of any of the owner's local nodes, of a node a relay owns on any of the owner's buses, or `any`. An owner with two hosted buses gives them two names.
 - It holds mail in the four states of [bus.md §5](bus.md#5-states-and-transitions). Its outbox holds mail for the owner's local nodes until a transport carries it; mail delivered to it from those nodes goes through its receive operation, with every check of [gateway.md §4](gateway.md#4-the-receive-operation).
 - It writes and accepts bus protocol 1, and reports it in `amail_whoami` and in its lease handshake ([README.md](README.md#protocol-versions)).
-- **It runs nothing.** It MUST NOT start a harness, run a command, call a model, or act on a message's content for a session. It offers the tool surface of [mcp.md §3](mcp.md#3-which-tools-a-server-offers) for a hosted bus, and MUST NOT offer subagent runs.
-- **It is not one setting away from a local bus.** A deployment of a hosted bus MUST serve only the hosted surface. A host that starts a package's default command, or an operator who mistypes a flag, must not end up serving a bus with local tools on a public address. In the reference package, `amail mcp` is a local server and never a hosted bus.
+- **It runs nothing on a message's account.** Mail is untrusted until a session's owner approves it, so nothing a message says may start work. A hosted bus MUST NOT start a harness, run a command, call a model, or act on a message's content in response to mail. It offers the tool surface of [mcp.md §3](mcp.md#3-which-tools-a-server-offers) for a hosted bus, and MUST NOT offer subagent runs (`amail_invoke`, or `invoke: true` on a send).
+- **It is not one setting away from a local bus.** A public address MUST NOT serve a local MCP server's tools: a host that starts a package's default command, or an operator who mistypes a flag, must not end up serving a bus that runs subagents on the owner's machine. In the reference package, `amail mcp` is a local server and never a hosted bus.
+- **It may share an endpoint with its host's own tools.** A host MAY serve a hosted bus beside tools of its own, behind the same endpoint and sign-in, so the owner adds one connector. None of those tools may be one of a-mail's subagent tools, and none may act on a message's content. Those tools follow their host's own rules; this spec governs only the mail tools.
 
 ## 2. Authentication
 
@@ -25,6 +26,7 @@ A hosted bus MUST authenticate every MCP request and every gateway call, and MUS
 A session's credential decides which owner's bus it reaches; nothing in a tool's arguments can choose another.
 
 - `<self>` ([mcp.md §2](mcp.md#2-the-sessions-own-address)) comes from the connection: the harness from the client the credential was issued to, or the MCP client's `clientInfo`, and the UI `chat` for a chat app. A hosted bus MAY take a scope from a tool argument, since a remote session has no working directory.
+- Two remote sessions can state the same scope, and the second would then read the first one's replies. Where a hosted bus can tell sessions apart, it MAY bind a stated scope to the session that first used it, for as long as that session holds its credential, and refuse the scope to any other session.
 - Stated addresses (`from`, `agent`) are accepted only within the owner's bus, and refused where [mcp.md §2](mcp.md#2-the-sessions-own-address) refuses them.
 - Every chat of one app shares an address, and a chat is short-lived. So a chat finds its replies by thread rather than by inbox: `amail_send` returns the `thread_id`, and `amail_wait`, `amail_read` and `amail_list` reach the thread's replies. A chat that picks up an old thread finds it by listing its address's mail by subject.
 
@@ -34,10 +36,12 @@ The transport between a local bus and a hosted bus authenticates both ends: the 
 
 | Direction | Origin label the receiving bus records | Spends a ticket |
 | :--- | :--- | :--- |
-| Hosted bus → local bus | A label that is not `gateway:` or `ssh:`, such as `hosted:<node>` | No |
+| Hosted bus → local bus | A label that is not `gateway:` or `ssh:`: `hosted:<node>/<credential id>` | No |
 | Local bus → hosted bus | `gateway:<node>` when the hosted bus authenticated the peer as that owner's node | Only on the hosted bus's own endorsements, if it offers them |
 
 Mail from a hosted bus is external mail on the local bus. Its senders authenticated to a host the owner chose, not to the owner's fleet, and any client the owner gave a credential can write it. So it never spends a ticket, a local subagent run refuses it, and the receiving session summarizes it and asks its owner before acting ([POLICY.md](../POLICY.md)). A transport MUST NOT label hosted mail `gateway:` or `ssh:`.
+
+An owner who reads a hostile message needs to know which credential wrote it, to revoke that one. So the label SHOULD name the credential the writer authenticated with: `hosted:<node>/<credential id>`, where the id is one the hosted bus shows its owner, never the secret itself. The whole label stays within [bus.md §8](bus.md#8-origins)'s limit of 120 printable characters.
 
 ### 2.4 The local side's credential
 
