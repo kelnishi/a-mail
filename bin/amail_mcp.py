@@ -1283,11 +1283,12 @@ def _attachment_paths(core: Any, val: Any, cwd: Optional[str] = None) -> Optiona
         return None
     if not isinstance(val, list) or not all(isinstance(p, str) and p.strip() for p in val):
         raise core.AmailError("'attachments' must be a list of file or folder paths.")
+    base = cwd.strip() if isinstance(cwd, str) else ""
     out = []
     for p in val:
-        path = os.path.expanduser(str(p))
-        if cwd and not os.path.isabs(path):
-            path = os.path.join(cwd, path)
+        path = os.path.expanduser(p.strip())
+        if base and not os.path.isabs(path):
+            path = os.path.join(base, path)
         out.append(path)
     return out
 
@@ -1746,6 +1747,9 @@ def amail_wait(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessio
     woke_dt = core.now_local()
     if not arguments.get("keep_reply"):
         hit = core.archive_awaited_reply(home, hit, str(waiter) if waiter else None)
+        reply = hit.get("reply")
+        if isinstance(reply, dict) and reply.get("archived") and isinstance(reply.get("body"), str):
+            reply["untrusted_body"] = core.wrap_untrusted_body(reply["body"])
     if hit.get("event") == "replied":
         latency = core.loop_latency(home, hit, woke_dt)
         if latency:

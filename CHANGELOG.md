@@ -7,7 +7,7 @@ All notable changes to **a-mail** are documented in this file.
 ### Fixed
 
 - **`amail reply` attaches files** with `--attach PATH` (repeatable), and MCP `amail_reply` takes `attachments`, with the checks `send` applies: links, secret names and non-portable names refused, each file's size and SHA-256 recorded, a folder's `.git/` skipped. A reply that carried a file had to be written with `send --thread-id … --in-reply-to …` and its recipient worked out by hand ([#85](https://github.com/kelnishi/a-mail/issues/85)).
-- **`amail wait` shows an awaited reply's attachments.** When `wait` archived the reply to an `rsvp: yes` request, it returned the body alone, so the session never saw the files the reply named or the warning that they are untrusted. The reply's `body` carries the attachment listing that `check` and `read` show, `attachments` lists them, and the header-only summary names them.
+- **`amail wait` shows an awaited reply's attachments.** When `wait` archived the reply to an `rsvp: yes` request, it returned the body alone, so the session never saw the files the reply named or the warning that they are untrusted. The reply's `body` carries the attachment listing that `check` and `read` show, `attachments` lists them, and the header-only summary names them. MCP `amail_wait` adds `untrusted_body`, the body and listing inside the untrusted boundary, as `amail_read` does.
 - **A relative `attachments` path on MCP `amail_send` and `amail_reply` resolves against the call's `cwd`**, where it resolved against the MCP server's own directory, which is another workspace when one server serves several.
 
 ## [0.18.0] - 2026-12-07

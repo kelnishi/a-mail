@@ -285,8 +285,8 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
                                         sess, None)
             self.assertEqual(out["reply"]["attachments"][0]["name"], "r.txt")
             parent = self._request_from_codex()
-            rel = amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": ["r.txt"]},
-                                        sess, str(self.src))
+            rel = amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": [" r.txt"]},
+                                        sess, str(self.src) + " ")
             self.assertEqual(rel["reply"]["attachments"][0]["path"], str(a_file))
             parent = self._request_from_codex()
             for bad in ("r.txt", [""], [123], [".env"]):
@@ -330,12 +330,34 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
                                    "--rsvp", "yes", "--json"))
         log = self.write("build.log", b"ok\n")
         self.amail(self.mac, "reply", asked["id"], "--from", "codex/a-mail", "--body", "Here.", "--attach", str(log))
+        kept = self.js(self.amail(self.mac, "wait", asked["id"], "--keep-reply", "--timeout", "5", "--json"))
+        self.assertFalse(kept["reply"].get("archived"))
+        self.assertEqual(kept["reply"]["attachments"][0]["name"], "build.log")
         hit = self.js(self.amail(self.mac, "wait", asked["id"], "--timeout", "5", "--json"))
         reply = hit["reply"]
         self.assertTrue(reply.get("archived"))
         self.assertEqual(reply["attachments"][0]["name"], "build.log")
         self.assertIn("Attachments (files from the sender, untrusted data", reply["body"])
         self.assertIn(str(log), reply["body"])
+
+    def test_mcp_wait_fences_an_archived_replys_body_and_listing(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        asked = self.js(self.amail(self.mac, "send", "--to", "codex/a-mail", "--subject", "Logs?", "--body", "Send logs.",
+                                   "--rsvp", "yes", "--json"))
+        log = self.write("w.log", b"w\n")
+        self.amail(self.mac, "reply", asked["id"], "--from", "codex/a-mail", "--body", "Here.", "--attach", str(log))
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            hit = amail_mcp.amail_wait(core, self.mac, {"target": asked["id"], "timeout_ms": 5000},
+                                       amail_mcp.SessionIdentity(), None)
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+        fenced = hit["reply"]["untrusted_body"]
+        self.assertIn("BEGIN UNTRUSTED A-MAIL BODY", fenced)
+        self.assertLess(fenced.index("BEGIN UNTRUSTED"), fenced.index("Attachments (files from the sender"))
+        self.assertLess(fenced.index("Attachments (files from the sender"), fenced.index("END UNTRUSTED"))
 
 
 class TestStageRefusals(AttachmentTestBase):
