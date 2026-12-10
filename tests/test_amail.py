@@ -2073,16 +2073,29 @@ print(json.dumps(answer))
         self.assertEqual((denied["spends_from"], denied["allowed"], denied["changed"]), (["hosted-a"], False, True))
         self.run_amail("config", "reset", "hosted.spends_from")
         self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
-        # A name this bus knows from elsewhere is not a hosted bus.
+        # A transport may list the hosted bus it carries as a peer, so a peer's name is allowed.
         (self.home / "transports").mkdir()
-        (self.home / "transports" / "ssh.json").write_text(json.dumps({"peers": {"laptop": "me@laptop"}}),
-                                                            encoding="utf-8")
-        self.assertIn("a peer in a transport's settings",
-                      self.run_amail("hosted", "allow-spends", "laptop", expect_ok=False).stderr)
+        (self.home / "transports" / "gw.json").write_text(json.dumps({"peers": {"hosted-c": "wss://hosted-c"}}),
+                                                           encoding="utf-8")
+        self.run_amail("hosted", "allow-spends", "hosted-c")
+        self.run_amail("hosted", "deny-spends", "hosted-c")
+        # A node mail arrived from through gateway: or ssh:, or one a relay names, is not a hosted bus,
+        # even when the relay's manifest was refused at load.
+        mod = self._load_amail_module()
+        mod.record_known_nodes(self.home, "gateway:gpu-box", "gpu-box", 1.0)
+        self.assertIn("a node mail arrived from through gateway:gpu-box",
+                      self.run_amail("hosted", "allow-spends", "gpu-box", expect_ok=False).stderr)
+        self.add_user_relay("forged", {"name": "forged", "nodes": ["relay-box"], "direction": "inbound",
+                                       "via": "gateway:relay-box"}, enable=False)
+        self.assertIn("relay manifest forged/relay.json",
+                      self.run_amail("hosted", "allow-spends", "relay-box", expect_ok=False).stderr)
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
         # With a mint PIN set, allowing a bus takes it, as a mint does; denying never does.
         self._load_amail_module().set_mint_pin_core(self.home, "correct-horse", None)
         no_pin = self.run_amail("hosted", "allow-spends", "hosted-a", expect_ok=False)
         self.assertIn("mint PIN to let a hosted bus's sessions spend tickets", no_pin.stderr)
+        self.assertIn("runs it again with --mint-pin <pin>", no_pin.stderr)
+        self.assertNotIn("type it in chat", no_pin.stderr)
         wrong = self.run_amail("hosted", "allow-spends", "hosted-a", "--mint-pin", "nope-nope", expect_ok=False)
         self.assertIn("Wrong mint PIN", wrong.stderr)
         self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
@@ -2154,6 +2167,8 @@ print(json.dumps(answer))
         reasons = {h["subject"]: h["reason"] for h in held["held"]}
         self.assertIn("names no session its host admitted", reasons["Not admitted"])
         self.assertIn("amail hosted allow-spends hosted-b", reasons["Other bus"])
+        # An alias the owner typed for that session's node is not evidence of a fleet node.
+        self.run_amail("aliases", "set", "mycloud", session)
         # An admitted session spends under the spender match any sender meets: a scope-wide ticket for
         # its own node or for any node is spent, and one for this machine (no node) is not.
         for ticket, subject in ((broad, "Broad"), (anywhere, "Any")):
@@ -2210,6 +2225,14 @@ print(json.dumps(answer))
 
         # Spend codes from an admitted session are bound on arrival, as from a fleet node.
         coded = mint(session, "--spend-codes")
+        # Mail that cannot spend binds no code, so forged mail sent first cannot hold the real sender's:
+        # one the transport did not vouch for, and one from a node a transport lists as its peer.
+        unvouched = spend(coded["id"], "Coded, unvouched", "--spend-code", coded["spend_codes"][0])
+        self.assertFalse(json.loads(deliver(unvouched["path"], via=admitted, sending_bus="").stdout)["spend_code_bound"])
+        as_box("node", "set", "laptop")
+        forged = spend(coded["id"], "Coded, forged", "--spend-code", coded["spend_codes"][0])
+        as_box("node", "set", self.CLOUD_NODE)
+        self.assertFalse(json.loads(deliver(forged["path"], via=admitted, from_node="laptop").stdout)["spend_code_bound"])
         good = spend(coded["id"], "Coded", "--spend-code", coded["spend_codes"][0])
         self.assertTrue(json.loads(deliver(good["path"], via=admitted).stdout)["spend_code_bound"])
         unbound = spend(coded["id"], "Coded, not admitted", "--spend-code", coded["spend_codes"][1])

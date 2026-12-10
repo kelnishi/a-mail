@@ -115,13 +115,13 @@ The switch trusts the host's admission: the host says the owner approved each su
 
 - its label carries an admission id, and names a hosted bus the owner allowed;
 - its transport vouched for the sender's node: it checked the node against the hosted bus's node table and passed `receive --sending-bus <bus> --expected-from-node <node>`;
-- its sender is valid. A hosted bus names each session by a node of its own, so mail whose `from` names this machine's node, the hosted bus's own node, a relay's node, a node an alias or a transport's settings name, or a node mail arrived from another way (`gateway:`, `ssh:`, another hosted bus) is forged, and the claim's reason says which origin the node belongs to;
+- its sender is valid. A hosted bus names each session by a node of its own, so mail whose `from` names this machine's node, the hosted bus's own node, a relay's node, a node a transport's settings name, or a node mail arrived from another way (`gateway:`, `ssh:`, another hosted bus) is forged, and the claim's reason says which origin the node belongs to;
 - the endorsement's spender matches the sender, as for any request from another node: `claude/my-repo@any` or `claude/my-repo@cloud-08bdbfaaaa6c41e2` serves `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. A spender with no node means this machine, so `claude/my-repo` does not;
 - it passes every other check a request from another node gets.
 
 A spender's breadth reaches hosted sessions too. A spender without a UI or a scope matches every admitted session of that harness, on any UI and in any project its host gives it, so `claude@any` serves a chat app's session as well as a cloud CLI's. An `@any` ticket's count, and a standing endorsement's `--max-requests`, are shared by every node that can spend it, admitted cloud sessions included, so one session can use up what the others were meant to have. To limit that, mint for the session's own node, name the UI and the scope, or give a ticket count.
 
-The claim records the admission id in the endorsement's claim and in the journal's `claimed` record, so the owner can revoke that admission on the host. Revoking it there stops new mail from carrying it, but mail already written keeps its label; `amail hosted deny-spends <bus>` stops every later claim from that bus. A spend code from an admitted session is bound on arrival, as from a fleet node, and a request the claim holds gives its code back. Nothing else changes: a hosted bus runs no subagents, and a local subagent run refuses hosted mail, admitted or not.
+The claim records the admission id in the endorsement's claim and in the journal's `claimed` record, so the owner can revoke that admission on the host. Revoking it there stops new mail from carrying it, but mail already written keeps its label; `amail hosted deny-spends <bus>` stops every later claim from that bus. A spend code from an admitted session is bound on arrival, as from a fleet node, but only when the request passes the checks above that do not depend on the endorsement, so forged mail sent first cannot take the code. A request the claim holds gives its code back. Nothing else changes: a hosted bus runs no subagents, and a local subagent run refuses hosted mail, admitted or not.
 
 ## Attachments
 
@@ -230,7 +230,7 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; a valid unused spend code where required (checked on this machine; for a minter on another node, at its `receive` and `claim`) | `amail send --ticket` |
-| A spend code from another node is bound to its ticket on arrival and never filed; only an authenticated origin (`gateway:<node>`, `ssh:<node>`) or an admitted hosted session the owner allowed binds one | `amail receive` |
+| A spend code from another node is bound to its ticket on arrival and never filed; only mail whose origin may spend binds one: an authenticated origin (`gateway:<node>`, `ssh:<node>`) whose node `from` names, or a vouched-for, valid admitted hosted session the owner allowed | `amail receive` |
 | A request from another node is claimed only through `gateway:<node>` or `ssh:<node>`, from that node, for a spender naming that node or `any`; or from a hosted session its host admitted, on a hosted bus the owner allowed, from a node no other origin claims, for a spender naming that node or `any` | `amail claim` |
 | Only the owner lets a hosted bus's admitted sessions spend: no MCP tool or `config set` can, and the mint PIN guards it where one is set | `amail hosted allow-spends` |
 | Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |

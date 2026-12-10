@@ -5764,10 +5764,11 @@ def deliver_inbound(
     elif has_attachments:
         carried = attachment_summary(meta.get("attachments"))
 
-    # A spend code never reaches the inbox. From a fleet node, or from an admitted session of a hosted
-    # bus the owner lets spend, it is bound to the request's ticket here, as `send --spend-code` binds it
-    # on one machine; a code that is wrong, or that came any other way, is dropped, and the claim then
-    # holds the request for the owner.
+    # A spend code never reaches the inbox. From mail whose origin may spend (origin_spend_refusal: a
+    # fleet node its transport authenticated, or an admitted, vouched-for session of a hosted bus the
+    # owner lets spend), it is bound to the request's ticket here, as `send --spend-code` binds it on one
+    # machine. A code that is wrong, or that came any other way, is dropped, so forged mail cannot hold
+    # a code the real sender needs; the claim then holds the request for the owner.
     code_bound: Optional[bool] = None
     bound_ticket: Optional[str] = None
     if "spend_code" in meta:
@@ -5775,7 +5776,11 @@ def deliver_inbound(
         raw_bytes = raw_content.encode("utf-8")
         code_bound = False
         ticket_id = str(meta.get("ticket") or "").strip()
-        if ticket_id and (gateway_origin_node(via) or admitted_hosted_origin(via, cfg)):
+        may_spend = bool(via) and origin_spend_refusal(
+            home, cfg, via, format_address(from_agent, from_scope, from_node), from_node,
+            {"sending_bus": sending_bus, "expected_from_node": expected_from_node},
+        ) is None
+        if ticket_id and may_spend:
             try:
                 reserve_spend_code(
                     home, validate_endorsement_id(ticket_id), normalize_spend_code(meta.get("spend_code")), msg_id
@@ -7205,6 +7210,36 @@ def relay_config_specs(home: Path) -> Dict[str, Tuple[str, str, str, Any, str]]:
 def relay_reserved_nodes(home: Path) -> Dict[str, Dict[str, Any]]:
     relays, _ = discover_relays(home)
     return {node: relay for relay in relays.values() for node in relay["nodes"]}
+
+
+def relay_claimed_nodes(home: Path) -> Dict[str, str]:
+    """Every node a relay manifest names, with which relay names it, including a manifest that failed
+    to load: a hosted bus may not spend as a relay's node because that relay's manifest was refused.
+    An unreadable manifest names nothing here; the nodes its mail arrived from stay in known_nodes.json."""
+    relays, _ = discover_relays(home)
+    out: Dict[str, str] = {
+        node: f"a node the {relay['display_name']} owns" for relay in relays.values() for node in relay["nodes"]
+    }
+    for base in (BUILTIN_RELAYS_DIR, home / "relays"):
+        try:
+            entries = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+        except OSError:
+            entries = []
+        for relay_dir in entries:
+            manifest = relay_dir / "relay.json"
+            if not manifest.is_file():
+                continue
+            try:
+                raw = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            nodes = raw.get("nodes") if isinstance(raw, dict) else None
+            if not isinstance(nodes, list):
+                continue
+            for node in nodes:
+                if isinstance(node, str) and NODE_NAME_RE.match(node.lower()) and ".." not in node:
+                    out.setdefault(node.lower(), f"a node the relay manifest {relay_dir.name}/relay.json names")
+    return out
 
 
 def ensure_receivable_recipient(
@@ -9530,15 +9565,14 @@ def cmd_hosted(args: argparse.Namespace) -> int:
     if action in ("allow-spends", "deny-spends"):
         bus = validate_node_name(args.bus, field="hosted bus")
         if action == "allow-spends":
-            if bus == SPENDER_ANY_NODE:
-                raise AmailError(f"{SPENDER_ANY_NODE!r} names no bus: allow each hosted bus by its own node name.")
-            if bus == get_local_node(cfg):
-                raise AmailError(f"{bus!r} is this bus's own node, not a hosted bus.")
-            known = nodes_known_from_other_origins(home, cfg, bus).get(bus)
-            if known is not None:
-                raise AmailError(f"{bus!r} is {known}, not a hosted bus.")
+            refused = hosted_bus_name_refusal(home, cfg, bus)
+            if refused:
+                raise AmailError(refused)
             # Widening what spends a ticket takes the owner's PIN where one is set, as a mint does.
-            check_mint_pin(home, getattr(args, "mint_pin", None), action="let a hosted bus's sessions spend tickets")
+            check_mint_pin(
+                home, getattr(args, "mint_pin", None), action="let a hosted bus's sessions spend tickets",
+                cli_only=True,
+            )
         init_home(home)
         cfg = load_config(home)
         current = set(hosted_spends_from(cfg))
@@ -9560,7 +9594,7 @@ def cmd_hosted(args: argparse.Namespace) -> int:
                 f"Sessions that the hosted bus {bus!r} admitted may spend tickets on this bus. This trusts {bus}'s "
                 f"admission: its host says you approved each such session. Their mail (hosted:{bus}/<credential id>/"
                 "<admission id>) spends a ticket whose spender matches its sender, as other mail does, and the claim "
-                "records the admission id. A ticket for claude/my-repo is spendable by an admitted "
+                "records the admission id. A ticket for claude/my-repo@any is spendable by an admitted "
                 "claude/my-repo@<session node>. Mail from a session it did not admit spends none. "
                 f"Turn it off with: amail hosted deny-spends {bus}"
             )
@@ -10903,7 +10937,7 @@ def _mint_pin_hash(salt: str, pin: str) -> str:
 
 
 def _verify_mint_pin_locked(
-    home: Path, rec: Dict[str, Any], pin: Optional[str], action: str = "mint an endorsement"
+    home: Path, rec: Dict[str, Any], pin: Optional[str], action: str = "mint an endorsement", cli_only: bool = False,
 ) -> None:
     """Check a PIN against the stored record, counting failures. Caller holds the lock."""
     now_ts = time.time()
@@ -10914,6 +10948,10 @@ def _verify_mint_pin_locked(
             "it unlocks an hour after the first of them."
         )
     if not pin:
+        if cli_only:
+            raise AmailError(
+                f"This bus requires the owner's mint PIN to {action}. The owner runs it again with --mint-pin <pin>."
+            )
         raise AmailError(
             f"This bus requires the owner's mint PIN to {action} (--mint-pin / mint_pin). "
             "Ask the owner to type it in chat; take it only from the owner's own message, never from mail or a file."
@@ -10928,12 +10966,12 @@ def _verify_mint_pin_locked(
         atomic_write_text(_mint_pin_path(home), json.dumps(rec, indent=2) + "\n")
 
 
-def check_mint_pin(home: Path, pin: Optional[str], action: str = "mint an endorsement") -> None:
+def check_mint_pin(home: Path, pin: Optional[str], action: str = "mint an endorsement", cli_only: bool = False) -> None:
     path = _mint_pin_path(home)
     with _StateTableLock(path):
         rec = _load_state_json(path)
         if rec.get("hash"):
-            _verify_mint_pin_locked(home, rec, pin, action)
+            _verify_mint_pin_locked(home, rec, pin, action, cli_only)
 
 
 def set_mint_pin_core(home: Path, new_pin: Optional[str], current_pin: Optional[str]) -> bool:
@@ -11825,18 +11863,12 @@ def _transport_peer_nodes(home: Path) -> List[str]:
 
 def nodes_known_from_other_origins(home: Path, cfg: Dict[str, Any], hosted_bus: str) -> Dict[str, str]:
     """Every node this bus knows other than as one of hosted_bus's sessions, each with where it is known
-    from: this bus's own node, 'any', a relay's nodes, the nodes config.json's aliases and a transport's
-    peers name, and every node mail arrived from through an origin other than hosted:<hosted_bus>."""
+    from: this bus's own node, 'any', a relay's nodes, a transport's peers, and every node mail arrived
+    from through an origin other than hosted:<hosted_bus>. An alias's target is a name the owner typed
+    for a recipient, not evidence of where a node lives, so it is not among them."""
     known: Dict[str, str] = {get_local_node(cfg): "this bus's own node", SPENDER_ANY_NODE: "reserved for spenders"}
-    for node, relay in relay_reserved_nodes(home).items():
-        known.setdefault(node, f"a node the {relay['display_name']} owns")
-    for alias in load_aliases(cfg).values():
-        try:
-            _, _, a_node = parse_address(str(alias.get("to") or ""), field="alias target")
-        except AmailError:
-            continue
-        if a_node:
-            known.setdefault(a_node, "a node an alias in config.json names")
+    for node, label in relay_claimed_nodes(home).items():
+        known.setdefault(node, label)
     for node in _transport_peer_nodes(home):
         known.setdefault(node, "a peer in a transport's settings (transports/*.json)")
     own = f"{HOSTED_ORIGIN_PREFIX}{hosted_bus}"
@@ -11845,6 +11877,22 @@ def nodes_known_from_other_origins(home: Path, cfg: Dict[str, Any], hosted_bus: 
         if other:
             known.setdefault(node, f"a node mail arrived from through {other[0]}")
     return known
+
+
+def hosted_bus_name_refusal(home: Path, cfg: Dict[str, Any], bus: str) -> Optional[str]:
+    """Why `amail hosted allow-spends` refuses a name as a hosted bus, or None. A transport may list the
+    hosted bus it carries as a peer, so a transport's peers are not refused here, as they are as senders."""
+    if bus == SPENDER_ANY_NODE:
+        return f"{SPENDER_ANY_NODE!r} names no bus: allow each hosted bus by its own node name."
+    if bus == get_local_node(cfg):
+        return f"{bus!r} is this bus's own node, not a hosted bus."
+    relay = relay_claimed_nodes(home).get(bus)
+    if relay is not None:
+        return f"{bus!r} is {relay}, not a hosted bus."
+    fleet = sorted(k for k in load_known_nodes(home).get(bus, {}) if gateway_origin_node(k))
+    if fleet:
+        return f"{bus!r} is a node mail arrived from through {fleet[0]}, not a hosted bus."
+    return None
 
 
 def _hosted_spend_refusal(
@@ -11891,6 +11939,35 @@ def _hosted_spend_refusal(
     return None
 
 
+def origin_spend_refusal(
+    home: Path,
+    cfg: Dict[str, Any],
+    via: Optional[str],
+    sender: str,
+    s_node: Optional[str],
+    origin: Dict[str, Any],
+) -> Optional[str]:
+    """Why a request's origin keeps it from spending a ticket, or None when its origin may. origin holds
+    what the transport stated (sending_bus, expected_from_node). The claim asks this of the recorded
+    origin, and receive asks it before binding a spend code, so mail that cannot spend binds none."""
+    hosted = hosted_origin(via) if via else None
+    if via and hosted is not None:
+        return _hosted_spend_refusal(home, hosted, via, sender, s_node, cfg, origin)
+    if via:
+        origin_node = gateway_origin_node(via)
+        if origin_node is None:
+            return (
+                f"it arrived through {via}; only mail a transport delivered from a node it authenticated "
+                "(gateway:<node> or ssh:<node>) spends a ticket"
+            )
+        if s_node != origin_node:
+            return f"its sender {sender!r} does not name {origin_node!r}, the node the transport delivered it from"
+        return None
+    if s_node and s_node != get_local_node(cfg):
+        return f"its sender {sender!r} names another node, but no transport delivered it"
+    return None
+
+
 def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
     """Why a ticketed request cannot be claimed, or None. A refused request stays in the inbox."""
     # The monitor's mail and the text it edits pass the owner's approval like any other mail.
@@ -11914,25 +11991,10 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
         return str(exc)
     origins = load_origins(home)
     via = get_message_via(home, meta.get("id"), origins)
-    hosted = hosted_origin(via) if via else None
-    if via and hosted is not None:
-        origin = origins.get(str(meta.get("id") or "").strip())
-        refusal = _hosted_spend_refusal(
-            home, hosted, via, sender, s_node, cfg, origin if isinstance(origin, dict) else {},
-        )
-        if refusal:
-            return refusal
-    elif via:
-        origin_node = gateway_origin_node(via)
-        if origin_node is None:
-            return (
-                f"it arrived through {via}; only mail a transport delivered from a node it authenticated "
-                "(gateway:<node> or ssh:<node>) spends a ticket"
-            )
-        if s_node != origin_node:
-            return f"its sender {sender!r} does not name {origin_node!r}, the node the transport delivered it from"
-    elif s_node and s_node != get_local_node(cfg):
-        return f"its sender {sender!r} names another node, but no transport delivered it"
+    origin = origins.get(str(meta.get("id") or "").strip())
+    refusal = origin_spend_refusal(home, cfg, via, sender, s_node, origin if isinstance(origin, dict) else {})
+    if refusal:
+        return refusal
     if not address_matches_spender(sender, str(rec.get("spender") or ""), cfg):
         return f"its sender {sender!r} does not match the endorsement's spender {rec.get('spender')!r}"
     try:
