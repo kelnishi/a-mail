@@ -12,7 +12,7 @@ A hosted bus follows every rule for a bus ([bus.md](bus.md)). Being reachable by
   - is unique among every name the owner's buses use, nodes and aliases alike;
   - is never given to another session ([§9](#9-node-aliases));
   - is published, with its aliases, in the bus's node table ([gateway.md §13](gateway.md#13-node-tables));
-  - reaches only peers that advertise `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)): mail from it to any other peer is refused at send. A reference bus advertises none, so a session reaches a reference bus only by sending from the hosted bus's own node.
+  - is the node the session sends from, to any peer: a transport that authenticated the hosted bus carries the mail with that node as the expected sender node ([gateway.md §13.1](gateway.md#131-the-capability)).
 - It holds mail in the four states of [bus.md §5](bus.md#5-states-and-transitions). Its outbox holds mail for the owner's local nodes until a transport carries it; mail delivered to it from those nodes goes through its receive operation, with every check of [gateway.md §4](gateway.md#4-the-receive-operation).
 - It writes and accepts bus protocol 1, and reports it in `amail_whoami` and in its lease handshake ([README.md](README.md#protocol-versions)).
 - **It runs nothing on a message's account.** Mail is untrusted until a session's owner approves it, so nothing a message says may start work. A hosted bus MUST NOT start a harness, run a command, call a model, or act on a message's content in response to mail. It offers the tool surface of [mcp.md §3](mcp.md#3-which-tools-a-server-offers) for a hosted bus, and MUST NOT offer subagent runs (`amail_invoke`, or `invoke: true` on a send).
@@ -42,15 +42,22 @@ The transport between a local bus and a hosted bus authenticates both ends: the 
 
 | Direction | Origin label the receiving bus records | Spends a ticket |
 | :--- | :--- | :--- |
-| Hosted bus → local bus | A label that is not `gateway:` or `ssh:`: `hosted:<bus>/<credential id>` (SHOULD), else `hosted:<bus>` | No |
+| Hosted bus → local bus | A label that is not `gateway:` or `ssh:`: `hosted:<bus>/<credential id>/<admission id>` for an admitted session (SHOULD), else `hosted:<bus>/<credential id>` (SHOULD), else `hosted:<bus>` | Only from an admitted session, where the local bus's owner enabled spends from `<bus>`, on an endorsement naming that session's exact address ([bus.md §9.4](bus.md#94-between-nodes)) |
 | Local bus → hosted bus | `gateway:<node>` when the hosted bus authenticated the peer as that owner's node | Only on the hosted bus's own endorsements, if it offers them |
 
-Mail from a hosted bus is external mail on the local bus. Its senders authenticated to a host the owner chose, not to the owner's fleet, and any client the owner gave a credential can write it. So it never spends a ticket, a local subagent run refuses it, and the receiving session summarizes it and asks its owner before acting ([POLICY.md](../POLICY.md)). A transport MUST NOT label hosted mail `gateway:` or `ssh:`.
+Mail from a hosted bus is external mail on the local bus. Its senders authenticated to a host the owner chose, not to the owner's fleet, and any client the owner gave a credential can write it. So a local subagent run refuses it, and the receiving session summarizes it and asks its owner before acting ([POLICY.md](../POLICY.md)). It spends no ticket, except from an admitted session under the owner's opt-in (below). A transport MUST NOT label hosted mail `gateway:` or `ssh:`.
 
 An owner who reads a hostile message needs to know which credential wrote it, to revoke that one. So the label SHOULD name the credential the writer authenticated with: `hosted:<bus>/<credential id>`, where `<bus>` is the hosted bus's own node (its table's `bus`, never a session's node) and the id is one the hosted bus shows its owner, never the secret itself. A transport that has no credential id uses `hosted:<bus>`.
 
 - The hosted bus records the credential id with each message at send, and its outbox `list` returns it as `credential_id` ([gateway.md §3](gateway.md#3-draining-the-outbox)). The id never changes for that message, so a retry carries the same label and the receiving bus's duplicate check matches it ([bus.md §11](bus.md#11-duplicates-and-idempotency)).
-- The whole label stays within [bus.md §8](bus.md#8-origins)'s limit of 120 printable characters. A hosted bus issues credential ids that fit: at most 48 characters from letters, digits, `.`, `_` and `-`.
+- The whole label stays within [bus.md §8](bus.md#8-origins)'s limit of 120 printable characters. A hosted bus issues credential and admission ids that fit beside its node name: each at most 48 characters from letters, digits, `.`, `_` and `-`.
+
+**Admitted sessions.** A credential many clients share tells the owner nothing about which client wrote a message. A host that approves each session separately can say which one did, and the owner approved that session. A session is **admitted** when the host verified, for that session, the owner's approval of the session itself (not only of the credential it presented), and the host can revoke that approval.
+
+- The hosted bus records the admission's id with each message an admitted session sends, and its outbox `list` returns it as `admission_id` beside `credential_id`. Like the credential id, it never changes for that message. The transport then labels the message `hosted:<bus>/<credential id>/<admission id>`. Mail from a session that is not admitted carries no admission id.
+- A local bus lets such mail spend a ticket only where its owner enabled spends from that hosted bus, and only on an endorsement whose spender is the sending session's exact address, node included ([bus.md §9.4](bus.md#94-between-nodes)). The switch trusts the host's admission. The owner sets it, per hosted bus, off until set; a bus MUST NOT let a message or a session's tool turn it on.
+- A hosted bus that offers endorsements ([mcp.md §3](mcp.md#3-which-tools-a-server-offers)) MAY let an admitted session mint them. Minting is a separate permission the host sets per session, off until set.
+- Admission changes nothing else. A hosted bus offers no subagent runs (§1), runs nothing on a message's account, and a local subagent run refuses admitted mail as it refuses all hosted mail.
 
 ### 2.4 The local side's credential
 

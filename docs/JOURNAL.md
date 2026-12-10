@@ -13,7 +13,7 @@ A bus operation appends one record per event it causes: a claim appends `picked_
 | `sent` | `send`, `reply`, a subagent's reply | `→ inbox` for a local recipient, `→ outbox` for another node | `delivery`, `target_node`, `in_reply_to`, `reply_to`, `rsvp`, `priority`, `ticket`, `requested_model`, `attachments` |
 | `delivered` | `receive`, `post` (a transport or relay) | `→ inbox` | `ticket`, `spend_code_bound`, `in_reply_to`, `rsvp`, `attachments` |
 | `picked_up` | `move … processing`, `claim`, `invoke` | `inbox → processing` | `picked_up_by` (`move`, `claim`, `invoke`), `folder`, `endorsement` or `invocation` |
-| `claimed` | `claim` | `inbox → processing` | `endorsement`, `ticket`, `untagged`, `tickets_left`, `standing`, `recovered` |
+| `claimed` | `claim` | `inbox → processing` | `endorsement`, `ticket`, `untagged`, `admission_id` (a hosted session's admission, [ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)), `tickets_left`, `standing`, `recovered` |
 | `released` | `claim --release` | `processing → inbox` | `endorsement`, `reason`, `tickets_left` |
 | `archived` | `reply`, `close`, `reject`, `move … archive`, a transport's forward, a reply wait | `→ archive` | `folder`, `note`, `reason`, `reply_id`, `invocation` |
 | `retracted` | `retract` | `inbox → archive` or `outbox → archive` | `folder`, `reason`, `forced` |

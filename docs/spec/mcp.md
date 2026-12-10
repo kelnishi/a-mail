@@ -52,7 +52,7 @@ A local MCP server offers every tool marked Required. A hosted bus cannot run ha
 | `amail_wait` | Required | Required |
 | `amail_agents` | Required | Recommended |
 | `amail_alias`, `amail_aliases` | Optional | Recommended where the bus gives each session its own node |
-| `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending` | Recommended | Optional. If offered, they follow [bus.md §9](bus.md#9-endorsements-and-tickets) |
+| `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending` | Recommended | Optional. If offered, they follow [bus.md §9](bus.md#9-endorsements-and-tickets); an admitted session mints with `amail_endorse` where the host gave it that permission ([hosted.md §2.3](hosted.md#23-peers)) |
 | `amail_invoke`, `amail_invocation` | Optional (the reference offers them, off until the owner enables subagents) | MUST NOT run anything. SHOULD omit both from `tools/list` |
 | `amail_relays`, `amail_post` | Optional | Optional |
 | `amail_journal`, `amail_report` | Optional | Optional |

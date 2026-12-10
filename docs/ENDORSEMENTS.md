@@ -53,6 +53,7 @@ The spender is a standard address, and a part it leaves out is not compared. The
 | `t3.claude/my-repo` | a Claude session in that project under T3 Code |
 | `claude/my-repo@gpu-box` | a Claude session in that project on the node `gpu-box`, through a transport ([Between nodes](#between-nodes)) |
 | `claude/my-repo@any` | a Claude session in that project on this machine or any node a transport delivers from |
+| `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2` | that one session, on its own node on a hosted bus, when the owner let that hosted bus's admitted sessions spend ([Hosted sessions](#hosted-sessions)) |
 
 A spender with no node means this machine, and so does this machine's own node name. `any` is reserved for spenders: `amail node set any` and a message to `@any` are refused.
 
@@ -94,9 +95,30 @@ A session on another node cannot read the minter's bus, so a transport carries b
 1. **Lookup.** The transport holding the lease offers its command when it takes the lease, and the owner can override it with `transport.ticket_lookup`, a JSON argument array ([RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#configuration)). a-mail runs it as `<command...> <node> --for <the asker's derived address, without a node>`, never through a shell, and waits 8 seconds at most. The transport puts the question to that node, which answers from `amail endorse --list --for <address>@<asking node> --json`, naming the asking node itself from the peer it authenticated. The command prints `{"node", "endorsements", "reason"}`, each endorsement with `id`, `minter`, `words`, `standing`, `tickets_left`, `expires_at`, `requires_spend_code`, `covers_untagged` and `accepts_attachments`. A node whose answer lacks `covers_untagged` takes only ticketed requests, so the asker reports that a plain request spends nothing; one whose answer lacks `accepts_attachments` takes no request with attachments. A failure, a timeout, output that is not this JSON, or an empty list means no ticket, with a reason. A transport's command may need to reach a local service or key that a sandboxed shell cannot, so the MCP server is the reliable caller.
 2. **Asking.** `amail expect --list --node <node>` (MCP `amail_tickets` with `node`) shows the answer, each endorsement with the `address` to send to, `<minter>@<node>`. A plain `send` to another node runs the same lookup when one is configured and reports `ticket_available`, or `ticket_lookup` with the reason.
 3. **Spending.** `send --ticket <id> --to <minter>@<node>` spools the request to `outbox/<node>/` with its `ticket:` header. `--to` is required, since the endorsement is not on the asker's bus, and so is the asker's owner's yes, as on one machine. The asker's a-mail cannot check the ticket; the minter's `claim` does.
-4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin says the transport authenticated the sending node (`gateway:<node>` or `ssh:<node>`; [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#origin-labels-and-what-they-prove)), its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included. The reply goes to the sender only, through the outbox, and carries no ticket.
+4. **Claiming.** The minter's `claim` takes a ticketed request a transport delivered when its origin says the transport authenticated the sending node (`gateway:<node>` or `ssh:<node>`; [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#origin-labels-and-what-they-prove)), its `from` names that node, and the spender names that node or `any`, along with the checks a local request gets. A relay or guest origin never qualifies, `any` included, and mail from a hosted bus qualifies only as [Hosted sessions](#hosted-sessions) says. The reply goes to the sender only, through the outbox, and carries no ticket.
 
 Spend codes travel with the request. `send --spend-code` writes `spend_code:` into the spooled file; the minter's `receive` binds the code to the ticket and removes the line before filing; and the sender's copy loses it on any move to the archive, delivered or not. A wrong code is dropped, and the claim holds the request. An undelivered request leaves its code unspent.
+
+## Hosted sessions
+
+A hosted bus serves chat apps and cloud sessions that cannot reach a local bus ([spec/hosted.md](spec/hosted.md)). Any client the owner gave its credential can write its mail, so by default that mail spends no ticket. Some hosts admit each session by hand: the session shows a short code, and the owner approves that session on the host's page and sets its limits. Such a host can say which session wrote a message, and the owner approved that session, not just a shared credential. The transport labels its mail `hosted:<bus>/<credential id>/<admission id>`.
+
+Whether that admission is enough is the owner's call, made once per hosted bus, from a terminal:
+
+```bash
+~/.a-mail/bin/amail hosted allow-spends hosted-a   # prints what it enables and how to turn it off
+~/.a-mail/bin/amail hosted                          # which hosted buses' sessions may spend
+~/.a-mail/bin/amail hosted deny-spends hosted-a
+```
+
+The switch trusts the host's admission: the host says the owner approved each such session. No MCP tool changes it, `amail config set` refuses its key (`hosted.spends_from`), and a read-only subagent cannot run it, so a session cannot widen what spends a ticket. With it on, the minter's `claim` takes a request from a hosted session only when:
+
+- its label carries an admission id, and names a hosted bus the owner allowed;
+- its `from` names the session's own node, not the hosted bus's shared node or this machine's;
+- the endorsement's spender is that session's exact address, node included: `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`, not `claude/my-repo@cloud-08bdbfaaaa6c41e2` and not `@any`. A hosted bus never gives one session's node to another, so that spender names one session;
+- it passes every other check a request from another node gets.
+
+The claim records the admission id in the endorsement's claim and in the journal's `claimed` record, so the owner can revoke that admission on the host. A spend code from an admitted session is bound on arrival, as from a fleet node. Nothing else changes: a hosted bus runs no subagents, and a local subagent run refuses hosted mail, admitted or not.
 
 ## Attachments
 
@@ -133,7 +155,7 @@ The claim is recorded before the message moves. After a crash between the two, t
 
 A ticketed request is **held**, left in the inbox for the usual approval, when:
 
-- it has a recorded origin other than `gateway:<node>` or `ssh:<node>`, such as a relay or a guest pass;
+- it has a recorded origin other than `gateway:<node>` or `ssh:<node>`, such as a relay or a guest pass, unless it is hosted mail that [Hosted sessions](#hosted-sessions) lets spend;
 - its `from` names a node other than the one the transport delivered it from, or names another node with no transport at all;
 - its `from` does not match the spender;
 - its `to` does not reach the minter;
@@ -205,8 +227,9 @@ Between machines, the transport proves the sending node (`receive --expected-fro
 | An expiry warning once per expiry | `amail claim` |
 | The minter is the minting session; no minting inside a subagent | `amail endorse` |
 | Spender and recipient match; no `--from`; a valid unused spend code where required (checked on this machine; for a minter on another node, at its `receive` and `claim`) | `amail send --ticket` |
-| A spend code from another node is bound to its ticket on arrival and never filed; only an authenticated origin (`gateway:<node>`, `ssh:<node>`) binds one | `amail receive` |
-| A request from another node is claimed only through `gateway:<node>` or `ssh:<node>`, from that node, for a spender naming that node or `any` | `amail claim` |
+| A spend code from another node is bound to its ticket on arrival and never filed; only an authenticated origin (`gateway:<node>`, `ssh:<node>`) or an admitted hosted session the owner allowed binds one | `amail receive` |
+| A request from another node is claimed only through `gateway:<node>` or `ssh:<node>`, from that node, for a spender naming that node or `any`; or from a hosted session its host admitted, on a hosted bus the owner allowed, for a spender naming its exact address | `amail claim` |
+| Only the owner lets a hosted bus's admitted sessions spend; no MCP tool or `config set` can | `amail hosted allow-spends` |
 | Only the minting session (address and brand) claims; endorsements an ended session left behind are revoked and reported; one ticket per claim, under a lock; a bound spend code where required; held requests stay in the inbox | `amail claim` |
 | A request sent without a ticket spends one only when sent after the mint, under an endorsement without spend codes; only an untagged claim is released, by its minter, and is not claimed again | `amail claim`, `amail claim --release` |
 | No `ticket` header on hand-delivered mail | `amail receive --local` |

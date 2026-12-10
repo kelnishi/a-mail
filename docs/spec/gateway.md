@@ -32,7 +32,7 @@ The message as carried:
 
 The sending bus holds mail for node `<node>` in that node's outbox until a transport reports what happened to it. Only the transport that holds the lease drains ([§7](#7-the-transport-lease)), so two transports never carry one message twice.
 
-1. **List.** The bus returns every message in the outbox, with: `id`, `target_node` (the destination node), the path or handle to read its bytes, `size` in bytes, `from`, `to`, `subject`, `created_at`, `state`, and, for a message with attachments, its `attachments` entries (for a folder, where its manifest is). A hosted bus adds `credential_id`, recorded when the message was sent ([hosted.md §2.3](hosted.md#23-peers)). A list with a token that is not the current holder's is refused with the lease error ([§6](#6-error-classes)).
+1. **List.** The bus returns every message in the outbox, with: `id`, `target_node` (the destination node), the path or handle to read its bytes, `size` in bytes, `from`, `to`, `subject`, `created_at`, `state`, and, for a message with attachments, its `attachments` entries (for a folder, where its manifest is). A hosted bus adds `credential_id`, and `admission_id` for a message an admitted session sent, both recorded when the message was sent and never changed ([hosted.md §2.3](hosted.md#23-peers)). A list with a token that is not the current holder's is refused with the lease error ([§6](#6-error-classes)).
 2. **Carry** each message to the bus that serves its `target_node`: a node the transport is configured to reach, or a node in a peer's node table, which names the bus that serves it ([§13](#13-node-tables)). Stage its attachments first ([§10](#10-attachment-staging)), then call receive.
 3. **Mark** the outcome on the sending bus:
 
@@ -59,7 +59,7 @@ Receive files one message from another bus into the receiving bus's inbox. It ne
 | Local delivery | | No origin: the message is delivered as if sent on this bus. Only for a caller on this machine; a transport MUST pass an origin |
 | Expected node | No | The node `to` must name, on a bus that serves one node. Default: the receiving bus's own node. A caller MAY waive the check explicitly |
 | Expected sender node | No | The node `from` must name. A transport that authenticated its peer MUST pass the peer's node, or, for mail from one of the peer's per-session nodes, that node after checking it against the peer's table ([§13.5](#135-mail-from-a-peers-per-session-node)) |
-| Sending bus | With a per-session sender node | The peer's `bus`, whose stored table must list the sender node ([§13](#13-node-tables)) |
+| Sending bus | With a per-session sender node, on a bus that advertises `node_tables: true` | The peer's `bus`. A bus that holds node tables checks the sender node against that bus's stored table ([§13](#13-node-tables)); a bus that holds none uses it only to key staging ([§10.4](#104-limits)). A transport SHOULD pass it wherever the binding takes one |
 | Allow unregistered | No | Waives the registered-harness check |
 
 The origin is required because a transport that forgot it would deliver mail the bus treats as local, which a session may act on without its owner.
@@ -79,7 +79,7 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | 7 | `to` | Missing or not an address |
 | 8 | `from` | Missing or not an address; or its harness or UI part is `admin` |
 | 9 | Node guard | On a bus that serves one node: `to` does not name the expected node, unless the caller waived it. On a bus that serves several: `to` does not name a live node it serves. On either, `to` names no node or names an alias |
-| 10 | Sender node guard | `from` does not name the expected sender node. With a sending bus given: this bus holds no node tables; its record for that bus has no table, so that bus serves only its own node; or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). Two cases are `table_behind` instead, which the transport may retry ([§13.5](#135-mail-from-a-peers-per-session-node)): this bus holds no record for that bus, or its stored table does not list the node |
+| 10 | Sender node guard | `from` does not name the expected sender node. With a sending bus given, on a bus that holds node tables: its record for that bus has no table, so that bus serves only its own node; or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). Two cases are `table_behind` instead, which the transport may retry ([§13.5](#135-mail-from-a-peers-per-session-node)): this bus holds no record for that bus, or its stored table does not list the node |
 | 11 | Registered harness | `to`'s harness ([bus.md §4.2](bus.md#42-resolving-the-agent-part)) is not registered on this bus, unless waived |
 
 The protocol check comes before every field check, so mail from a newer bus is refused for its version rather than for a field the older bus reads differently.
@@ -111,12 +111,13 @@ The stored message is the bytes as carried, except that `spend_code` lines are r
 
 ## 5. Origin labels
 
-The transport names the origin, and the receiving bus records it and shows it with the message ([bus.md §8](bus.md#8-origins)). Two prefixes claim that the transport authenticated the sending node, and only they let a request spend a ticket:
+The transport names the origin, and the receiving bus records it and shows it with the message ([bus.md §8](bus.md#8-origins)). Two prefixes claim that the transport authenticated the sending node, and they let a request spend a ticket. A hosted bus's label for a session its host admitted lets one spend too, where the receiving bus's owner enabled it:
 
 | Label | The transport verified | Spends a ticket |
 | :--- | :--- | :--- |
 | `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
 | `ssh:<node>` | The sender's SSH key is the one the receiving account pins to `<node>` | Yes |
+| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`; it names the credential the writer used and the admission of the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Only where the receiving bus's owner enabled spends from `<bus>`, on an endorsement naming the sender's exact address ([bus.md §9.4](bus.md#94-between-nodes)) |
 | anything else | Whatever that transport states | No |
 
 A transport that uses either prefix MUST pass the same node as the expected sender node, or as the sending bus when the sender is one of that peer's per-session nodes ([§13.5](#135-mail-from-a-peers-per-session-node)), so a message cannot claim a sender on another machine. A transport that cannot say what it verified MUST use another prefix. A hosted bus's mail is labelled as [hosted.md §2.3](hosted.md#23-peers) says.
@@ -212,7 +213,7 @@ A carry can outlast the lease's default TTL, so a transport carrying attachments
 
 ### 10.2 Operations
 
-Every operation names the message id (portable form, [bus.md §3.1](bus.md#31-message-ids)), the origin label, the sender node that receive will be given and, for a per-session sender node, the sending bus ([§4.1](#41-inputs)), so a transport stages only for mail from the peer it authenticated.
+Every operation names the message id (portable form, [bus.md §3.1](bus.md#31-message-ids)), the origin label, the sender node that receive will be given and, for a per-session sender node, the sending bus wherever the binding takes one ([§4.1](#41-inputs)), so a transport stages only for mail from the peer it authenticated.
 
 | Operation | Input | Does | Answer |
 | :--- | :--- | :--- | :--- |
@@ -240,7 +241,7 @@ Each receiving bus sets its own limits. The reference implementation's defaults:
 | :--- | :--- | :--- |
 | One message's attachments | 1 GiB | `too_large` at open |
 | Files in one message, counting manifest lines | 10,000 | `too_large` at open |
-| Staging reserved for one sending node (a peer that serves per-session nodes counts as its `bus`) | 4 GiB | `staging_full` |
+| Staging reserved for one sending node (a peer that serves per-session nodes counts as its `bus` where the sending bus is given; otherwise each session's node has a cap of its own) | 4 GiB | `staging_full` |
 | Staging reserved on the bus in all | 16 GiB | `staging_full` |
 | Staging for a message that never arrived | removed after 24 hours | — |
 
@@ -278,9 +279,9 @@ A bus that serves one node per session ([hosted.md §1](hosted.md#1-shape)) serv
 
 A bus that implements this section says so with `node_tables: true` in its `take` and `status` answers ([§7.1](#71-operations)), and publishes its table there as `node_table`. A bus that answers without `node_tables: true` holds no tables: it resolves no aliases, and it accepts mail from a peer only when `from` names the expected sender node.
 
-A bus that serves per-session nodes MUST NOT let mail from a per-session node leave for a peer that does not advertise `node_tables: true`. It refuses such a send at once, with a reason the session can show its owner: the destination's bus cannot receive mail from a session's own node. Refusing at send tells the session while it can act on it; holding the mail would strand it in an outbox no transport may drain. Mail from the serving bus's own node (`bus` below) is unaffected.
+A session is reached at its own node, so it sends from that node too, or a reply to its `from` would land in an inbox other sessions share. The transport already knows which nodes a peer serves: it authenticated the peer and holds the peer's table. So a transport that authenticated the serving bus MAY carry mail from one of its per-session nodes to any peer. It checks the node against the serving bus's table first ([§13.5](#135-mail-from-a-peers-per-session-node)), then passes that node as the expected sender node. A receiving bus that holds no node tables accepts the node on the transport's word, as it accepts the peer's own node. Node tables serve a sender's bus that resolves aliases, and a receiving bus that checks senders itself.
 
-The reference implementation advertises no `node_tables`. A reference bus can send mail to a per-session node, which it spools by name for a transport that holds the serving bus's table to route ([§3](#3-draining-the-outbox)); it cannot receive mail from one ([local-bus.md](local-bus.md#node-tables)).
+The reference implementation advertises no `node_tables`. A reference bus sends mail to a per-session node, which it spools by name for a transport that holds the serving bus's table to route ([§3](#3-draining-the-outbox)), and files mail from one that a transport delivers with that node as the expected sender node ([local-bus.md](local-bus.md#node-tables)).
 
 ### 13.2 The table
 
@@ -353,13 +354,13 @@ The transport stores a peer's table when it takes the lease, at every renewal, a
 
 ### 13.5 Mail from a peer's per-session node
 
-The receiving bus learns which nodes a peer may send from through that peer's stored table. The transport checks the node itself and keeps the table current where it can:
+The transport checks the node itself. A receiving bus that holds node tables also learns which nodes a peer may send from through that peer's stored table, which the transport keeps current where it can; a receiving bus that holds none relies on the transport's check (§13.1).
 
 1. It reads the peer's table and checks `from`'s node against it. A node the peer's table does not list is refused by the transport, which archives the message `undeliverable` without calling receive.
-2. A transport that holds this bus's lease stores the peer's table before it delivers, when the receiving bus's stored `serial` is lower than the one it read.
-3. It calls receive with that node as the expected sender node and the peer as the sending bus ([§4.1](#41-inputs)). The expected sender node keeps its meaning: the transport authenticated the peer, and the peer's table vouches for the node.
+2. A transport that holds the lease of a receiving bus with node tables stores the peer's table before it delivers, when that bus's stored `serial` is lower than the one it read.
+3. It calls receive with that node as the expected sender node, and the peer as the sending bus where the binding takes one ([§4.1](#41-inputs)). The expected sender node keeps its meaning: the transport authenticated the peer, and the peer's table vouches for the node.
 
-Receive is never lease-fenced, so a transport without this bus's lease delivers without storing. When the stored table is behind, check 10 refuses with `table_behind` and answers with `serial`, this bus's stored serial for that peer, or null when it holds no record. Every retry ends:
+The rest of this section applies to a receiving bus that holds node tables. Receive is never lease-fenced, so a transport without this bus's lease delivers without storing. When the stored table is behind, check 10 refuses with `table_behind` and answers with `serial`, this bus's stored serial for that peer, or null when it holds no record. Every retry ends:
 
 | The transport | On `table_behind` |
 | :--- | :--- |

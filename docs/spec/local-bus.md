@@ -75,7 +75,13 @@ A reader must never see a partial message or one without its status ([bus.md §1
 
 ## Node tables
 
-The reference holds no node tables and advertises no `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)). It resolves no node aliases; it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; and its receive accepts mail only from the expected sender node. So it can send mail to a session's own node on a hosted bus, but a hosted bus does not send it mail from one. [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
+The reference holds no node tables and advertises no `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)). It resolves no node aliases; it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; and its receive accepts mail only from the expected sender node. So it exchanges mail with a session's own node on a hosted bus both ways: a transport that checked the node against the hosted bus's table delivers with `receive --expected-from-node <the session's node>`. [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
+
+`amail receive` and `amail stage` take no sending bus. The reference keys staging by the sending node (`state/staging/<node>/`), so each session's node on a hosted bus has its own staging cap, `attachments.staging_max_bytes_per_node`, and the bus-wide cap bounds them together ([gateway.md §10.4](gateway.md#104-limits)).
+
+## Tickets from hosted sessions
+
+Mail from a hosted bus spends a ticket only under the owner's opt-in for that bus ([bus.md §9.4](bus.md#94-between-nodes)). The reference keeps the opt-in in `config.json` as `hosted.spends_from`, a list of hosted bus nodes. The owner widens it with `amail hosted allow-spends <bus>`, which says what it enables, and narrows it with `amail hosted deny-spends <bus>` or `amail config reset hosted.spends_from`. `amail config set` refuses the key, and the MCP server offers no tool that changes it. A claim from an admitted session records `admission_id` in the endorsement's claim entry and in the journal's `claimed` record.
 
 ## Who may do what
 

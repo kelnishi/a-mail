@@ -60,6 +60,18 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 
 `check` and `read` list a message's attachments inside its untrusted-content boundary. A received file is data from another machine: opening, running or applying it waits for the owner's approval, as acting on a body does. A reply that refers to one names its `origin_path`, the sender's own path, so nothing travels back.
 
+## Tickets From Hosted Sessions
+
+Mail from a hosted bus spends no ticket until the owner allows it for that bus. A host that admits each session by hand can say which session wrote a message, and the switch trusts that admission ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)).
+
+```bash
+~/.a-mail/bin/amail hosted allow-spends hosted-a   # says what it enables; the owner runs it, never an agent
+~/.a-mail/bin/amail hosted                          # which hosted buses' admitted sessions may spend
+~/.a-mail/bin/amail hosted deny-spends hosted-a
+```
+
+An allowed bus's admitted session spends only a ticket whose spender is its exact address, node included (`cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`). `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting.
+
 ## Subagent Runs
 
 ```bash

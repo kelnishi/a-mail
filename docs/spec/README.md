@@ -67,7 +67,7 @@ A change does not need a new version when a protocol-1 bus may ignore it safely:
 - Node aliases ([bus.md §4.7](bus.md#47-node-aliases)) and node tables ([gateway.md §13](gateway.md#13-node-tables)). An alias is resolved by the sender's bus and never written into a message, and the table travels as handshake fields an older peer ignores.
 - A tighter local limit, or a bug fix that brings a bus in line with this specification.
 
-**Per-session nodes stay protocol 1, behind a capability.** A message from a session's own node is an ordinary protocol-1 message, but a bus without node tables cannot tell that the node belongs to the peer that sent it, and refuses it at its sender node guard. So a bus that serves per-session nodes sends mail from them only to peers that advertise `node_tables: true`, and refuses the send otherwise ([gateway.md §13.1](gateway.md#131-the-capability)). Mail to a session's node reaches it from any protocol-1 bus.
+**Per-session nodes stay protocol 1.** A message from a session's own node is an ordinary protocol-1 message. The transport that authenticated the serving bus checks the node against that bus's table and passes it as the expected sender node, so a bus without node tables files it on the transport's word, as it files mail from the peer's own node ([gateway.md §13.1](gateway.md#131-the-capability)). Mail to and from a session's node crosses any protocol-1 bus.
 
 A bus that speaks protocol *N* SHOULD accept every version from 1 to *N*.
 

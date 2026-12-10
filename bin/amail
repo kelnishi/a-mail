@@ -32,7 +32,7 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.18.1"
+VERSION = "0.19.0"
 
 # The bus protocol (docs/spec/README.md, "Protocol versions"): the version of the message format and
 # state rules that buses exchange, separate from the package version. Every message a-mail writes
@@ -297,6 +297,13 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "argv",
         None,
         "Command that asks another node which tickets this session may spend: a JSON argument array, run as <argv...> <node> --for <address>, never through a shell.",
+    ),
+    "hosted.spends_from": (
+        "hosted",
+        "spends_from",
+        "nodes",
+        None,
+        "Hosted buses whose admitted sessions may spend tickets minted for their exact address. Widened only by 'amail hosted allow-spends <bus>', which says what it enables.",
     ),
     "journal.enabled": (
         "journal",
@@ -5633,9 +5640,10 @@ def deliver_inbound(
     elif has_attachments:
         carried = attachment_summary(meta.get("attachments"))
 
-    # A spend code never reaches the inbox. From a fleet node it is bound to the request's ticket
-    # here, as `send --spend-code` binds it on one machine; a code that is wrong, or that came any
-    # other way, is dropped, and the claim then holds the request for the owner.
+    # A spend code never reaches the inbox. From a fleet node, or from an admitted session of a hosted
+    # bus the owner lets spend, it is bound to the request's ticket here, as `send --spend-code` binds it
+    # on one machine; a code that is wrong, or that came any other way, is dropped, and the claim then
+    # holds the request for the owner.
     code_bound: Optional[bool] = None
     bound_ticket: Optional[str] = None
     if "spend_code" in meta:
@@ -5643,7 +5651,7 @@ def deliver_inbound(
         raw_bytes = raw_content.encode("utf-8")
         code_bound = False
         ticket_id = str(meta.get("ticket") or "").strip()
-        if ticket_id and gateway_origin_node(via):
+        if ticket_id and (gateway_origin_node(via) or admitted_hosted_origin(via, cfg)):
             try:
                 reserve_spend_code(
                     home, validate_endorsement_id(ticket_id), normalize_spend_code(meta.get("spend_code")), msg_id
@@ -9345,6 +9353,69 @@ def cmd_node(args: argparse.Namespace) -> int:
     return 0
 
 
+def hosted_spends_status(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "spends_from": hosted_spends_from(cfg),
+        "trusts": (
+            "each listed hosted bus's admission of a session: mail labelled hosted:<bus>/<credential id>/<admission id> "
+            "spends a ticket only when its endorsement names the sending session's exact address, node included"
+        ),
+    }
+
+
+def cmd_hosted(args: argparse.Namespace) -> int:
+    """`amail hosted`: the owner's switch that lets a hosted bus's admitted sessions spend tickets here."""
+    home = get_amail_home(args.home)
+    cfg = load_config(home)
+    action = getattr(args, "hosted_cmd", None)
+    if action in ("allow-spends", "deny-spends"):
+        bus = validate_node_name(args.bus, field="hosted bus")
+        if action == "allow-spends":
+            if bus == SPENDER_ANY_NODE:
+                raise AmailError(f"{SPENDER_ANY_NODE!r} names no bus: allow each hosted bus by its own node name.")
+            if bus == get_local_node(cfg):
+                raise AmailError(f"{bus!r} is this bus's own node, not a hosted bus.")
+            owner = relay_reserved_nodes(home).get(bus)
+            if owner is not None:
+                raise AmailError(f"{bus!r} is a node the {owner['display_name']} owns, not a hosted bus.")
+        init_home(home)
+        cfg = load_config(home)
+        current = set(hosted_spends_from(cfg))
+        changed = (bus not in current) if action == "allow-spends" else (bus in current)
+        if action == "allow-spends":
+            current.add(bus)
+        else:
+            current.discard(bus)
+        if changed:
+            sec = _config_section(cfg, "hosted", create=True)
+            assert sec is not None
+            sec["spends_from"] = sorted(current)
+            save_config(home, cfg)
+        result = dict(hosted_spends_status(cfg), bus=bus, allowed=action == "allow-spends", changed=changed)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        elif action == "allow-spends":
+            print(
+                f"Sessions that the hosted bus {bus!r} admitted may spend tickets on this bus. This trusts {bus}'s "
+                f"admission: its host says you approved each such session. Their mail (hosted:{bus}/<credential id>/"
+                "<admission id>) spends a ticket only when the endorsement names the sending session's exact "
+                "address, node included, and the claim records the admission id. Mail from a session it did not "
+                f"admit spends none. Turn it off with: amail hosted deny-spends {bus}"
+            )
+        else:
+            print(f"Mail from the hosted bus {bus!r} spends no ticket on this bus.")
+        return 0
+    status = hosted_spends_status(cfg)
+    if args.json:
+        print(json.dumps(status, indent=2))
+    elif status["spends_from"]:
+        for bus in status["spends_from"]:
+            print(f"{bus}: its admitted sessions may spend tickets minted for their exact address")
+    else:
+        print("No hosted bus's sessions spend tickets on this bus (amail hosted allow-spends <bus> lets one).")
+    return 0
+
+
 def archived_info(msg_id: str, meta: Dict[str, Any], path: Path) -> Dict[str, Any]:
     """Who archived a message, when, and with which status, as its header records them."""
     return {
@@ -11524,6 +11595,95 @@ def gateway_origin_node(via: Optional[str]) -> Optional[str]:
     return None if node == SPENDER_ANY_NODE else node
 
 
+# A hosted bus's mail (docs/spec/hosted.md §2.3) is labelled hosted:<bus>[/<credential id>[/<admission id>]].
+# An admission id says the host admitted the writing session itself, with the owner's approval of that
+# session, so its mail spends a ticket where the owner let that hosted bus's admitted sessions spend
+# (`amail hosted allow-spends <bus>`, config hosted.spends_from) and the endorsement names the session's
+# exact address. Any other hosted mail never spends one.
+HOSTED_ORIGIN_PREFIX = "hosted:"
+HOSTED_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}\Z")
+
+
+def hosted_origin(via: Optional[str]) -> Optional[Dict[str, Optional[str]]]:
+    """The parts of a hosted bus's origin label (`bus`, `credential_id`, `admission_id`), or None for
+    any other label. The bus is matched as written: a label is not lowercased."""
+    text = str(via or "")
+    if not text.startswith(HOSTED_ORIGIN_PREFIX):
+        return None
+    parts = text[len(HOSTED_ORIGIN_PREFIX):].split("/")
+    bus = parts[0]
+    if len(parts) > 3 or ".." in bus or not NODE_NAME_RE.match(bus) or bus == SPENDER_ANY_NODE:
+        return None
+    if not all(HOSTED_ID_RE.match(p) for p in parts[1:]):
+        return None
+    return {
+        "bus": bus,
+        "credential_id": parts[1] if len(parts) > 1 else None,
+        "admission_id": parts[2] if len(parts) > 2 else None,
+    }
+
+
+def hosted_spends_from(cfg: Dict[str, Any]) -> List[str]:
+    """The hosted buses whose admitted sessions the owner lets spend tickets on this bus."""
+    sec = cfg.get("hosted") if isinstance(cfg.get("hosted"), dict) else {}
+    raw = sec.get("spends_from")
+    if not isinstance(raw, list):
+        return []
+    return sorted({str(b) for b in raw if isinstance(b, str) and NODE_NAME_RE.match(b) and ".." not in b})
+
+
+def admitted_hosted_origin(via: Optional[str], cfg: Dict[str, Any]) -> Optional[Dict[str, Optional[str]]]:
+    """A hosted label whose session the host admitted, from a hosted bus the owner lets spend; else None."""
+    parts = hosted_origin(via)
+    if parts is None or not parts["admission_id"] or parts["bus"] not in hosted_spends_from(cfg):
+        return None
+    return parts
+
+
+def address_is_exactly(sender: str, spender: str, cfg: Dict[str, Any]) -> bool:
+    """The spender names the sender's whole address, node included: every part equal, none left out."""
+    registered = set((cfg.get("agents") or {}).keys())
+    try:
+        s_agent, s_scope, s_node = parse_address(sender, field="from")
+        p_agent, p_scope, p_node = parse_address(spender, field="spender")
+    except AmailError:
+        return False
+    if not s_node or p_node != s_node:
+        return False
+    s_harness, s_ui, s_model = resolve_agent_routing(s_agent, registered_agents=registered)
+    p_harness, p_ui, p_model = resolve_agent_routing(p_agent, registered_agents=registered)
+    return not s_model and not p_model and (s_harness, s_ui, s_scope) == (p_harness, p_ui, p_scope)
+
+
+def _hosted_spend_refusal(
+    hosted: Dict[str, Optional[str]], via: str, sender: str, s_node: Optional[str], rec: Dict[str, Any], cfg: Dict[str, Any]
+) -> Optional[str]:
+    """Why mail from a hosted bus cannot spend this endorsement's ticket, or None when it may."""
+    bus = str(hosted["bus"])
+    if not hosted["admission_id"]:
+        return (
+            f"it arrived through {via}, which names no session its host admitted; mail from a hosted bus spends "
+            "a ticket only from an admitted session (hosted:<bus>/<credential id>/<admission id>)"
+        )
+    if bus not in hosted_spends_from(cfg):
+        return (
+            f"it came from a session the hosted bus {bus!r} admitted, and the owner has not let that bus's "
+            f"admitted sessions spend tickets here (amail hosted allow-spends {bus})"
+        )
+    if not s_node or s_node in (bus, get_local_node(cfg)):
+        return (
+            f"its sender {sender!r} names no node of the session's own; mail from a hosted bus spends a ticket "
+            "only from a session's own node"
+        )
+    spender = str(rec.get("spender") or "")
+    if not address_is_exactly(sender, spender, cfg):
+        return (
+            f"the endorsement's spender {spender!r} is not its sender's exact address; mail from a hosted "
+            f"session spends only a ticket minted for {sender!r}, node included"
+        )
+    return None
+
+
 def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
     """Why a ticketed request cannot be claimed, or None. A refused request stays in the inbox."""
     # The monitor's mail and the text it edits pass the owner's approval like any other mail.
@@ -11546,7 +11706,12 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
     except AmailError as exc:
         return str(exc)
     via = get_message_via(home, meta.get("id"))
-    if via:
+    hosted = hosted_origin(via) if via else None
+    if via and hosted is not None:
+        refusal = _hosted_spend_refusal(hosted, via, sender, s_node, rec, cfg)
+        if refusal:
+            return refusal
+    elif via:
         origin_node = gateway_origin_node(via)
         if origin_node is None:
             return (
@@ -11973,6 +12138,9 @@ def claim_core(
                     code_entry = _reserved_code_for(rec, msg_id) if rec.get("codes") else None
                     if code_entry is not None:
                         code_entry["used"] = True
+                    # A spend by a hosted session names the admission the owner trusted for it.
+                    admitted = admitted_hosted_origin(get_message_via(home, msg_id), cfg)
+                    admission_id = admitted["admission_id"] if admitted else None
                     if not recovering:
                         if not rec.get("standing"):
                             rec["tickets_left"] = int(rec.get("tickets_left") or 0) - 1
@@ -11983,6 +12151,8 @@ def claim_core(
                             "claimed_at": format_iso_timestamp(now_local()),
                             "claimed_ts": now_ts,
                         }
+                        if admission_id:
+                            claim_entry["admission_id"] = admission_id
                         if is_untagged:
                             # Sent without the ticket: the minter checks it against the words and
                             # releases it (amail claim --release) when it does not fit.
@@ -12019,6 +12189,7 @@ def claim_core(
                             "endorsement": rec.get("id"),
                             "ticket": meta.get("ticket"),
                             "untagged": is_untagged or None,
+                            "admission_id": admission_id,
                             "tickets_left": rec.get("tickets_left"),
                             "standing": bool(rec.get("standing")) or None,
                             "recovered": recovering or None,
@@ -12826,7 +12997,7 @@ def _resolve_config_rows(
 def _config_value_str(type_name: str, value: Any) -> str:
     if type_name == "bool":
         return str(value).lower()
-    if type_name in ("argv", "names", "filenames"):
+    if type_name in ("argv", "names", "filenames", "nodes"):
         return json.dumps(value) if value else "(unset)"
     return str(value)
 
@@ -12875,6 +13046,13 @@ def cmd_config(args: argparse.Namespace) -> int:
             valid = ", ".join(sorted(specs.keys()))
             raise AmailError(f"Unknown config key {args.key!r}. Valid keys: {valid}")
         section, field, type_name, _, _ = specs[key]
+        if key == "hosted.spends_from":
+            # Widening what spends a ticket goes through the command that says what it trusts.
+            raise AmailError(
+                "hosted.spends_from lets a hosted bus's admitted sessions spend tickets here; set it with "
+                "'amail hosted allow-spends <bus>', which says what that enables, and narrow it with "
+                "'amail hosted deny-spends <bus>' or 'amail config reset hosted.spends_from'."
+            )
         if type_name == "bool":
             parsed: Any = parse_bool_value(args.value, field=key)
         elif type_name == "argv":
@@ -16039,6 +16217,29 @@ def build_parser() -> argparse.ArgumentParser:
         p_m.add_argument("--json", action="store_true", help="Output JSON.")
     p_monitor.set_defaults(func=cmd_monitor)
 
+    # hosted (the owner's switch for tickets spent by a hosted bus's admitted sessions)
+    p_hosted = subparsers.add_parser(
+        "hosted",
+        help=(
+            "Which hosted buses' admitted sessions may spend tickets on this bus (none until the owner runs "
+            "allow-spends)."
+        ),
+    )
+    p_hosted.add_argument("--json", action="store_true", help="Output JSON.")
+    hosted_sub = p_hosted.add_subparsers(dest="hosted_cmd")
+    p_hallow = hosted_sub.add_parser(
+        "allow-spends",
+        help=(
+            "Let sessions this hosted bus admitted spend tickets minted for their exact address. The owner runs "
+            "it; it trusts the host's admission of each session."
+        ),
+    )
+    p_hdeny = hosted_sub.add_parser("deny-spends", help="Stop this hosted bus's sessions spending tickets on this bus.")
+    for p_h in (p_hallow, p_hdeny):
+        p_h.add_argument("bus", help="The hosted bus's own node name (the <bus> in its hosted:<bus>/... labels).")
+        p_h.add_argument("--json", action="store_true", help="Output JSON.")
+    p_hosted.set_defaults(func=cmd_hosted)
+
     p_node = subparsers.add_parser("node", help="Show or configure this machine's node name for @node federation.")
     p_node.add_argument("--json", action="store_true", help="Output JSON.")
     node_sub = p_node.add_subparsers(dest="node_cmd")
@@ -16200,6 +16401,8 @@ def _read_only_refused_action(args: argparse.Namespace) -> Optional[str]:
         return "change aliases"
     if func is cmd_node and getattr(args, "node_cmd", None) == "set":
         return "change the node name"
+    if func is cmd_hosted and getattr(args, "hosted_cmd", None):
+        return "change which hosted buses spend tickets"
     if func is cmd_cleanup and getattr(args, "yes", False):
         return "clean up the bus"
     if func is cmd_monitor and getattr(args, "monitor_cmd", None) in MONITOR_ACTIONS:

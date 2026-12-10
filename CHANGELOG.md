@@ -2,6 +2,18 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.19.0] - 2026-12-10
+
+### Added
+
+- **Admitted hosted sessions may spend tickets, under the owner's opt-in per hosted bus.** A host that admits each session by hand (the owner approves that session, not only a shared credential) labels its mail `hosted:<bus>/<credential id>/<admission id>`, taking the id from the hosted bus's outbox `admission_id`. A local bus's `claim` takes such a request only where the owner ran `amail hosted allow-spends <bus>`, and only on an endorsement whose spender is the sending session's exact address, node included (`cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`; never `@any` or an address with a part left out). The claim records `admission_id` in the endorsement's claim entry and in the journal's `claimed` record, and `receive` binds a spend code from such a session as it does from a fleet node. Mail from a session the host did not admit, or from a hosted bus the owner did not allow, spends nothing. ([#89](https://github.com/kelnishi/a-mail/issues/89))
+- **`amail hosted`**, the owner's switch for those spends: `allow-spends <bus>` says what it enables and how to turn it off, `deny-spends <bus>` turns it off, and the bare command lists the allowed buses. It is stored as `hosted.spends_from` in `config.json`. `amail config set hosted.spends_from` is refused, no MCP tool changes it, and a read-only subagent cannot run it, so a session cannot widen what spends a ticket.
+- **The spec defines an admitted session** (`docs/spec/hosted.md` §2.3): the host verified, for that session, the owner's approval of the session itself and can revoke it. A hosted bus may let an admitted session mint endorsements, as a separate per-session permission off by default. Hosted buses still run no subagents.
+
+### Changed
+
+- **A session's own node on a hosted bus reaches any peer.** `docs/spec/gateway.md` §13.1 lets a transport that authenticated the serving bus carry mail from one of its per-session nodes to any peer, passing that node as the expected sender node after checking it against the serving bus's table; a bus without node tables files it on the transport's word. A cloud session sends from the node it is reached at, so replies to it no longer land in an inbox other sessions share. The `amail` command line needed no change: `receive --expected-from-node <the session's node>` files such mail. Its staging is keyed by sending node, so each session's node gets its own staging cap. **Upgrade:** a hosted bus that refused a session's send to a bus without `node_tables` may send it; Izakaya's gateway can carry a cloud session's mail from its own node to every a-mail install.
+
 ## [0.18.1] - 2026-12-08
 
 ### Fixed
