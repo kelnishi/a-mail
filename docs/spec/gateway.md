@@ -117,7 +117,7 @@ The transport names the origin, and the receiving bus records it and shows it wi
 | :--- | :--- | :--- |
 | `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
 | `ssh:<node>` | The sender's SSH key is the one the receiving account pins to `<node>` | Yes |
-| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`; it names the credential the writer used and the admission of the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Only where the receiving bus's owner enabled spends from `<bus>`, on an endorsement naming the sender's exact address ([bus.md §9.4](bus.md#94-between-nodes)) |
+| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`; it names the credential the writer used and the admission of the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Only where the receiving bus's owner enabled spends from `<bus>`, from a sender on a node no other origin claims ([bus.md §9.4](bus.md#94-between-nodes)) |
 | anything else | Whatever that transport states | No |
 
 A transport that uses either prefix MUST pass the same node as the expected sender node, or as the sending bus when the sender is one of that peer's per-session nodes ([§13.5](#135-mail-from-a-peers-per-session-node)), so a message cannot claim a sender on another machine. A transport that cannot say what it verified MUST use another prefix. A hosted bus's mail is labelled as [hosted.md §2.3](hosted.md#23-peers) says.

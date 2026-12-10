@@ -419,14 +419,14 @@ A request claimed under an endorsement is answered to its `from` only. The bus M
 
 A ticket minted on another bus cannot be checked by the asker's bus. The asker's bus writes `ticket` (and `spend_code`, [§9.5](#95-spend-codes)) into the request and spools it; the minter's bus checks everything at claim. A claim takes a request from another node only when its origin is `gateway:<node>` or `ssh:<node>`, its `from` names that same node, and the spender names that node or `any`; or when it comes from an admitted hosted session, as below. Mail from a relay or a guest origin never spends a ticket, `any` included.
 
-**Hosted mail.** Mail from a hosted bus spends a ticket only when all of these hold; any other hosted mail never spends one ([hosted.md §2.3](hosted.md#23-peers)):
+**Hosted mail.** Mail from a hosted bus whose sender is valid spends a ticket when both of these hold; any other hosted mail never spends one ([hosted.md §2.3](hosted.md#23-peers)):
 
 - Its origin is `hosted:<bus>/<credential id>/<admission id>`: the host admitted the writing session.
 - The receiving bus's owner enabled spends from `<bus>`. The setting is the owner's, per hosted bus, and off until set. A bus MUST NOT let a message or an MCP tool turn it on, and where the owner set a PIN that guards minting, turning it on takes that PIN too.
-- `from` names a node other than `<bus>` that the receiving bus knows from no other origin: not its own node, `any`, a relay's node, a node its configuration names (an alias's target, a transport's peer), or a node mail arrived from through any origin other than `hosted:<bus>`. The receiving bus cannot tell that the node is one of `<bus>`'s sessions; the transport checks that against the hosted bus's table ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). This check keeps a hosted bus from spending as a node of the owner's fleet.
-- The spender is `from`'s exact address: every part equal, the node included, none left out, and not `any`. A hosted bus never gives a per-session node to another session, so such a spender names one session.
 
-The claim records the admission id with the spend.
+The spender then matches `from` as it does for mail from `gateway:<node>` or `ssh:<node>`, so an endorsement for `claude/my-repo@any` serves an admitted `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. The claim records the admission id with the spend.
+
+**Sender validation.** A hosted bus names each session by a node of its own, so a `from` that names another node is forged. A receiving bus MUST refuse a spend from hosted mail whose `from` names no node, `<bus>` itself (which all of that bus's sessions share), or a node it knows from another origin: its own node, `any`, a relay's node, a node its configuration names (an alias's target, a transport's peer), or a node mail arrived from through any origin other than `hosted:<bus>`. The refusal SHOULD say which origin the node belongs to. This check keeps a hosted bus from spending as a node of the owner's fleet.
 
 Asking another node which tickets it offers is a ticket lookup, carried by the transport ([gateway.md §8](gateway.md#8-ticket-lookups)).
 

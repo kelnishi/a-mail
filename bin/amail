@@ -303,7 +303,7 @@ CONFIG_KEY_SPECS: Dict[str, Tuple[str, str, str, Any, str]] = {
         "spends_from",
         "nodes",
         None,
-        "Hosted buses whose admitted sessions may spend tickets minted for their exact address. Widened only by 'amail hosted allow-spends <bus>', which says what it enables.",
+        "Hosted buses whose admitted sessions may spend tickets, under the claim rules any sender meets. Widened only by 'amail hosted allow-spends <bus>', which says what it enables.",
     ),
     "journal.enabled": (
         "journal",
@@ -9393,7 +9393,8 @@ def hosted_spends_status(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "spends_from": hosted_spends_from(cfg),
         "trusts": (
             "each listed hosted bus's admission of a session: mail labelled hosted:<bus>/<credential id>/<admission id> "
-            "spends a ticket only when its endorsement names the sending session's exact address, node included"
+            "spends a ticket whose spender matches its sender, as other mail does, unless its sender names a node "
+            "this bus knows from another origin"
         ),
     }
 
@@ -9435,9 +9436,10 @@ def cmd_hosted(args: argparse.Namespace) -> int:
             print(
                 f"Sessions that the hosted bus {bus!r} admitted may spend tickets on this bus. This trusts {bus}'s "
                 f"admission: its host says you approved each such session. Their mail (hosted:{bus}/<credential id>/"
-                "<admission id>) spends a ticket only when the endorsement names the sending session's exact "
-                "address, node included, and the claim records the admission id. Mail from a session it did not "
-                f"admit spends none. Turn it off with: amail hosted deny-spends {bus}"
+                "<admission id>) spends a ticket whose spender matches its sender, as other mail does, and the claim "
+                "records the admission id. A ticket for claude/my-repo is spendable by an admitted "
+                "claude/my-repo@<session node>. Mail from a session it did not admit spends none. "
+                f"Turn it off with: amail hosted deny-spends {bus}"
             )
         else:
             print(f"Mail from the hosted bus {bus!r} spends no ticket on this bus.")
@@ -9447,7 +9449,7 @@ def cmd_hosted(args: argparse.Namespace) -> int:
         print(json.dumps(status, indent=2))
     elif status["spends_from"]:
         for bus in status["spends_from"]:
-            print(f"{bus}: its admitted sessions may spend tickets minted for their exact address")
+            print(f"{bus}: its admitted sessions may spend tickets whose spender matches them")
     else:
         print("No hosted bus's sessions spend tickets on this bus (amail hosted allow-spends <bus> lets one).")
     return 0
@@ -11637,8 +11639,8 @@ def gateway_origin_node(via: Optional[str]) -> Optional[str]:
 # A hosted bus's mail (docs/spec/hosted.md §2.3) is labelled hosted:<bus>[/<credential id>[/<admission id>]].
 # An admission id says the host admitted the writing session itself, with the owner's approval of that
 # session, so its mail spends a ticket where the owner let that hosted bus's admitted sessions spend
-# (`amail hosted allow-spends <bus>`, config hosted.spends_from) and the endorsement names the session's
-# exact address. Any other hosted mail never spends one.
+# (`amail hosted allow-spends <bus>`, config hosted.spends_from), under the spender match any sender meets.
+# Its sender must name a node this bus knows from that hosted bus alone. Any other hosted mail never spends one.
 HOSTED_ORIGIN_PREFIX = "hosted:"
 HOSTED_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}\Z")
 ORIGIN_LABEL_MAX = 120
@@ -11727,32 +11729,29 @@ def nodes_known_from_other_origins(home: Path, cfg: Dict[str, Any], hosted_bus: 
     return known
 
 
-def address_is_exactly(sender: str, spender: str, cfg: Dict[str, Any]) -> bool:
-    """The spender names the sender's whole address, node included: every part equal, none left out."""
-    registered = set((cfg.get("agents") or {}).keys())
-    try:
-        s_agent, s_scope, s_node = parse_address(sender, field="from")
-        p_agent, p_scope, p_node = parse_address(spender, field="spender")
-    except AmailError:
-        return False
-    if not s_node or p_node != s_node:
-        return False
-    s_harness, s_ui, s_model = resolve_agent_routing(s_agent, registered_agents=registered)
-    p_harness, p_ui, p_model = resolve_agent_routing(p_agent, registered_agents=registered)
-    return not s_model and not p_model and (s_harness, s_ui, s_scope) == (p_harness, p_ui, p_scope)
-
-
 def _hosted_spend_refusal(
     home: Path,
     hosted: Dict[str, Optional[str]],
     via: str,
     sender: str,
     s_node: Optional[str],
-    rec: Dict[str, Any],
     cfg: Dict[str, Any],
 ) -> Optional[str]:
-    """Why mail from a hosted bus cannot spend this endorsement's ticket, or None when it may."""
+    """Why mail from a hosted bus cannot spend this endorsement's ticket, or None when it may. The sender
+    is checked first: a hosted bus names its sessions by their own nodes, so a sender on a node this bus
+    knows otherwise is forged. Then the two conditions: the host admitted the session, and the owner let
+    that hosted bus's sessions spend. The spender match that follows is the one any sender meets."""
     bus = str(hosted["bus"])
+    if not s_node or s_node == bus:
+        return (
+            f"its sender {sender!r} names no node, or the hosted bus's own node {bus!r}, which its sessions "
+            "share; mail from a hosted bus spends a ticket only from one session's own node"
+        )
+    other = nodes_known_from_other_origins(home, cfg, bus).get(s_node)
+    if other is not None:
+        return (
+            f"its sender {sender!r} is forged: {s_node!r} is {other}, not a session of the hosted bus {bus!r}"
+        )
     if not hosted["admission_id"]:
         return (
             f"it arrived through {via}, which names no session its host admitted; mail from a hosted bus spends "
@@ -11762,23 +11761,6 @@ def _hosted_spend_refusal(
         return (
             f"it came from a session the hosted bus {bus!r} admitted, and the owner has not let that bus's "
             f"admitted sessions spend tickets here (amail hosted allow-spends {bus})"
-        )
-    if not s_node or s_node == bus:
-        return (
-            f"its sender {sender!r} names no node, or the hosted bus's own node {bus!r}; mail from a hosted bus "
-            "spends a ticket only from a node of one session"
-        )
-    other = nodes_known_from_other_origins(home, cfg, bus).get(s_node)
-    if other is not None:
-        return (
-            f"its sender {sender!r} names {s_node!r}, which this bus knows as {other}; a hosted bus spends a "
-            "ticket only as a node this bus knows from that hosted bus alone"
-        )
-    spender = str(rec.get("spender") or "")
-    if not address_is_exactly(sender, spender, cfg):
-        return (
-            f"the endorsement's spender {spender!r} is not its sender's exact address; mail from a hosted "
-            f"session spends only a ticket minted for {sender!r}, node included"
         )
     return None
 
@@ -11807,7 +11789,7 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
     via = get_message_via(home, meta.get("id"))
     hosted = hosted_origin(via) if via else None
     if via and hosted is not None:
-        refusal = _hosted_spend_refusal(home, hosted, via, sender, s_node, rec, cfg)
+        refusal = _hosted_spend_refusal(home, hosted, via, sender, s_node, cfg)
         if refusal:
             return refusal
     elif via:
@@ -16342,7 +16324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hallow = hosted_sub.add_parser(
         "allow-spends",
         help=(
-            "Let sessions this hosted bus admitted spend tickets minted for their exact address. The owner runs "
+            "Let sessions this hosted bus admitted spend tickets whose spender matches them. The owner runs "
             "it; it trusts the host's admission of each session."
         ),
     )

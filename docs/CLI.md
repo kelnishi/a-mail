@@ -70,7 +70,7 @@ Mail from a hosted bus spends no ticket until the owner allows it for that bus. 
 ~/.a-mail/bin/amail hosted deny-spends hosted-a
 ```
 
-An allowed bus's admitted session spends only a ticket whose spender is its exact address, node included (`cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`). `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting. Without a mint PIN, a session with a shell can run `allow-spends` too.
+An allowed bus's admitted session spends a ticket whose spender matches it, as mail from another node does: `claude/my-repo@any` serves `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. Mail whose sender names a node this bus knows from another origin is forged and spends nothing. `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting. Without a mint PIN, a session with a shell can run `allow-spends` too.
 
 ## Subagent Runs
 

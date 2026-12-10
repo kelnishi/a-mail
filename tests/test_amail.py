@@ -2039,12 +2039,6 @@ print(json.dumps(answer))
         self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-a/c", cfg))
         self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-b/c/a", cfg))
         self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-a/c/a", {"node": "mac"}))
-        exact = f"cli.claude/other@{self.CLOUD_NODE}"
-        self.assertTrue(mod.address_is_exactly(exact, exact, cfg))
-        for spender in (f"claude/other@{self.CLOUD_NODE}", "cli.claude/other@any", "cli.claude/other",
-                        f"cli.claude@{self.CLOUD_NODE}", f"cli.claude/else@{self.CLOUD_NODE}",
-                        "cli.claude/other@cloud-0000000000000000"):
-            self.assertFalse(mod.address_is_exactly(exact, spender, cfg), spender)
 
     def test_hosted_command_is_the_owners_switch_for_spends(self) -> None:
         self.run_amail("init")
@@ -2053,7 +2047,7 @@ print(json.dumps(answer))
         self.assertIn("No hosted bus", self.run_amail("hosted").stdout)
         enabled = self.run_amail("hosted", "allow-spends", "hosted-a")
         self.assertIn("trusts hosted-a's admission", enabled.stdout)
-        self.assertIn("exact address, node included", enabled.stdout)
+        self.assertIn("spends a ticket whose spender matches its sender", enabled.stdout)
         self.assertIn("amail hosted deny-spends hosted-a", enabled.stdout)
         again = json.loads(self.run_amail("hosted", "allow-spends", "hosted-a", "--json").stdout)
         self.assertEqual((again["spends_from"], again["changed"]), (["hosted-a"], False))
@@ -2151,10 +2145,16 @@ print(json.dumps(answer))
         reasons = {h["subject"]: h["reason"] for h in held["held"]}
         self.assertIn("names no session its host admitted", reasons["Not admitted"])
         self.assertIn("amail hosted allow-spends hosted-b", reasons["Other bus"])
-        held = json.loads(self._claim(broad["id"], anywhere["id"], "--json", expect_ok=False).stdout)
-        reasons = {h["subject"]: h["reason"] for h in held["held"]}
-        self.assertIn("not its sender's exact address", reasons["Broad"])
-        self.assertIn("not its sender's exact address", reasons["Any"])
+        # An admitted session spends under the spender match any sender meets: a scope-wide ticket for
+        # its own node or for any node is spent, and one for this machine (no node) is not.
+        for ticket, subject in ((broad, "Broad"), (anywhere, "Any")):
+            hit = json.loads(self._claim(ticket["id"], "--json").stdout)
+            self.assertEqual((hit["event"], hit["message"]["frontmatter"]["subject"]), ("claimed", subject))
+        local_only = mint("claude/other")
+        by_local = spend(local_only["id"], "Local only")
+        deliver(by_local["path"], via=admitted)
+        held = json.loads(self._claim(local_only["id"], "--json", expect_ok=False).stdout)
+        self.assertIn("does not match the endorsement's spender", held["held"][0]["reason"])
 
         as_box("node", "set", "hosted-a")
         shared = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Shared node", "--body", "b",
@@ -2183,7 +2183,7 @@ print(json.dumps(answer))
             forged = spend(forged_for["id"], f"Forged {node}")
             deliver(forged["path"], via=admitted, from_node=node)
             held = json.loads(self._claim(forged_for["id"], "--json", expect_ok=False).stdout)
-            self.assertIn(f"which this bus knows as {label}", held["held"][0]["reason"])
+            self.assertIn(f"is forged: {node!r} is {label}", held["held"][0]["reason"])
         as_box("node", "set", self.CLOUD_NODE)
 
         # Spend codes from an admitted session are bound on arrival, as from a fleet node.
@@ -2205,7 +2205,7 @@ print(json.dumps(answer))
         Path(stolen["path"]).write_text(text, encoding="utf-8")
         self.assertTrue(json.loads(deliver(stolen["path"], via=admitted).stdout)["spend_code_bound"])
         held = json.loads(self._claim(thief["id"], "--json", expect_ok=False).stdout)
-        self.assertIn("not its sender's exact address", held["held"][0]["reason"])
+        self.assertIn("does not match the endorsement's spender", held["held"][0]["reason"])
         table = json.loads((self.home / "state" / "endorsements.json").read_text(encoding="utf-8"))
         self.assertEqual([c.get("reserved_by") for c in table[thief["id"]]["codes"]], [None])
 
