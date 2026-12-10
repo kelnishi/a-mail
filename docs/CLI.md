@@ -65,12 +65,12 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 Mail from a hosted bus spends no ticket until the owner allows it for that bus. A host that admits each session by hand can say which session wrote a message, and the switch trusts that admission ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)).
 
 ```bash
-~/.a-mail/bin/amail hosted allow-spends hosted-a   # says what it enables; the owner runs it, never an agent
+~/.a-mail/bin/amail hosted allow-spends hosted-a   # says what it enables; --mint-pin <pin> where one is set
 ~/.a-mail/bin/amail hosted                          # which hosted buses' admitted sessions may spend
 ~/.a-mail/bin/amail hosted deny-spends hosted-a
 ```
 
-An allowed bus's admitted session spends only a ticket whose spender is its exact address, node included (`cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`). `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting.
+An allowed bus's admitted session spends only a ticket whose spender is its exact address, node included (`cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`). `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting. Without a mint PIN, a session with a shell can run `allow-spends` too.
 
 ## Subagent Runs
 

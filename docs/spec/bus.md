@@ -422,8 +422,8 @@ A ticket minted on another bus cannot be checked by the asker's bus. The asker's
 **Hosted mail.** Mail from a hosted bus spends a ticket only when all of these hold; any other hosted mail never spends one ([hosted.md §2.3](hosted.md#23-peers)):
 
 - Its origin is `hosted:<bus>/<credential id>/<admission id>`: the host admitted the writing session.
-- The receiving bus's owner enabled spends from `<bus>`. The setting is the owner's, per hosted bus, and off until set; a bus MUST NOT let a message or a session's tool turn it on.
-- `from` names a node other than `<bus>` and this bus's own: the session's own node.
+- The receiving bus's owner enabled spends from `<bus>`. The setting is the owner's, per hosted bus, and off until set. A bus MUST NOT let a message or an MCP tool turn it on, and where the owner set a PIN that guards minting, turning it on takes that PIN too.
+- `from` names a node other than `<bus>` that the receiving bus knows from no other origin: not its own node, `any`, a relay's node, a node its configuration names (an alias's target, a transport's peer), or a node mail arrived from through any origin other than `hosted:<bus>`. The receiving bus cannot tell that the node is one of `<bus>`'s sessions; the transport checks that against the hosted bus's table ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). This check keeps a hosted bus from spending as a node of the owner's fleet.
 - The spender is `from`'s exact address: every part equal, the node included, none left out, and not `any`. A hosted bus never gives a per-session node to another session, so such a spender names one session.
 
 The claim records the admission id with the spend.
@@ -438,7 +438,7 @@ A spend code names the one conversation the owner means to serve among the sessi
 
 - Codes are 6 characters of Crockford base32 (`0-9`, `A-Z` without `I`, `L`, `O`, `U`), shown as `XXX-XXX`; 12-character codes are also accepted. Case and dashes do not matter. The bus stores a salted hash of each code, never the code.
 - On one bus, the send binds the code to the request in the endorsement record; the code is never written into the message.
-- To another node, the code travels in the spooled request's `spend_code` header. The receiving bus, for mail with a `ticket` and an origin that [§9.4](#94-between-nodes) lets spend (an authenticated one, or an admitted hosted session's under the owner's opt-in), binds the code to that ticket, then MUST remove every `spend_code` line before it files the message. A wrong code is dropped, and the claim holds the request. A code on mail with any other origin is removed and never bound.
+- To another node, the code travels in the spooled request's `spend_code` header. The receiving bus, for mail with a `ticket` and an origin that [§9.4](#94-between-nodes) lets spend (an authenticated one, or an admitted hosted session's under the owner's opt-in), binds the code to that ticket, then MUST remove every `spend_code` line before it files the message. A wrong code is dropped, and the claim holds the request. A code on mail with any other origin is removed and never bound. A request the claim holds gives back the code bound to it, so a request that cannot spend never uses up the code the owner handed to another session.
 - A move of the sender's copy into the archive removes its `spend_code` header, delivered or not ([§5.1](#51-transitions) notes the reference's retract).
 
 ## 10. Attachments

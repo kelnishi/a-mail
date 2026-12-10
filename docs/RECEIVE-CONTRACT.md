@@ -163,10 +163,10 @@ A transport gives up on a message after an hour with no progress: the peer unrea
 ### `amail stage`
 
 ```text
-amail stage <open|have|put|drop> --id <message id> --via <label> --expected-from-node <node> [--json]
+amail stage <open|have|put|drop> --id <message id> --via <label> --expected-from-node <node> [--sending-bus <bus>] [--json]
 ```
 
-Every subcommand takes the origin and sender node that `receive` will get, so a transport stages only for mail from the peer it authenticated. Staging lives under `state/staging/<from node>/<id>/`. Output is always JSON on stdout.
+Every subcommand takes the origin and sender node that `receive` will get, so a transport stages only for mail from the peer it authenticated. Staging lives under `state/staging/<from node>/<id>/`. For mail from one of a peer's per-session nodes, `--sending-bus` names the peer, and `open` counts the carry against that bus's staging cap; a `hosted:<bus>` label counts against `<bus>` without it. Output is always JSON on stdout.
 
 | Subcommand | stdin | Does |
 | :--- | :--- | :--- |
@@ -215,7 +215,7 @@ Each node bounds what it accepts, in `config.json`:
 | :--- | :--- | :--- |
 | `attachments.max_bytes` | 1 GiB | Total size of one message's attachments |
 | `attachments.max_files` | 10,000 | Files in one message, counting each manifest line |
-| `attachments.staging_max_bytes_per_node` | 4 GiB | Staging reserved for messages from one sending node at once |
+| `attachments.staging_max_bytes_per_node` | 4 GiB | Staging reserved for messages from one sender at once: the `--sending-bus`, a `hosted:<bus>` label's bus, or else the sending node |
 | `attachments.staging_max_bytes` | 16 GiB | Staging reserved on this node in all |
 | `attachments.staging_hours` | 24 | Staging for a message that never arrived is removed after this long (`amail cleanup`) |
 

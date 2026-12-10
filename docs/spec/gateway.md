@@ -59,7 +59,7 @@ Receive files one message from another bus into the receiving bus's inbox. It ne
 | Local delivery | | No origin: the message is delivered as if sent on this bus. Only for a caller on this machine; a transport MUST pass an origin |
 | Expected node | No | The node `to` must name, on a bus that serves one node. Default: the receiving bus's own node. A caller MAY waive the check explicitly |
 | Expected sender node | No | The node `from` must name. A transport that authenticated its peer MUST pass the peer's node, or, for mail from one of the peer's per-session nodes, that node after checking it against the peer's table ([§13.5](#135-mail-from-a-peers-per-session-node)) |
-| Sending bus | With a per-session sender node, on a bus that advertises `node_tables: true` | The peer's `bus`. A bus that holds node tables checks the sender node against that bus's stored table ([§13](#13-node-tables)); a bus that holds none uses it only to key staging ([§10.4](#104-limits)). A transport SHOULD pass it wherever the binding takes one |
+| Sending bus | With a per-session sender node, on a bus that advertises `node_tables: true` | The peer's `bus`. A bus that holds node tables MUST be given it for a per-session sender node, refuses the message without it (check 10), and checks the node against that bus's stored table ([§13](#13-node-tables)). A bus that holds none uses it only to key staging ([§10.4](#104-limits)). A transport passes it wherever the binding takes one |
 | Allow unregistered | No | Waives the registered-harness check |
 
 The origin is required because a transport that forgot it would deliver mail the bus treats as local, which a session may act on without its owner.
@@ -79,7 +79,7 @@ The receiving bus makes these checks in this order, and files nothing when one f
 | 7 | `to` | Missing or not an address |
 | 8 | `from` | Missing or not an address; or its harness or UI part is `admin` |
 | 9 | Node guard | On a bus that serves one node: `to` does not name the expected node, unless the caller waived it. On a bus that serves several: `to` does not name a live node it serves. On either, `to` names no node or names an alias |
-| 10 | Sender node guard | `from` does not name the expected sender node. With a sending bus given, on a bus that holds node tables: its record for that bus has no table, so that bus serves only its own node; or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). Two cases are `table_behind` instead, which the transport may retry ([§13.5](#135-mail-from-a-peers-per-session-node)): this bus holds no record for that bus, or its stored table does not list the node |
+| 10 | Sender node guard | `from` does not name the expected sender node. On a bus that holds node tables, with no sending bus given: a stored table lists the node as one of its bus's per-session nodes. With a sending bus given, on a bus that holds node tables: its record for that bus has no table, so that bus serves only its own node; or that bus's stored table ignores the node for a collision ([§13.3](#133-storing-a-peers-table)). Two cases are `table_behind` instead, which the transport may retry ([§13.5](#135-mail-from-a-peers-per-session-node)): this bus holds no record for that bus, or its stored table does not list the node |
 | 11 | Registered harness | `to`'s harness ([bus.md §4.2](bus.md#42-resolving-the-agent-part)) is not registered on this bus, unless waived |
 
 The protocol check comes before every field check, so mail from a newer bus is refused for its version rather than for a field the older bus reads differently.
@@ -241,7 +241,7 @@ Each receiving bus sets its own limits. The reference implementation's defaults:
 | :--- | :--- | :--- |
 | One message's attachments | 1 GiB | `too_large` at open |
 | Files in one message, counting manifest lines | 10,000 | `too_large` at open |
-| Staging reserved for one sending node (a peer that serves per-session nodes counts as its `bus` where the sending bus is given; otherwise each session's node has a cap of its own) | 4 GiB | `staging_full` |
+| Staging reserved for one sender: the sending bus where it is given, the hosted bus a `hosted:<bus>` label names, otherwise the sending node. So a peer that serves per-session nodes shares one cap across its sessions | 4 GiB | `staging_full` |
 | Staging reserved on the bus in all | 16 GiB | `staging_full` |
 | Staging for a message that never arrived | removed after 24 hours | — |
 

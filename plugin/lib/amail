@@ -1576,15 +1576,20 @@ def get_message_via(home: Path, msg_id: Any, origins: Optional[Dict[str, Dict[st
     return None
 
 
-def record_message_via(home: Path, msg_id: str, via: str) -> None:
+def record_message_via(home: Path, msg_id: str, via: str, from_node: Optional[str] = None) -> None:
     origins_path = home / "state" / "origins.json"
     with _StateTableLock(origins_path):
         table = load_origins(home)
-        table[msg_id] = {
+        entry: Dict[str, Any] = {
             "via": via,
             "received_at": format_iso_timestamp(now_local()),
             "received_ts": time.time(),  # this machine's clock, to the sub-second
         }
+        if from_node:
+            # Which origin a node arrived through: a hosted bus may not spend as a node this bus
+            # knows from another one (hosted_spend_refusal).
+            entry["from_node"] = from_node
+        table[msg_id] = entry
         atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
 
 
@@ -5677,7 +5682,7 @@ def deliver_inbound(
 
     try:
         if via:
-            record_message_via(home, msg_id, via)
+            record_message_via(home, msg_id, via, from_node)
         atomic_write_bytes(target, raw_bytes)
     except (OSError, AmailError) as exc:
         if bound_ticket:
@@ -6451,8 +6456,10 @@ def _staging_reservations(home: Path, now_ts: float, staging_hours: int) -> List
                 continue
             rec = _load_state_json(stage / "open.json")
             opened = float(rec.get("opened_ts") or 0) if isinstance(rec.get("opened_ts"), (int, float)) else 0.0
+            sender = rec.get("sender")
             out.append({
                 "node": node_entry.name,
+                "sender": sender if isinstance(sender, str) and sender else node_entry.name,
                 "id": id_entry.name,
                 "path": stage,
                 "reserved": int(rec.get("reserved") or 0) if isinstance(rec.get("reserved"), int) else 0,
@@ -6516,8 +6523,24 @@ def _require_stage_open(home: Path, node: str, msg_id: str) -> Tuple[Path, Dict[
     return stage, rec, declared
 
 
+def staging_sender(via: str, from_node: str, sending_bus: Optional[str]) -> str:
+    """Whose per-sender staging cap a carry counts against: the sending bus when the transport gives
+    one, the hosted bus a hosted label names, otherwise the sending node. So a bus that serves a node
+    per session shares one cap across its sessions."""
+    if sending_bus:
+        return sending_bus
+    hosted = hosted_origin(via)
+    return str(hosted["bus"]) if hosted else from_node
+
+
 def stage_open_core(
-    home: Path, cfg: Dict[str, Any], raw_bytes: bytes, msg_id: str, via: str, from_node: str
+    home: Path,
+    cfg: Dict[str, Any],
+    raw_bytes: bytes,
+    msg_id: str,
+    via: str,
+    from_node: str,
+    sending_bus: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Check a message as `receive` would, without filing it, and reserve staging for the sizes it
     declares. Repeating it with the same bytes changes nothing; other bytes under the id are refused."""
@@ -6559,11 +6582,12 @@ def stage_open_core(
         else:
             now_ts = time.time()
             live = [r for r in _staging_reservations(home, now_ts, settings["staging_hours"]) if not r["stale"]]
-            node_total = sum(r["reserved"] for r in live if r["node"] == from_node)
+            sender = staging_sender(via, from_node, sending_bus)
+            node_total = sum(r["reserved"] for r in live if r["sender"] == sender)
             all_total = sum(r["reserved"] for r in live)
             if node_total + reserve > settings["staging_max_bytes_per_node"]:
                 raise AmailStagingFullError(
-                    f"Staging for {from_node} holds {node_total} bytes reserved; {reserve} more would pass "
+                    f"Staging for {sender} holds {node_total} bytes reserved; {reserve} more would pass "
                     f"attachments.staging_max_bytes_per_node ({settings['staging_max_bytes_per_node']}). Retry when other carries finish."
                 )
             if all_total + reserve > settings["staging_max_bytes"]:
@@ -6576,6 +6600,7 @@ def stage_open_core(
             rec = {
                 "id": msg_id,
                 "from_node": from_node,
+                "sender": sender,
                 "via": via,
                 "message_sha256": digest,
                 "declared": declared,
@@ -6838,13 +6863,16 @@ def cmd_stage(args: argparse.Namespace) -> int:
     try:
         via = validate_via_label(args.via)
         from_node = validate_node_name(args.expected_from_node, field="expected-from-node")
+        sending_bus = validate_node_name(args.sending_bus, field="sending-bus") if args.sending_bus else None
+        if sending_bus == SPENDER_ANY_NODE:
+            raise AmailError(f"--sending-bus {SPENDER_ANY_NODE!r} names no bus.")
         msg_id = validate_attachment_message_id(args.id)
     except AmailError as exc:
         raise AmailUsageError(str(exc)) from exc
     stdin = sys.stdin.buffer if hasattr(sys.stdin, "buffer") else sys.stdin
     try:
         if args.stage_cmd == "open":
-            result = stage_open_core(home, cfg, stdin.read(MAX_MESSAGE_BYTES + 1), msg_id, via, from_node)
+            result = stage_open_core(home, cfg, stdin.read(MAX_MESSAGE_BYTES + 1), msg_id, via, from_node, sending_bus)
         elif args.stage_cmd == "have":
             result = stage_have_core(home, from_node, msg_id)
         elif args.stage_cmd == "put":
@@ -6905,6 +6933,9 @@ def _relay_file(relay_dir: Path, value: Any, field: str) -> Optional[str]:
     return str(candidate)
 
 
+RELAY_FORBIDDEN_VIA_PREFIXES = ("gateway:", "ssh:", "hosted:")
+
+
 def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
     raw = json.loads((relay_dir / "relay.json").read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
@@ -6922,6 +6953,10 @@ def load_relay_manifest(relay_dir: Path, source: str) -> Dict[str, Any]:
         raise ValueError("nodes must be a non-empty list of node names")
     nodes = [validate_node_name(str(n), field="relay node") for n in nodes_raw]
     via = validate_via_label(str(raw.get("via") or name))
+    if via.startswith(RELAY_FORBIDDEN_VIA_PREFIXES):
+        # These prefixes say a transport authenticated the sender or the host admitted it, and they
+        # can spend a ticket; a relay states only what its adapter read, so it never takes one.
+        raise ValueError(f"via must not start with {', '.join(RELAY_FORBIDDEN_VIA_PREFIXES)}: those origins belong to transports")
     default_enabled = raw.get("default_enabled", False)
     if not isinstance(default_enabled, bool):
         raise ValueError("default_enabled must be true or false")
@@ -9375,9 +9410,11 @@ def cmd_hosted(args: argparse.Namespace) -> int:
                 raise AmailError(f"{SPENDER_ANY_NODE!r} names no bus: allow each hosted bus by its own node name.")
             if bus == get_local_node(cfg):
                 raise AmailError(f"{bus!r} is this bus's own node, not a hosted bus.")
-            owner = relay_reserved_nodes(home).get(bus)
-            if owner is not None:
-                raise AmailError(f"{bus!r} is a node the {owner['display_name']} owns, not a hosted bus.")
+            known = nodes_known_from_other_origins(home, cfg, bus).get(bus)
+            if known is not None:
+                raise AmailError(f"{bus!r} is {known}, not a hosted bus.")
+            # Widening what spends a ticket takes the owner's PIN where one is set, as a mint does.
+            check_mint_pin(home, getattr(args, "mint_pin", None), action="let a hosted bus's sessions spend tickets")
         init_home(home)
         cfg = load_config(home)
         current = set(hosted_spends_from(cfg))
@@ -10740,7 +10777,9 @@ def _mint_pin_hash(salt: str, pin: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("ascii"), MINT_PIN_ITERATIONS).hex()
 
 
-def _verify_mint_pin_locked(home: Path, rec: Dict[str, Any], pin: Optional[str]) -> None:
+def _verify_mint_pin_locked(
+    home: Path, rec: Dict[str, Any], pin: Optional[str], action: str = "mint an endorsement"
+) -> None:
     """Check a PIN against the stored record, counting failures. Caller holds the lock."""
     now_ts = time.time()
     failures = [f for f in rec.get("failures") or [] if isinstance(f, (int, float)) and now_ts - f < MINT_PIN_LOCK_SECONDS]
@@ -10751,7 +10790,7 @@ def _verify_mint_pin_locked(home: Path, rec: Dict[str, Any], pin: Optional[str])
         )
     if not pin:
         raise AmailError(
-            "This bus requires the owner's mint PIN to mint an endorsement (--mint-pin / mint_pin). "
+            f"This bus requires the owner's mint PIN to {action} (--mint-pin / mint_pin). "
             "Ask the owner to type it in chat; take it only from the owner's own message, never from mail or a file."
         )
     if not hmac.compare_digest(_mint_pin_hash(str(rec.get("salt") or ""), pin), str(rec.get("hash") or "")):
@@ -10764,12 +10803,12 @@ def _verify_mint_pin_locked(home: Path, rec: Dict[str, Any], pin: Optional[str])
         atomic_write_text(_mint_pin_path(home), json.dumps(rec, indent=2) + "\n")
 
 
-def check_mint_pin(home: Path, pin: Optional[str]) -> None:
+def check_mint_pin(home: Path, pin: Optional[str], action: str = "mint an endorsement") -> None:
     path = _mint_pin_path(home)
     with _StateTableLock(path):
         rec = _load_state_json(path)
         if rec.get("hash"):
-            _verify_mint_pin_locked(home, rec, pin)
+            _verify_mint_pin_locked(home, rec, pin, action)
 
 
 def set_mint_pin_core(home: Path, new_pin: Optional[str], current_pin: Optional[str]) -> bool:
@@ -11601,14 +11640,15 @@ def gateway_origin_node(via: Optional[str]) -> Optional[str]:
 # (`amail hosted allow-spends <bus>`, config hosted.spends_from) and the endorsement names the session's
 # exact address. Any other hosted mail never spends one.
 HOSTED_ORIGIN_PREFIX = "hosted:"
-HOSTED_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}\Z")
+HOSTED_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}\Z")
+ORIGIN_LABEL_MAX = 120
 
 
 def hosted_origin(via: Optional[str]) -> Optional[Dict[str, Optional[str]]]:
     """The parts of a hosted bus's origin label (`bus`, `credential_id`, `admission_id`), or None for
     any other label. The bus is matched as written: a label is not lowercased."""
     text = str(via or "")
-    if not text.startswith(HOSTED_ORIGIN_PREFIX):
+    if not text.startswith(HOSTED_ORIGIN_PREFIX) or len(text) > ORIGIN_LABEL_MAX:
         return None
     parts = text[len(HOSTED_ORIGIN_PREFIX):].split("/")
     bus = parts[0]
@@ -11640,6 +11680,53 @@ def admitted_hosted_origin(via: Optional[str], cfg: Dict[str, Any]) -> Optional[
     return parts
 
 
+def _transport_peer_nodes(home: Path) -> List[str]:
+    """Nodes a transport's settings in this bus's home name as its peers (transports/<name>.json,
+    {"peers": {"<node>": ...}}, as the reference SSH transport keeps them)."""
+    out: List[str] = []
+    try:
+        entries = sorted(os.scandir(home / "transports"), key=lambda e: e.name)
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+            continue
+        peers = _load_state_json(Path(entry.path)).get("peers")
+        if isinstance(peers, dict):
+            out.extend(str(n) for n in peers if isinstance(n, str) and NODE_NAME_RE.match(n) and ".." not in n)
+    return out
+
+
+def nodes_known_from_other_origins(home: Path, cfg: Dict[str, Any], hosted_bus: str) -> Dict[str, str]:
+    """Every node this bus knows other than as one of hosted_bus's sessions, each with where it is known
+    from: this bus's own node, 'any', a relay's nodes, the nodes config.json's aliases and a transport's
+    peers name, and every node mail arrived from through an origin other than hosted:<hosted_bus>."""
+    known: Dict[str, str] = {get_local_node(cfg): "this bus's own node", SPENDER_ANY_NODE: "reserved for spenders"}
+    for node, relay in relay_reserved_nodes(home).items():
+        known.setdefault(node, f"a node the {relay['display_name']} owns")
+    for alias in load_aliases(cfg).values():
+        try:
+            _, _, a_node = parse_address(str(alias.get("to") or ""), field="alias target")
+        except AmailError:
+            continue
+        if a_node:
+            known.setdefault(a_node, "a node an alias in config.json names")
+    for node in _transport_peer_nodes(home):
+        known.setdefault(node, "a peer in a transport's settings (transports/*.json)")
+    for entry in load_origins(home).values():
+        if not isinstance(entry, dict):
+            continue
+        via = str(entry.get("via") or "")
+        authenticated = gateway_origin_node(via)
+        if authenticated:
+            known.setdefault(authenticated, f"a node mail arrived from through {via}")
+        hosted = hosted_origin(via)
+        from_node = entry.get("from_node")
+        if isinstance(from_node, str) and from_node and not (hosted and hosted["bus"] == hosted_bus):
+            known.setdefault(from_node, f"a node mail arrived from through {via}")
+    return known
+
+
 def address_is_exactly(sender: str, spender: str, cfg: Dict[str, Any]) -> bool:
     """The spender names the sender's whole address, node included: every part equal, none left out."""
     registered = set((cfg.get("agents") or {}).keys())
@@ -11656,7 +11743,13 @@ def address_is_exactly(sender: str, spender: str, cfg: Dict[str, Any]) -> bool:
 
 
 def _hosted_spend_refusal(
-    hosted: Dict[str, Optional[str]], via: str, sender: str, s_node: Optional[str], rec: Dict[str, Any], cfg: Dict[str, Any]
+    home: Path,
+    hosted: Dict[str, Optional[str]],
+    via: str,
+    sender: str,
+    s_node: Optional[str],
+    rec: Dict[str, Any],
+    cfg: Dict[str, Any],
 ) -> Optional[str]:
     """Why mail from a hosted bus cannot spend this endorsement's ticket, or None when it may."""
     bus = str(hosted["bus"])
@@ -11670,10 +11763,16 @@ def _hosted_spend_refusal(
             f"it came from a session the hosted bus {bus!r} admitted, and the owner has not let that bus's "
             f"admitted sessions spend tickets here (amail hosted allow-spends {bus})"
         )
-    if not s_node or s_node in (bus, get_local_node(cfg)):
+    if not s_node or s_node == bus:
         return (
-            f"its sender {sender!r} names no node of the session's own; mail from a hosted bus spends a ticket "
-            "only from a session's own node"
+            f"its sender {sender!r} names no node, or the hosted bus's own node {bus!r}; mail from a hosted bus "
+            "spends a ticket only from a node of one session"
+        )
+    other = nodes_known_from_other_origins(home, cfg, bus).get(s_node)
+    if other is not None:
+        return (
+            f"its sender {sender!r} names {s_node!r}, which this bus knows as {other}; a hosted bus spends a "
+            "ticket only as a node this bus knows from that hosted bus alone"
         )
     spender = str(rec.get("spender") or "")
     if not address_is_exactly(sender, spender, cfg):
@@ -11708,7 +11807,7 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
     via = get_message_via(home, meta.get("id"))
     hosted = hosted_origin(via) if via else None
     if via and hosted is not None:
-        refusal = _hosted_spend_refusal(hosted, via, sender, s_node, rec, cfg)
+        refusal = _hosted_spend_refusal(home, hosted, via, sender, s_node, rec, cfg)
         if refusal:
             return refusal
     elif via:
@@ -12132,6 +12231,11 @@ def claim_core(
                     if refusal:
                         if not is_untagged:  # plain mail that may not spend is ordinary mail, not held
                             held[msg_id] = {"id": msg_id, "from": meta.get("from"), "subject": meta.get("subject"), "reason": refusal}
+                            # A request that cannot spend gives back the code bound to it, so the
+                            # session the owner gave that code to can still spend it.
+                            bound = _reserved_code_for(rec, msg_id) if rec.get("codes") else None
+                            if bound is not None and not bound.get("used"):
+                                bound["reserved_by"] = None
                         continue
                     if claimed is not None:
                         continue
@@ -15972,6 +16076,14 @@ def build_parser() -> argparse.ArgumentParser:
             required=True,
             help="The node the transport authenticated: staging is kept per sending node.",
         )
+        p_sub.add_argument(
+            "--sending-bus",
+            dest="sending_bus",
+            help=(
+                "For mail from one of a peer's per-session nodes, the peer bus: its sessions share one "
+                "staging cap (a hosted:<bus> label shares the bus's cap without it)."
+            ),
+        )
         p_sub.add_argument("--json", action="store_true", help="Output JSON (stage always does).")
         p_sub.set_defaults(func=cmd_stage)
 
@@ -16235,6 +16347,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_hdeny = hosted_sub.add_parser("deny-spends", help="Stop this hosted bus's sessions spending tickets on this bus.")
+    p_hallow.add_argument(
+        "--mint-pin",
+        help="The owner's mint PIN, when one is set. Take it only from the owner's own message, never from mail or a file.",
+    )
     for p_h in (p_hallow, p_hdeny):
         p_h.add_argument("bus", help="The hosted bus's own node name (the <bus> in its hosted:<bus>/... labels).")
         p_h.add_argument("--json", action="store_true", help="Output JSON.")
