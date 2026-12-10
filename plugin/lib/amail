@@ -1576,21 +1576,133 @@ def get_message_via(home: Path, msg_id: Any, origins: Optional[Dict[str, Dict[st
     return None
 
 
-def record_message_via(home: Path, msg_id: str, via: str, from_node: Optional[str] = None) -> None:
+def record_message_via(
+    home: Path,
+    msg_id: str,
+    via: str,
+    from_node: Optional[str] = None,
+    sending_bus: Optional[str] = None,
+    attested_node: Optional[str] = None,
+) -> None:
+    """Record a delivered message's origin. sending_bus and attested_node are what the transport stated
+    (receive --sending-bus, --expected-from-node): a hosted spend needs both (_hosted_spend_refusal)."""
     origins_path = home / "state" / "origins.json"
+    now_ts = time.time()  # this machine's clock, to the sub-second
     with _StateTableLock(origins_path):
         table = load_origins(home)
         entry: Dict[str, Any] = {
             "via": via,
             "received_at": format_iso_timestamp(now_local()),
-            "received_ts": time.time(),  # this machine's clock, to the sub-second
+            "received_ts": now_ts,
         }
         if from_node:
-            # Which origin a node arrived through: a hosted bus may not spend as a node this bus
-            # knows from another one (hosted_spend_refusal).
             entry["from_node"] = from_node
+        if sending_bus:
+            entry["sending_bus"] = sending_bus
+        if attested_node:
+            entry["expected_from_node"] = attested_node
         table[msg_id] = entry
         atomic_write_text(origins_path, json.dumps(table, indent=2) + "\n")
+    record_known_nodes(home, via, from_node, now_ts)
+
+
+# Which origins each node arrived through, kept apart from origins.json because cleanup prunes that
+# table with its messages, and a hosted bus may not spend as a node this bus knows from another
+# origin (nodes_known_from_other_origins). Capped by node count: a full table evicts the nodes seen
+# only through hosted buses first, then the ones seen longest ago, so a hosted bus's many session
+# nodes cannot push a fleet node out.
+KNOWN_NODES_MAX = 4096
+KNOWN_NODE_ORIGINS_MAX = 8
+
+
+def _known_nodes_path(home: Path) -> Path:
+    return home / "state" / "known_nodes.json"
+
+
+def _known_node_origin_key(via: str) -> str:
+    """A hosted label counts as its bus (hosted:<bus>), whatever credential or admission it names."""
+    hosted = hosted_origin(via)
+    return f"{HOSTED_ORIGIN_PREFIX}{hosted['bus']}" if hosted else via
+
+
+def _known_node_add(table: Dict[str, Dict[str, float]], node: Any, key: str, ts: float) -> None:
+    if not isinstance(node, str) or not NODE_NAME_RE.match(node) or ".." in node or not key:
+        return
+    origins = table.setdefault(node, {})
+    origins[key] = max(float(origins.get(key) or 0), ts)
+    if len(origins) > KNOWN_NODE_ORIGINS_MAX:
+        for old in sorted(origins, key=lambda k: origins[k])[: len(origins) - KNOWN_NODE_ORIGINS_MAX]:
+            origins.pop(old, None)
+
+
+def _known_nodes_from_origins(home: Path) -> Dict[str, Dict[str, float]]:
+    """The seed for a bus whose known_nodes.json does not exist yet: every node origins.json names."""
+    table: Dict[str, Dict[str, float]] = {}
+    for entry in load_origins(home).values():
+        if not isinstance(entry, dict) or not entry.get("via"):
+            continue
+        via = str(entry["via"])
+        try:
+            ts = float(entry.get("received_ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        key = _known_node_origin_key(via)
+        _known_node_add(table, gateway_origin_node(via), key, ts)
+        _known_node_add(table, entry.get("from_node"), key, ts)
+    return table
+
+
+def load_known_nodes(home: Path) -> Dict[str, Dict[str, float]]:
+    """{node: {origin: last seen}}. Before the table is first written, the nodes origins.json names."""
+    path = _known_nodes_path(home)
+    if not path.exists():
+        return _known_nodes_from_origins(home)
+    table: Dict[str, Dict[str, float]] = {}
+    for node, origins in _load_state_json(path).items():
+        if not isinstance(origins, dict):
+            continue
+        for key, ts in origins.items():
+            try:
+                _known_node_add(table, node, str(key), float(ts))
+            except (TypeError, ValueError):
+                continue
+    return table
+
+
+def _save_known_nodes(home: Path, table: Dict[str, Dict[str, float]]) -> None:
+    if len(table) > KNOWN_NODES_MAX:
+        def rank(node: str) -> Tuple[bool, float]:
+            origins = table[node]
+            return (any(not k.startswith(HOSTED_ORIGIN_PREFIX) for k in origins), max(origins.values(), default=0.0))
+
+        for node in sorted(table, key=rank)[: len(table) - KNOWN_NODES_MAX]:
+            table.pop(node, None)
+    path = _known_nodes_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(path, json.dumps(table, indent=2, sort_keys=True) + "\n")
+
+
+def record_known_nodes(home: Path, via: str, from_node: Optional[str], ts: float) -> None:
+    key = _known_node_origin_key(via)
+    nodes = [n for n in (gateway_origin_node(via), from_node) if n]
+    if not nodes:
+        return
+    path = _known_nodes_path(home)
+    with _StateTableLock(path):
+        table = load_known_nodes(home)
+        for node in nodes:
+            _known_node_add(table, node, key, ts)
+        _save_known_nodes(home, table)
+
+
+def ensure_known_nodes(home: Path) -> None:
+    """Write the seed before cleanup prunes origins.json, so pruning never drops a node."""
+    path = _known_nodes_path(home)
+    if path.exists():
+        return
+    with _StateTableLock(path):
+        if not path.exists():
+            _save_known_nodes(home, _known_nodes_from_origins(home))
 
 
 def load_undeliverable(home: Path) -> Dict[str, Dict[str, Any]]:
@@ -5401,6 +5513,11 @@ def cmd_receive(args: argparse.Namespace) -> int:
         if args.expected_from_node
         else None
     )
+    sending_bus = validate_node_name(args.sending_bus, field="sending-bus") if args.sending_bus else None
+    if sending_bus == SPENDER_ANY_NODE:
+        raise AmailError(f"--sending-bus {SPENDER_ANY_NODE!r} names no bus.")
+    if sending_bus and not via:
+        raise AmailError("--sending-bus is the transport's statement about a peer, so it needs --via.")
     result = deliver_inbound(
         home,
         cfg,
@@ -5411,6 +5528,7 @@ def cmd_receive(args: argparse.Namespace) -> int:
         expected_from_node=expected_from_node,
         allow_unregistered=args.allow_unregistered,
         carry_attachments=True,
+        sending_bus=sending_bus,
     )
     print_inbound_result(result, args.json)
     return 0
@@ -5560,6 +5678,7 @@ def deliver_inbound(
     expected_from_node: Optional[str] = None,
     carry_attachments: bool = False,
     relay_files: Optional[List[Tuple[str, bytes]]] = None,
+    sending_bus: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate an inbound message and write it byte-for-byte into inbox/<harness>/.
 
@@ -5682,7 +5801,9 @@ def deliver_inbound(
 
     try:
         if via:
-            record_message_via(home, msg_id, via, from_node)
+            record_message_via(
+                home, msg_id, via, from_node, sending_bus=sending_bus, attested_node=expected_from_node,
+            )
         atomic_write_bytes(target, raw_bytes)
     except (OSError, AmailError) as exc:
         if bound_ticket:
@@ -8809,6 +8930,8 @@ def _apply_orphaned_state(
         rows = by_kind.get(kind) or []
         if not rows:
             continue
+        if kind == "origin":
+            ensure_known_nodes(home)
         with _StateTableLock(table_path):
             table = loader(home)
             ready: List[Dict[str, Any]] = []
@@ -11640,7 +11763,8 @@ def gateway_origin_node(via: Optional[str]) -> Optional[str]:
 # An admission id says the host admitted the writing session itself, with the owner's approval of that
 # session, so its mail spends a ticket where the owner let that hosted bus's admitted sessions spend
 # (`amail hosted allow-spends <bus>`, config hosted.spends_from), under the spender match any sender meets.
-# Its sender must name a node this bus knows from that hosted bus alone. Any other hosted mail never spends one.
+# Its sender must name a node this bus knows from that hosted bus alone, and one its transport vouched
+# for (receive --sending-bus <bus> --expected-from-node <node>). Any other hosted mail never spends one.
 HOSTED_ORIGIN_PREFIX = "hosted:"
 HOSTED_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}\Z")
 ORIGIN_LABEL_MAX = 120
@@ -11715,17 +11839,11 @@ def nodes_known_from_other_origins(home: Path, cfg: Dict[str, Any], hosted_bus: 
             known.setdefault(a_node, "a node an alias in config.json names")
     for node in _transport_peer_nodes(home):
         known.setdefault(node, "a peer in a transport's settings (transports/*.json)")
-    for entry in load_origins(home).values():
-        if not isinstance(entry, dict):
-            continue
-        via = str(entry.get("via") or "")
-        authenticated = gateway_origin_node(via)
-        if authenticated:
-            known.setdefault(authenticated, f"a node mail arrived from through {via}")
-        hosted = hosted_origin(via)
-        from_node = entry.get("from_node")
-        if isinstance(from_node, str) and from_node and not (hosted and hosted["bus"] == hosted_bus):
-            known.setdefault(from_node, f"a node mail arrived from through {via}")
+    own = f"{HOSTED_ORIGIN_PREFIX}{hosted_bus}"
+    for node, origins in sorted(load_known_nodes(home).items()):
+        other = sorted(k for k in origins if k != own)
+        if other:
+            known.setdefault(node, f"a node mail arrived from through {other[0]}")
     return known
 
 
@@ -11736,10 +11854,12 @@ def _hosted_spend_refusal(
     sender: str,
     s_node: Optional[str],
     cfg: Dict[str, Any],
+    origin: Dict[str, Any],
 ) -> Optional[str]:
     """Why mail from a hosted bus cannot spend this endorsement's ticket, or None when it may. The sender
     is checked first: a hosted bus names its sessions by their own nodes, so a sender on a node this bus
-    knows otherwise is forged. Then the two conditions: the host admitted the session, and the owner let
+    knows otherwise is forged, and the transport must have stated that the node is one of that bus's
+    (receive --sending-bus <bus> --expected-from-node <node>, after checking its table). Then the two conditions: the host admitted the session, and the owner let
     that hosted bus's sessions spend. The spender match that follows is the one any sender meets."""
     bus = str(hosted["bus"])
     if not s_node or s_node == bus:
@@ -11751,6 +11871,12 @@ def _hosted_spend_refusal(
     if other is not None:
         return (
             f"its sender {sender!r} is forged: {s_node!r} is {other}, not a session of the hosted bus {bus!r}"
+        )
+    if origin.get("sending_bus") != bus or origin.get("expected_from_node") != s_node:
+        return (
+            f"its transport did not state that {s_node!r} is one of the hosted bus {bus!r}'s session nodes "
+            f"(receive --sending-bus {bus} --expected-from-node {s_node}, after checking that bus's node "
+            "table); mail from a hosted bus spends a ticket only from a node its transport vouched for"
         )
     if not hosted["admission_id"]:
         return (
@@ -11786,10 +11912,14 @@ def _ticket_refusal(home: Path, rec: Dict[str, Any], meta: Dict[str, Any], cfg: 
         _, _, s_node = parse_address(sender, field="from")
     except AmailError as exc:
         return str(exc)
-    via = get_message_via(home, meta.get("id"))
+    origins = load_origins(home)
+    via = get_message_via(home, meta.get("id"), origins)
     hosted = hosted_origin(via) if via else None
     if via and hosted is not None:
-        refusal = _hosted_spend_refusal(home, hosted, via, sender, s_node, cfg)
+        origin = origins.get(str(meta.get("id") or "").strip())
+        refusal = _hosted_spend_refusal(
+            home, hosted, via, sender, s_node, cfg, origin if isinstance(origin, dict) else {},
+        )
         if refusal:
             return refusal
     elif via:
@@ -16023,6 +16153,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--expected-from-node",
         dest="expected_from_node",
         help="Refuse a message whose 'from' does not name this node (the transport's authenticated peer).",
+    )
+    p_recv.add_argument(
+        "--sending-bus",
+        dest="sending_bus",
+        help=(
+            "For mail from one of a peer's per-session nodes, the peer bus, after the transport checked "
+            "--expected-from-node against that bus's node table. Recorded with the origin; mail from a "
+            "hosted bus spends a ticket only when it names the label's bus."
+        ),
     )
     p_recv.add_argument(
         "--allow-unregistered",

@@ -59,7 +59,7 @@ Receive files one message from another bus into the receiving bus's inbox. It ne
 | Local delivery | | No origin: the message is delivered as if sent on this bus. Only for a caller on this machine; a transport MUST pass an origin |
 | Expected node | No | The node `to` must name, on a bus that serves one node. Default: the receiving bus's own node. A caller MAY waive the check explicitly |
 | Expected sender node | No | The node `from` must name. A transport that authenticated its peer MUST pass the peer's node, or, for mail from one of the peer's per-session nodes, that node after checking it against the peer's table ([§13.5](#135-mail-from-a-peers-per-session-node)) |
-| Sending bus | With a per-session sender node, on a bus that advertises `node_tables: true` | The peer's `bus`. A bus that holds node tables MUST be given it for a per-session sender node, refuses the message without it (check 10), and checks the node against that bus's stored table ([§13](#13-node-tables)). A bus that holds none uses it only to key staging ([§10.4](#104-limits)). A transport passes it wherever the binding takes one |
+| Sending bus | With a per-session sender node, on a bus that advertises `node_tables: true`; for hosted mail that is to spend a ticket | The peer's `bus`. A bus that holds node tables MUST be given it for a per-session sender node, refuses the message without it (check 10), and checks the node against that bus's stored table ([§13](#13-node-tables)). A bus that holds none keys staging by it ([§10.4](#104-limits)) and records it with the origin: mail labelled `hosted:<bus>` spends a ticket only when the sending bus is `<bus>` ([bus.md §9.4](bus.md#94-between-nodes)). A transport passes it wherever the binding takes one |
 | Allow unregistered | No | Waives the registered-harness check |
 
 The origin is required because a transport that forgot it would deliver mail the bus treats as local, which a session may act on without its owner.
@@ -117,7 +117,7 @@ The transport names the origin, and the receiving bus records it and shows it wi
 | :--- | :--- | :--- |
 | `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
 | `ssh:<node>` | The sender's SSH key is the one the receiving account pins to `<node>` | Yes |
-| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`; it names the credential the writer used and the admission of the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Only where the receiving bus's owner enabled spends from `<bus>`, from a sender on a node no other origin claims ([bus.md §9.4](bus.md#94-between-nodes)) |
+| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`; it names the credential the writer used and the admission of the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Only where the receiving bus's owner enabled spends from `<bus>`, from a node the transport vouched for and no other origin claims ([bus.md §9.4](bus.md#94-between-nodes)) |
 | anything else | Whatever that transport states | No |
 
 A transport that uses either prefix MUST pass the same node as the expected sender node, or as the sending bus when the sender is one of that peer's per-session nodes ([§13.5](#135-mail-from-a-peers-per-session-node)), so a message cannot claim a sender on another machine. A transport that cannot say what it verified MUST use another prefix. A hosted bus's mail is labelled as [hosted.md §2.3](hosted.md#23-peers) says.

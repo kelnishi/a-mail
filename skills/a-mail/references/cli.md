@@ -32,7 +32,7 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail invocation <id\|thread_name> [--stop] [--json]` | Show the subagent run recorded for a message (`running`/`succeeded`/`failed`/`stopped`, reply ID, error, result), or stop a background run (its message returns to `inbox/`) |
 | `~/.a-mail/bin/amail move <id\|thread_name> processing` | Move an endorsed message into `processing/` |
 | `~/.a-mail/bin/amail move <id\|thread_name> archive --status completed\|rejected\|forwarded\|undeliverable [--reason "..."]` | Move a finished, rejected, forwarded, or undeliverable message into `archive/YYYY-MM/` |
-| `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
+| `~/.a-mail/bin/amail receive --file <path\|-> [--via <label>] [--expected-node <node>\|--any-node] [--expected-from-node <node>] [--sending-bus <bus>] [--allow-unregistered]` | Idempotently deliver an inbound forwarded message from an external gateway |
 | `~/.a-mail/bin/amail stage open\|have\|put\|drop --id <id> --via <label> --expected-from-node <node>` | A transport's calls for carrying a message's attachments before `receive` (docs/RECEIVE-CONTRACT.md, Attachments). Never run by a session |
 | `~/.a-mail/bin/amail relays [--json]` | List built-in and user relays, whether each is on, and its carrier and setup instructions |
 | `~/.a-mail/bin/amail relays package <relay> [--json]` | Build a relay's chat skill (ZIP and `SKILL.md`) under `~/.a-mail/chat-skills/` (Workflow 5) |

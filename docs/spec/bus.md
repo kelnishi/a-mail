@@ -346,7 +346,7 @@ A message's headers are stated by whoever wrote them. The **origin** records how
 
 - Mail a session sends on this bus has no origin.
 - Mail filed by the receive operation or a relay's post MUST get an origin label, recorded by the receiving bus outside the message file and before the message is written. The message file is not changed to carry it.
-- A label is 1 to 120 printable characters with no control characters.
+- A label is 1 to 120 printable characters with no control characters. The receive operation refuses a message whose label is not, and files nothing.
 - A bus MUST show the origin with the message wherever it shows the message (as `via` in listings, reads and checks).
 - A bus MUST NOT start an agent on a message that has an origin, and MUST NOT let anything but its owner's approval or an endorsement act on it.
 
@@ -426,7 +426,12 @@ A ticket minted on another bus cannot be checked by the asker's bus. The asker's
 
 The spender then matches `from` as it does for mail from `gateway:<node>` or `ssh:<node>`, so an endorsement for `claude/my-repo@any` serves an admitted `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. The claim records the admission id with the spend.
 
-**Sender validation.** A hosted bus names each session by a node of its own, so a `from` that names another node is forged. A receiving bus MUST refuse a spend from hosted mail whose `from` names no node, `<bus>` itself (which all of that bus's sessions share), or a node it knows from another origin: its own node, `any`, a relay's node, a node its configuration names (an alias's target, a transport's peer), or a node mail arrived from through any origin other than `hosted:<bus>`. The refusal SHOULD say which origin the node belongs to. This check keeps a hosted bus from spending as a node of the owner's fleet.
+**Sender validation.** A hosted bus names each session by a node of its own, and only the transport can check that a node is one of them, against the hosted bus's node table ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). So a receiving bus MUST refuse a spend from hosted mail unless both of these hold:
+
+- The transport vouched for the node: it gave receive `<bus>` as the sending bus and `from`'s node as the expected sender node ([gateway.md §4.1](gateway.md#41-inputs)). The receiving bus records both with the origin.
+- `from` names a node other than `<bus>` itself (which all of that bus's sessions share) that the receiving bus knows from no other origin: its own node, `any`, a relay's node, a node its configuration names (an alias's target, a transport's peer), or a node mail arrived from through any origin other than `hosted:<bus>`. A bus keeps the nodes mail arrived from past the messages that brought them, since a node it forgets reads as unknown.
+
+The refusal SHOULD say which check failed, and for a known node, which origin it belongs to. Together the checks keep a hosted bus from spending as a node of the owner's fleet: the first rests on the transport's table, the second on what the receiving bus has seen.
 
 Asking another node which tickets it offers is a ticket lookup, carried by the transport ([gateway.md §8](gateway.md#8-ticket-lookups)).
 

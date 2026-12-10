@@ -1980,10 +1980,19 @@ print(json.dumps(answer))
             finally:
                 self.env = saved
 
-        def deliver(path: str, via: str, from_node: str = self.CLOUD_NODE,
-                    expect_ok: bool = True) -> subprocess.CompletedProcess:
-            return self.run_amail("receive", "--file", "-", "--via", via, "--expected-from-node", from_node, "--json",
-                                  stdin_text=Path(path).read_text(encoding="utf-8"), expect_ok=expect_ok)
+        def deliver(path: str, via: str, from_node: str = self.CLOUD_NODE, expect_ok: bool = True,
+                    sending_bus: str = "label", attest: bool = True) -> subprocess.CompletedProcess:
+            # The transport's statement: --expected-from-node, and for hosted mail the label's bus as
+            # --sending-bus, once it has checked the node against that bus's table.
+            if sending_bus == "label":
+                sending_bus = via.split(":", 1)[1].split("/", 1)[0] if via.startswith("hosted:") else ""
+            args = ["receive", "--file", "-", "--via", via]
+            if attest:
+                args += ["--expected-from-node", from_node]
+            if sending_bus:
+                args += ["--sending-bus", sending_bus]
+            return self.run_amail(*args, "--json", stdin_text=Path(path).read_text(encoding="utf-8"),
+                                  expect_ok=expect_ok)
 
         as_box("init")
         as_box("node", "set", self.CLOUD_NODE)
@@ -2186,6 +2195,19 @@ print(json.dumps(answer))
             self.assertIn(f"is forged: {node!r} is {label}", held["held"][0]["reason"])
         as_box("node", "set", self.CLOUD_NODE)
 
+        # The transport must vouch for the node: --sending-bus naming the label's bus, and
+        # --expected-from-node naming from's node. Without either, the request is held.
+        for subject, kwargs in (("No sending bus", {"sending_bus": ""}),
+                                ("Other sending bus", {"sending_bus": "hosted-b"}),
+                                ("No expected node", {"attest": False})):
+            unvouched = spend(exact["id"], subject)
+            deliver(unvouched["path"], via=admitted, **kwargs)
+        held = json.loads(self._claim(exact["id"], "--json", expect_ok=False).stdout)
+        reasons = {h["subject"]: h["reason"] for h in held["held"]}
+        for subject in ("No sending bus", "Other sending bus", "No expected node"):
+            self.assertIn(f"its transport did not state that '{self.CLOUD_NODE}' is one of the hosted bus 'hosted-a'",
+                          reasons[subject])
+
         # Spend codes from an admitted session are bound on arrival, as from a fleet node.
         coded = mint(session, "--spend-codes")
         good = spend(coded["id"], "Coded", "--spend-code", coded["spend_codes"][0])
@@ -2216,6 +2238,36 @@ print(json.dumps(answer))
         held = json.loads(self._claim(exact["id"], "--json", expect_ok=False).stdout)
         self.assertIn("amail hosted allow-spends hosted-a",
                       {h["subject"]: h["reason"] for h in held["held"]}["After opt-out"])
+
+    def test_known_nodes_outlive_their_origins_and_evict_hosted_nodes_first(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        mod = self._load_amail_module()
+        cfg = mod.load_config(self.home)
+        origins = self.home / "state" / "origins.json"
+        # A bus whose store does not exist yet reads the nodes origins.json names, with or without from_node.
+        origins.write_text(json.dumps({
+            "m1": {"via": "gateway:gpu-box", "received_ts": 10},
+            "m2": {"via": "guest:mailer", "from_node": "laptop", "received_ts": 20},
+            "m3": {"via": "hosted:hosted-a/c/a", "from_node": "cloud-1111111111111111", "received_ts": 30},
+        }), encoding="utf-8")
+        known = mod.nodes_known_from_other_origins(self.home, cfg, "hosted-a")
+        self.assertEqual((known.get("gpu-box"), known.get("laptop")),
+                         ("a node mail arrived from through gateway:gpu-box", "a node mail arrived from through guest:mailer"))
+        self.assertNotIn("cloud-1111111111111111", known)
+        self.assertIn("cloud-1111111111111111", mod.nodes_known_from_other_origins(self.home, cfg, "hosted-b"))
+        # Cleanup writes the store before it prunes origins.json, so pruning drops no node.
+        mod.ensure_known_nodes(self.home)
+        origins.write_text("{}", encoding="utf-8")
+        self.assertIn("gpu-box", mod.nodes_known_from_other_origins(self.home, cfg, "hosted-a"))
+        # A full store evicts nodes seen only through hosted buses before fleet nodes, oldest first.
+        mod.KNOWN_NODES_MAX = 4
+        for i in range(4):
+            mod.record_known_nodes(self.home, "hosted:hosted-a/c/a", f"cloud-{i:016d}", 100 + i)
+        table = mod.load_known_nodes(self.home)
+        self.assertEqual(len(table), 4)
+        self.assertTrue({"gpu-box", "laptop"} <= set(table), sorted(table))
+        self.assertIn("cloud-0000000000000003", table)
 
     def test_a_relay_cannot_take_a_transports_origin(self) -> None:
         self.run_amail("init")

@@ -7,7 +7,7 @@ This document is the `amail` command line's binding of the gateway protocol. The
 ## Invocation
 
 ```text
-amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expected-node <node> | --any-node] [--expected-from-node <node>] [--allow-unregistered] [--json]
+amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expected-node <node> | --any-node] [--expected-from-node <node>] [--sending-bus <bus>] [--allow-unregistered] [--json]
 ```
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
@@ -20,7 +20,7 @@ amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expect
 
 A label is recorded as the message's origin and shown to the session that reads it. Only `gateway:<node>` and `ssh:<node>` say that the transport authenticated the sending node, and mail with one of them can spend a ticket; [spec/gateway.md §5](spec/gateway.md#5-origin-labels) has the table. For `ssh:<node>`, the receiving account's `authorized_keys` pins the sender's key to `<node>` with a forced command. A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node.
 
-Mail from a hosted bus carries `hosted:<bus>/<credential id>`, and `hosted:<bus>/<credential id>/<admission id>` when the host admitted the writing session, taking both ids from the hosted bus's outbox listing ([spec/hosted.md §2.3](spec/hosted.md#23-peers)). For mail from a session's own node, the transport checks that node against the hosted bus's node table and passes it as `--expected-from-node`. Such mail spends a ticket only where the owner ran `amail hosted allow-spends <bus>` ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)).
+Mail from a hosted bus carries `hosted:<bus>/<credential id>`, and `hosted:<bus>/<credential id>/<admission id>` when the host admitted the writing session, taking both ids from the hosted bus's outbox listing ([spec/hosted.md §2.3](spec/hosted.md#23-peers)). For mail from a session's own node, the transport checks that node against the hosted bus's node table, passes it as `--expected-from-node`, and passes the hosted bus as `--sending-bus <bus>`; receive records both with the origin. Such mail spends a ticket only where the owner ran `amail hosted allow-spends <bus>` and the transport passed both ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)). A label longer than 120 characters is refused.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 - `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
