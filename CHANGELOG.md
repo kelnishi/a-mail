@@ -20,6 +20,10 @@ All notable changes to **a-mail** are documented in this file.
 - **A request the claim holds gives back the spend code bound to it**, so a request from the wrong sender cannot use up the code the owner handed to another session.
 - **A session's own node on a hosted bus reaches any peer.** `docs/spec/gateway.md` §13.1 lets a transport that authenticated the serving bus carry mail from one of its per-session nodes to any peer, passing that node as the expected sender node after checking it against the serving bus's table; a bus without node tables files it on the transport's word. A cloud session sends from the node it is reached at, so replies to it no longer land in an inbox other sessions share. The `amail` command line needed no change: `receive --expected-from-node <the session's node>` files such mail. **Upgrade:** a hosted bus that refused a session's send to a bus without `node_tables` may send it; Izakaya's gateway can carry a cloud session's mail from its own node to every a-mail install.
 
+### Fixed
+
+- **`amail monitor --web` answered a refused POST without reading its body**, so on Windows the client could see a reset connection instead of the 403 or 415. The monitor reads the body, within its size limit, before it refuses.
+
 ## [0.18.1] - 2026-12-08
 
 ### Fixed
