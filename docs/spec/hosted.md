@@ -56,7 +56,7 @@ An owner who reads a hostile message needs to know which credential wrote it, to
 
 - The hosted bus records the admission's id with each message an admitted session sends, and its outbox `list` returns it as `admission_id` beside `credential_id`. Like the credential id, it never changes for that message. The transport then labels the message `hosted:<bus>/<credential id>/<admission id>`. Mail from a session that is not admitted carries no admission id.
 - A local bus lets such mail spend a ticket only where its owner enabled spends from that hosted bus, and only on an endorsement whose spender is the sending session's exact address, node included ([bus.md §9.4](bus.md#94-between-nodes)). The switch trusts the host's admission. The owner sets it, per hosted bus, off until set; a bus MUST NOT let a message or a session's tool turn it on.
-- A hosted bus that offers endorsements ([mcp.md §3](mcp.md#3-which-tools-a-server-offers)) MAY let an admitted session mint them. Minting is a separate permission the host sets per session, off until set.
+- A hosted bus that offers endorsements ([mcp.md §3](mcp.md#3-which-tools-a-server-offers)) MAY let an admitted session mint them. Minting is a separate permission the host sets per session, off until set. A session that is not admitted MUST NOT mint: an endorsement is the owner's yes given in the session that does the work, and the owner approved no such session.
 - Admission changes nothing else. A hosted bus offers no subagent runs (§1), runs nothing on a message's account, and a local subagent run refuses admitted mail as it refuses all hosted mail.
 
 ### 2.4 The local side's credential
