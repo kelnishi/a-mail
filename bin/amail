@@ -32,7 +32,7 @@ from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Seq
 # Absolute path of this script, for starting background workers (`_invoke-worker`).
 AMAIL_SCRIPT_PATH = os.path.abspath(__file__)
 
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 
 # The bus protocol (docs/spec/README.md, "Protocol versions"): the version of the message format and
 # state rules that buses exchange, separate from the package version. Every message a-mail writes
@@ -1561,6 +1561,112 @@ class _StateTableLock:
             pass
 
 
+# --- The sessions a bus has seen -----------------------------------------------------------------
+#
+# `amail agents` lists harness inboxes, so nothing outside a session can learn which session
+# addresses exist on a node. `whoami` records the address it detects, and `check`, `send` and
+# `reply` refresh it, so a gateway that carries mail for the node can announce them. The record is
+# local to the bus; a-mail sends it nowhere.
+
+SESSIONS_FILE = "sessions.json"
+SESSIONS_EXPIRY_DAYS = 30
+SESSIONS_CAP = 500
+# A refresh inside this many seconds of the last one does not rewrite the file.
+SESSIONS_REFRESH_SECONDS = 60
+
+
+def _sessions_path(home: Path) -> Path:
+    return home / "state" / SESSIONS_FILE
+
+
+def _sessions_stamp(when: datetime.datetime) -> str:
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sessions_parse(text: Any) -> Optional[datetime.datetime]:
+    try:
+        return datetime.datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _sessions_live(table: Dict[str, Any], now: datetime.datetime) -> Dict[str, Dict[str, Any]]:
+    """The table's entries that are well formed and seen within the expiry, newest SESSIONS_CAP of them."""
+    raw = table.get("sessions")
+    if not isinstance(raw, dict):
+        return {}
+    cutoff = now - datetime.timedelta(days=SESSIONS_EXPIRY_DAYS)
+    kept: List[Tuple[datetime.datetime, str, Dict[str, Any]]] = []
+    for address, entry in raw.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("agent"), str):
+            continue
+        last = _sessions_parse(entry.get("last_seen"))
+        if last is None or last < cutoff or _sessions_parse(entry.get("first_seen")) is None:
+            continue
+        kept.append((last, str(address), entry))
+    kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return {address: entry for _, address, entry in kept[:SESSIONS_CAP]}
+
+
+def record_session_seen(home: Path, address: Optional[str], now: Optional[datetime.datetime] = None) -> bool:
+    """Record or refresh a session address; True when the file was written.
+
+    This never raises: a bus the shell cannot write (a sandbox, or a read-only subagent) skips the
+    write, and a failure here must not fail the command that triggered it."""
+    try:
+        if not address or _read_only_session():
+            return False
+        agent, scope, node = parse_address(str(address), field="session address")
+        if node or agent.lower() == ADMIN_HARNESS:
+            return False
+        key = format_address(agent, scope)
+        when = now or datetime.datetime.now(datetime.timezone.utc)
+        path = _sessions_path(home)
+        current = (_load_state_json(path).get("sessions") or {}).get(key)
+        if isinstance(current, dict):
+            last = _sessions_parse(current.get("last_seen"))
+            if last is not None and 0 <= (when - last).total_seconds() < SESSIONS_REFRESH_SECONDS:
+                return False
+        with _StateTableLock(path):
+            table = _load_state_json(path)
+            sessions = _sessions_live(table, when)
+            previous = sessions.get(key)
+            sessions[key] = {
+                "agent": agent,
+                "scope": scope,
+                "first_seen": previous["first_seen"] if previous else _sessions_stamp(when),
+                "last_seen": _sessions_stamp(when),
+            }
+            sessions = _sessions_live({"sessions": sessions}, when)
+            atomic_write_text(path, json.dumps({"version": 1, "sessions": sessions}, indent=2) + "\n")
+        return True
+    except (OSError, AmailError):
+        return False
+
+
+def list_sessions(
+    home: Path, since_days: Optional[float] = None, now: Optional[datetime.datetime] = None
+) -> List[Dict[str, Any]]:
+    """The recorded sessions, most recent first; expired entries and those past the cap are left out."""
+    when = now or datetime.datetime.now(datetime.timezone.utc)
+    live = _sessions_live(_load_state_json(_sessions_path(home)), when)
+    cutoff = when - datetime.timedelta(days=since_days) if since_days is not None else None
+    rows: List[Dict[str, Any]] = []
+    for address, entry in live.items():
+        if cutoff is not None and (_sessions_parse(entry["last_seen"]) or cutoff) < cutoff:
+            continue
+        rows.append(
+            {
+                "address": address,
+                "agent": entry["agent"],
+                "scope": entry.get("scope") if isinstance(entry.get("scope"), str) else None,
+                "first_seen": entry["first_seen"],
+                "last_seen": entry["last_seen"],
+            }
+        )
+    return rows
+
+
 def load_origins(home: Path) -> Dict[str, Dict[str, Any]]:
     return _load_state_json(home / "state" / "origins.json")
 
@@ -2802,6 +2908,8 @@ def _send_core(home: Path, args: argparse.Namespace, *, as_admin: bool = False) 
     sender_raw = args.sender
     if not sender_raw:
         sender_raw = detect_session_identity(home).get("address")
+    if not as_admin and not getattr(args, "sender_explicit", bool(args.sender)):
+        record_session_seen(home, sender_raw)
     if not sender_raw:
         raise AmailError(
             "Could not auto-detect sender identity; pass --from (e.g. 'gemini.antigravity/my-repo') or set AMAIL_AGENT."
@@ -5117,6 +5225,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     agent_raw = args.agent
     if not agent_raw:
         agent_raw = detect_session_identity(home).get("address")
+        record_session_seen(home, agent_raw)
     if not agent_raw:
         raise AmailError(
             "Could not auto-detect session identity; pass an agent (e.g. 'amail check gemini.antigravity/my-repo') or set AMAIL_AGENT."
@@ -14095,7 +14204,7 @@ def detect_session_identity(
 
 
 def cmd_whoami(args: argparse.Namespace) -> int:
-    """Print this session's auto-detected <ui>.<harness>[/<scope>] identity."""
+    """Print this session's auto-detected <ui>.<harness>[/<scope>] identity, and record it in the session list."""
     home = get_amail_home(args.home)
     info = detect_session_identity(
         home,
@@ -14103,6 +14212,7 @@ def cmd_whoami(args: argparse.Namespace) -> int:
         ui=getattr(args, "ui", None),
         cwd=args.cwd,
     )
+    record_session_seen(home, info.get("address"))
     if args.json:
         print(json.dumps(dict(info, protocol=BUS_PROTOCOL, protocols=list(SUPPORTED_BUS_PROTOCOLS)), indent=2))
         return 0
@@ -14112,6 +14222,25 @@ def cmd_whoami(args: argparse.Namespace) -> int:
             "set AMAIL_AGENT, or run 'amail agents' to see registered agents."
         )
     print(info["address"])
+    return 0
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    """List the session addresses this bus has seen, most recent first."""
+    home = get_amail_home(args.home)
+    since = args.since
+    if since is not None and since < 0:
+        raise AmailUsageError("--since takes a number of days, zero or more.")
+    rows = list_sessions(home, since_days=since)
+    if args.json:
+        print(json.dumps({"sessions": rows}, indent=2))
+        return 0
+    if not rows:
+        print("No sessions recorded.")
+        return 0
+    width = max(len(row["address"]) for row in rows)
+    for row in rows:
+        print(f"{row['address']:<{width}}  first seen {row['first_seen']}  last seen {row['last_seen']}")
     return 0
 
 
@@ -16550,7 +16679,10 @@ def build_parser() -> argparse.ArgumentParser:
     # whoami
     p_whoami = subparsers.add_parser(
         "whoami",
-        help="Auto-detect this session's <ui>.<harness>[/<scope>] identity (for CLI parity with MCP amail_whoami).",
+        help=(
+            "Auto-detect this session's <ui>.<harness>[/<scope>] identity (for CLI parity with MCP amail_whoami) "
+            "and record it in this bus's session list (see `amail sessions`)."
+        ),
     )
     p_whoami.add_argument(
         "--provider",
@@ -16571,6 +16703,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_whoami.add_argument("--json", action="store_true", help="Output JSON with detection sources.")
     p_whoami.set_defaults(func=cmd_whoami)
+
+    # sessions
+    p_sessions = subparsers.add_parser(
+        "sessions",
+        help=(
+            "List the session addresses this bus has seen (recorded by whoami, refreshed by check, send and "
+            "reply), most recent first. The record stays in this bus; a-mail sends it nowhere."
+        ),
+    )
+    p_sessions.add_argument(
+        "--since",
+        type=float,
+        default=None,
+        metavar="DAYS",
+        help="Only sessions seen in the last DAYS days. Entries unseen for 30 days expire, and the list holds 500.",
+    )
+    p_sessions.add_argument("--json", action="store_true", help="Output JSON.")
+    p_sessions.set_defaults(func=cmd_sessions)
 
     # mcp
     p_mcp = subparsers.add_parser(

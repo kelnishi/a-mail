@@ -128,7 +128,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
             "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo'), local "
-            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols')."
+            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols'). "
+            "Also records the address in this bus's session list (amail_sessions), which stays local to the bus."
         ),
         "inputSchema": {
             "type": "object",
@@ -993,6 +994,25 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "amail_sessions",
+        "description": (
+            "List the session addresses this bus has seen, most recent first: agent, scope, first_seen and "
+            "last_seen. amail_whoami records an address and amail_check, amail_send and amail_reply refresh it. "
+            "Entries unseen for 30 days expire and the list holds 500. The record is local to the bus; a-mail "
+            "sends it nowhere."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Only sessions seen in the last this many days.",
+                },
+            },
+        },
+    },
+    {
         "name": "amail_relays",
         "description": (
             "List the relays a-mail knows (built-in and the user's), whether each is on, its nodes, and "
@@ -1114,8 +1134,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 # when to ask before a call). They describe the tool, not a security boundary.
 TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "amail_whoami": {
+        # Detecting the identity also records the address in the bus's session list (amail_sessions).
         "title": "Who am I",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": True,
         "openWorldHint": False,
@@ -1191,6 +1212,13 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_sessions": {
+        "title": "List sessions",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
         "openWorldHint": False,
     },
     "amail_agents": {
@@ -1333,9 +1361,17 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
         provider=_str_or_none(arguments.get("provider")),
         ui=_str_or_none(arguments.get("ui")),
     )
+    core.record_session_seen(home, who.get("address"))
     # The server's own version: a long-running server can be older than the installed CLI. The bus
     # protocol is what a session (or a hosted bus's peer) checks before it relies on the message format.
     return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL, protocols=list(core.SUPPORTED_BUS_PROTOCOLS))
+
+
+def amail_sessions(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
+    since = arguments.get("since")
+    if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float)) or since < 0):
+        raise core.AmailError(f"Invalid number of days for 'since': {since!r}.")
+    return {"sessions": core.list_sessions(home, since_days=since)}
 
 
 def amail_agents(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
@@ -1484,6 +1520,8 @@ def amail_check(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
     agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
     harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
     display_addr = core.format_address(agent, scope)
+    if not arguments.get("agent"):
+        core.record_session_seen(home, display_addr)
     limit = max(1, int(arguments.get("limit") or 5))
     headers_only = bool(arguments.get("headers_only", False))
     files = core.iter_state_files(home, state="inbox", agent=harness)
@@ -1952,6 +1990,7 @@ def amail_reply(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
         coda=False,
         no_coda=bool(arguments.get("no_coda", False)),
         strict_recipient=True,
+        sender_explicit=bool(arguments.get("from")),
         attach=_attachment_paths(core, arguments.get("attachments"), cwd_arg),
     )
     reply_res = core._send_core(home, send_ns)
@@ -2100,6 +2139,7 @@ def amail_report(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
 TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_whoami": amail_whoami,
     "amail_agents": amail_agents,
+    "amail_sessions": amail_sessions,
     "amail_list": amail_list,
     "amail_check": amail_check,
     "amail_read": amail_read,

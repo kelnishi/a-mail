@@ -2,6 +2,16 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.19.1] - 2026-12-10
+
+### Added
+
+- **`amail sessions [--since <days>] [--json]` lists the session addresses a bus has seen**, most recent first, and MCP `amail_sessions` returns the same list (read-only, `since` in days). `amail agents` lists harness inboxes (`claude`, `codex`), so nothing outside a session could learn which session addresses (`cli.claude/my-repo`) a node has; a gateway that carries mail for the node can now read the list and announce them. `amail whoami` and MCP `amail_whoami` record the address they detect (agent, scope, first seen, last seen), and `check`, `send` and `reply` (CLI and MCP) refresh the last-seen time of the address a-mail derives for the session. An address a caller states (`--from`, `check <agent>`) is not recorded. Entries unseen for 30 days expire, the list holds 500 (the oldest dropped), and a refresh within 60 seconds of the last write does not rewrite the file. The record is `state/sessions.json`, local to the bus: a-mail sends it nowhere. A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and `whoami` and the command that triggered it still succeed (`docs/spec/mcp.md` `amail_sessions`, `docs/spec/local-bus.md`).
+
+### Changed
+
+- **MCP `amail_whoami` is annotated `readOnlyHint: false`**, because it may record the address. A client that asks before each non-read-only call can ask before `amail_whoami`. **Upgrade:** a client that auto-approved `amail_whoami` on its read-only hint approves it only if its settings list the tool.
+
 ## [0.19.0] - 2026-12-10
 
 ### Added

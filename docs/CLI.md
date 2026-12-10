@@ -40,7 +40,18 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ~/.a-mail/bin/amail move api-schema archive --status completed
 ~/.a-mail/bin/amail agents
 ~/.a-mail/bin/amail agents add gemini-cli
+~/.a-mail/bin/amail sessions --since 7 --json   # the session addresses this bus has seen
 ```
+
+## Sessions
+
+`amail agents` lists harness inboxes (`claude`, `codex`), which does not tell anything outside a session which session addresses (`cli.claude/my-repo`) exist on this machine. `amail sessions` lists them, so a gateway that carries mail for the node can announce them and a session elsewhere can address a coding session without its owner typing the address.
+
+- `amail whoami` records the address it detects, with when it was first and last seen. `check`, `send` and `reply` refresh the last-seen time (MCP `amail_whoami`, `amail_check`, `amail_send` and `amail_reply` do the same). An address typed on the command line (`--from`, `check <agent>`) is not recorded; only the one a-mail derives for the session is.
+- `amail sessions [--since <days>] [--json]` lists them, most recent first; MCP `amail_sessions` returns the same list and writes nothing.
+- An entry unseen for 30 days expires, and the list keeps 500 entries, the oldest dropped. Both apply when the list is written and when it is read.
+- The record lives in `~/.a-mail/state/sessions.json` and stays on this machine: a-mail sends it nowhere, and only a gateway the owner set up to read it can pass it on.
+- A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and the command that triggered it succeeds.
 
 ## Attachments
 

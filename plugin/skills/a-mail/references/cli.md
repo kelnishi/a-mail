@@ -8,7 +8,7 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 
 | Command | Purpose |
 | :--- | :--- |
-| `~/.a-mail/bin/amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` | Auto-detect this session's `<ui>.<harness>[/<scope>]` identity (e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`) |
+| `~/.a-mail/bin/amail whoami [--provider <harness>] [--ui <ui>] [--cwd <dir>] [--json]` | Auto-detect this session's `<ui>.<harness>[/<scope>]` identity (e.g., `gemini.antigravity/my-repo`, `desktop.claude/my-repo`, `t3.claude/my-repo`) and record it in the bus's session list (`amail sessions`) |
 | `~/.a-mail/bin/amail check [agent]` | List + read unread inbox messages in one command (auto-detects `<self>` via `whoami` if omitted; `--limit 5`, `--headers-only`, `--json`) |
 | `~/.a-mail/bin/amail reply <id\|thread_name> [--from <self>] [--rsvp yes\|optional\|no] --body "..."` | Reply (auto-detecting `--from` and inheriting thread/to/subject) + archive original in one command (`--keep-open`); when another session archived the original first, before or during the reply, the reply goes anyway and `already_archived` says who (`archived_by`), when and with which status |
 | `~/.a-mail/bin/amail close <id\|thread_name> [--status completed\|rejected] [--note "..."]` | Close an active message/thread without replying (archives it with `archived_by: <self>` and triggers any local sender's `amail wait`; closing a request this session claimed refreshes its endorsement's heartbeat, as a reply does) |
@@ -53,6 +53,7 @@ Part of the a-mail skill. `SKILL.md`, one folder up, holds the guardrails and wo
 | `~/.a-mail/bin/amail monitor send\|edit\|delete\|archive\|poke\|tickets\|extend\|revoke ...` | The owner's actions as the bus administrator, `admin`, each journaled first. The owner runs them, never an agent (refused in a read-only subagent). Every other command and MCP tool refuses `admin` as a sender or session address; mail from `admin` waits for approval like any request and never spends a ticket (CLI only) |
 | `~/.a-mail/bin/amail node [set <name>]` | Show or set this machine's node name for `@node` federation |
 | `~/.a-mail/bin/amail hosted [allow-spends\|deny-spends <bus>] [--mint-pin <pin>] [--json]` | Which hosted buses' admitted sessions may spend tickets whose spender matches them (none by default). The owner's switch: it trusts the host's admission of each session, so the owner runs it, never an agent; `allow-spends` takes the mint PIN where one is set (CLI only; refused in a read-only subagent; docs/ENDORSEMENTS.md#hosted-sessions) |
+| `~/.a-mail/bin/amail sessions [--since <days>] [--json]` | List the session addresses this bus has seen, most recent first (MCP `amail_sessions`). `whoami` records the address; `check`, `send` and `reply` refresh when it was last seen. Entries expire after 30 days, the list holds 500, and it stays on this machine |
 | `~/.a-mail/bin/amail agents` | List registered agents and unread counts |
 | `~/.a-mail/bin/amail agents add <name>` | Register a new agent and create its inbox |
 | `~/.a-mail/bin/amail aliases [set <alias> <target> \| rm <alias>]` | List or customize model/harness recipient aliases (e.g., `Opus` → `claude` + `requested_model: Opus`) |

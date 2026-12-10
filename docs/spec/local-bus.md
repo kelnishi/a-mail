@@ -38,6 +38,7 @@ A message's state is the folder it is in. A message is a file whose name ends in
 | `staging/<from node>/<id>/` | Attachment staging; `open.json` there holds the message's digest, its declared files and its reservation. `staging.json.lock` serializes reservations |
 | `invocations/` | Subagent runs |
 | `waits/`, `pokes/` | Running waits and the administrator's answers to them |
+| `sessions.json` | The session addresses the bus has seen ([mcp.md](mcp.md#amail_sessions)): `{"version": 1, "sessions": {<address>: {agent, scope, first_seen, last_seen}}}`, with UTC timestamps. `whoami` adds an address, and `check`, `send` and `reply` refresh `last_seen`, but not within 60 seconds of the last write. An entry unseen for 30 days expires, at most 500 are kept (the oldest dropped), and the lock file is `sessions.json.lock`. A process that cannot write `state/` skips the write |
 | `install.json` | The `python` and `cli` a transport starts ([RECEIVE-CONTRACT.md](../RECEIVE-CONTRACT.md#finding-the-program-to-start)) |
 | `journal-errors.log` | Journal writes that failed |
 
