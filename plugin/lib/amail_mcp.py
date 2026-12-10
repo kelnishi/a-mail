@@ -997,7 +997,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "name": "amail_sessions",
         "description": (
             "List the session addresses this bus has seen, most recent first: agent, scope, first_seen and "
-            "last_seen. amail_whoami records an address and amail_check, amail_send and amail_reply refresh it. "
+            "last_seen. amail_whoami, amail_check, amail_send and amail_reply record or refresh the caller's own address; the list holds what sessions reported about themselves and grants nothing. "
             "Entries unseen for 30 days expire and the list holds 500. The record is local to the bus; a-mail "
             "sends it nowhere."
         ),
@@ -1007,7 +1007,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "since": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Only sessions seen in the last this many days.",
+                    "description": "Only sessions seen in the last this many days: a finite number, zero or more. Zero means this second.",
                 },
             },
         },
@@ -1369,8 +1369,8 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
 
 def amail_sessions(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
     since = arguments.get("since")
-    if since is not None and (isinstance(since, bool) or not isinstance(since, (int, float)) or since < 0):
-        raise core.AmailError(f"Invalid number of days for 'since': {since!r}.")
+    if since is not None and not core.sessions_since_valid(since):
+        raise core.AmailError(f"Invalid number of days for 'since': {since!r}; give a finite number, zero or more.")
     return {"sessions": core.list_sessions(home, since_days=since)}
 
 

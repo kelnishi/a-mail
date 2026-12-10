@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -143,6 +145,23 @@ class TestSessions(unittest.TestCase):
         self.assertEqual([r["address"] for r in self.listed("--since", "0.01")], ["cli.claude/new"])
         self.assertEqual(self.run_amail("sessions", "--since", "-1", ok=False).returncode, 2)
 
+    def test_since_must_be_finite_and_a_window_past_the_expiry_cuts_nothing(self) -> None:
+        self.seed({"cli.claude/old": self.entry("cli.claude/old", datetime.timedelta(days=29))})
+        for bad in ("nan", "inf", "-inf"):
+            proc = self.run_amail("sessions", f"--since={bad}", ok=False)
+            self.assertEqual(proc.returncode, 2, bad)
+            self.assertIn("finite", proc.stderr)
+        self.assertEqual([r["address"] for r in self.listed("--since", "1000000")], ["cli.claude/old"])
+        self.assertEqual([r["address"] for r in self.listed("--since", "30")], ["cli.claude/old"])
+
+    def test_since_zero_lists_the_sessions_seen_this_second(self) -> None:
+        core = _load_core()
+        when = datetime.datetime(2026, 12, 10, 12, 0, 0, 900000, tzinfo=datetime.timezone.utc)
+        self.assertTrue(core.record_session_seen(self.home, ADDRESS, now=when))
+        self.assertEqual([r["address"] for r in core.list_sessions(self.home, since_days=0, now=when)], [ADDRESS])
+        later = when + datetime.timedelta(seconds=1)
+        self.assertEqual(core.list_sessions(self.home, since_days=0, now=later), [])
+
     def test_entries_unseen_for_thirty_days_expire_on_read_and_on_write(self) -> None:
         self.seed(
             {
@@ -199,9 +218,76 @@ class TestSessions(unittest.TestCase):
         self.assertEqual(self.listed(), [])
         self.assertEqual(self.run_amail("check", "--json").returncode, 0)
 
+    def test_a_refused_lock_on_windows_with_no_lock_file_skips_the_write_at_once(self) -> None:
+        # Simulates a read-only state/ on Windows on any OS: the create is refused with EACCES and
+        # no lock file exists to blame. The lock retries once, then raises, and the write is skipped.
+        core = _load_core()
+        real_open, real_stat = os.open, Path.stat
+        calls = {"open": 0}
+
+        def fake_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+            if str(path).endswith("sessions.json.lock"):
+                calls["open"] += 1
+                if calls["open"] > 50:
+                    raise RuntimeError("the lock kept retrying")
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def fake_stat(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path.name == "sessions.json.lock":
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        started = time.monotonic()
+        with mock.patch.object(core.os, "name", "nt"), mock.patch.object(core.os, "open", fake_open), mock.patch.object(
+            core.Path, "stat", fake_stat
+        ):
+            self.assertFalse(core.record_session_seen(self.home, ADDRESS))
+            with self.assertRaises(PermissionError):
+                with core._StateTableLock(self.table):
+                    pass
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(calls["open"], 4)
+        self.assertFalse(self.table.exists())
+
+    def test_a_lock_file_that_keeps_vanishing_still_reaches_the_deadline(self) -> None:
+        core = _load_core()
+        real_open, real_stat = os.open, Path.stat
+        calls = {"open": 0}
+
+        def fake_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+            if str(path).endswith("sessions.json.lock"):
+                calls["open"] += 1
+                if calls["open"] > 1000:
+                    raise RuntimeError("the lock spun without sleeping")
+                raise FileExistsError(17, "File exists", str(path))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def fake_stat(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path.name == "sessions.json.lock":
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(core, "STATE_LOCK_WAIT_SECONDS", 0.2), mock.patch.object(
+            core.os, "open", fake_open
+        ), mock.patch.object(core.Path, "stat", fake_stat):
+            with self.assertRaises(core.AmailTemporaryError):
+                with core._StateTableLock(self.table):
+                    pass
+        self.assertLess(calls["open"], 100)
+
+    def test_whoami_on_a_home_never_initialized_creates_nothing(self) -> None:
+        bare = Path(self._tmp.name) / "bare"
+        bare.mkdir()
+        env = dict(self.env, AMAIL_HOME=str(bare))
+        self.assertEqual(self.run_amail("whoami", env=env).stdout.strip(), ADDRESS)
+        self.assertFalse((bare / "state").exists())
+
     def test_admin_and_node_qualified_addresses_are_never_recorded(self) -> None:
         core = _load_core()
         self.assertFalse(core.record_session_seen(self.home, "admin"))
+        self.assertFalse(core.record_session_seen(self.home, "admin.claude/x"))
+        self.assertFalse(core.record_session_seen(self.home, "cli.admin/x"))
         self.assertFalse(core.record_session_seen(self.home, "cli.claude/demo@other"))
         self.assertFalse(core.record_session_seen(self.home, None))
         self.assertFalse(self.table.exists())

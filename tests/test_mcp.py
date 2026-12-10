@@ -173,8 +173,12 @@ class TestAmailMCP(unittest.TestCase):
             json.loads(table.read_text(encoding="utf-8"))["sessions"][who["address"]]["last_seen"], recent
         )
 
-        bad = self.rpc("tools/call", {"name": "amail_sessions", "arguments": {"since": -1}})
-        self.assertTrue(bad["result"].get("isError"))
+        for since in (-1, float("nan"), float("inf")):
+            bad = self.rpc("tools/call", {"name": "amail_sessions", "arguments": {"since": since}})
+            self.assertTrue(bad["result"].get("isError"), since)
+        self.assertEqual(
+            [r["address"] for r in self.call_tool("amail_sessions", {"since": 1000000})["sessions"]], [who["address"]]
+        )
         listed = {t["name"]: t for t in self.rpc("tools/list")["result"]["tools"]}
         self.assertTrue(listed["amail_sessions"]["annotations"]["readOnlyHint"])
         self.assertFalse(listed["amail_whoami"]["annotations"]["readOnlyHint"])

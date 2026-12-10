@@ -133,16 +133,16 @@ No parameters. Result: `self`, an object with `amail_whoami`'s identity fields (
 
 | Parameter | Type | Meaning |
 | :--- | :--- | :--- |
-| `since` | number | Only sessions last seen within this many days. Zero or more |
+| `since` | number | Only sessions last seen within this many days: a finite number, zero or more. `0` means this second, and 30 or more cuts nothing the expiry has not |
 
 Lists the session addresses the bus has seen, most recent first, and changes nothing. The list exists because `amail_agents` names harness inboxes, so nothing outside a session can otherwise learn which session addresses a node has. A gateway that carries mail for the node MAY read it to announce those addresses to its peers.
 
 Result: `sessions`, an array of objects with `address`, `agent` (`<ui>.<harness>`), `scope` (a string, or `null` for an address without one), `first_seen` and `last_seen` (ISO 8601 UTC date-times, `YYYY-MM-DDTHH:MM:SSZ`). An empty list is an empty array.
 
-- **Recording.** `amail_whoami` records the address it returns. `amail_check` (with no `agent`), `amail_send` and `amail_reply` (with no `from`) refresh the address the server derives as `<self>`. An address a caller states, an address with a node, and `admin` are never recorded.
-- **Expiry and size.** An entry not seen for 30 days expires, and the list holds at most 500 entries, the oldest dropped. Both apply when the list is written and when it is read, so a bus that cannot write still reports a list without expired entries.
+- **Recording.** `amail_whoami` records or refreshes the address it returns, including one it resolves from the caller's `provider`, `ui` and `cwd` hints, because that is how a client the server cannot identify registers. `amail_check` (with no `agent`), `amail_send` and `amail_reply` (with no `from`) record or refresh the address the server derives as `<self>`. An address stated as `from` or `agent`, an address with a node, and an address whose harness or UI part is `admin` are never recorded.
+- **Expiry and size.** An entry not seen for 30 days expires, and the list holds at most 500 entries, the oldest dropped, so a caller that records enough names can fill it. Both apply when the list is written and when it is read, so a bus that cannot write still reports a list without expired entries.
 - **Local to the bus.** The record is kept in the bus and sent nowhere. A server that cannot write it skips the write and fails neither the tool that triggered it nor `amail_sessions`.
-- **Not an access list.** An entry says a session ran, not that it may send or receive; no rule in [bus.md](bus.md) consults the list.
+- **Not an access list.** The list holds what sessions reported about themselves. It grants nothing and is not evidence of identity: an entry says that a caller reported the address, not that a session at that address ran or may send or receive. No rule in [bus.md](bus.md) consults the list.
 
 ### Reading mail
 

@@ -47,11 +47,13 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 
 `amail agents` lists harness inboxes (`claude`, `codex`), which does not tell anything outside a session which session addresses (`cli.claude/my-repo`) exist on this machine. `amail sessions` lists them, so a gateway that carries mail for the node can announce them and a session elsewhere can address a coding session without its owner typing the address.
 
-- `amail whoami` records the address it detects, with when it was first and last seen. `check`, `send` and `reply` refresh the last-seen time (MCP `amail_whoami`, `amail_check`, `amail_send` and `amail_reply` do the same). An address typed on the command line (`--from`, `check <agent>`) is not recorded; only the one a-mail derives for the session is.
+- `whoami`, `check`, `send` and `reply` record or refresh the session's own address, with when it was first and last seen (MCP `amail_whoami`, `amail_check`, `amail_send` and `amail_reply` do the same). `whoami` records what it resolves from its `--provider`, `--ui` and `--cwd` hints too, because that is how a client a-mail cannot identify registers. An address given with `--from` or `check <agent>` is not recorded, and neither is an `admin` or node-qualified address.
+- The list holds what sessions reported about themselves. It grants nothing and is not evidence of identity: a process that can write the bus can add any name.
 - `amail sessions [--since <days>] [--json]` lists them, most recent first; MCP `amail_sessions` returns the same list and writes nothing.
-- An entry unseen for 30 days expires, and the list keeps 500 entries, the oldest dropped. Both apply when the list is written and when it is read.
+- An entry unseen for 30 days expires, and the list keeps 500 entries, the oldest dropped, so a caller that records enough names can push the others out. Both limits apply when the list is written and when it is read.
+- `--since` takes a finite number of days, zero or more; `0` lists the sessions seen this second.
 - The record lives in `~/.a-mail/state/sessions.json` and stays on this machine: a-mail sends it nowhere, and only a gateway the owner set up to read it can pass it on.
-- A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and the command that triggered it succeeds.
+- A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and the command that triggered it succeeds. A home without `state/` (one `amail init` never set up) gets no record either.
 
 ## Attachments
 

@@ -16,6 +16,7 @@ import errno
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -1531,6 +1532,9 @@ class _StateTableLock:
     def __enter__(self) -> "_StateTableLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.time() + STATE_LOCK_WAIT_SECONDS
+        # A pass that finds the lock file gone or clears a stale one retries at once, but only once
+        # in a row; every other pass goes through the deadline and the sleep, so no path spins.
+        retried = False
         while True:
             try:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -1542,14 +1546,34 @@ class _StateTableLock:
                 if isinstance(exc, PermissionError) and os.name != "nt":
                     raise
                 try:
-                    if time.time() - self.path.stat().st_mtime > STATE_LOCK_STALE_SECONDS:
-                        self.path.unlink()
-                        continue
+                    mtime: Optional[float] = self.path.stat().st_mtime
                 except FileNotFoundError:
-                    continue
+                    mtime = None
                 except PermissionError:
                     if os.name != "nt":
                         raise
+                    mtime = time.time()
+                if mtime is None:
+                    # The holder released the lock between the create and the stat. A create
+                    # refused twice in a row with no lock file to blame means the directory
+                    # itself is not writable (a sandbox), which the caller handles.
+                    if not retried:
+                        retried = True
+                        continue
+                    if isinstance(exc, PermissionError):
+                        raise exc
+                elif time.time() - mtime > STATE_LOCK_STALE_SECONDS:
+                    try:
+                        self.path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except PermissionError:
+                        if os.name != "nt":
+                            raise
+                    if not retried:
+                        retried = True
+                        continue
+                retried = False
                 if time.time() > deadline:
                     raise AmailTemporaryError(f"Timed out waiting for {self.path}; retry in a moment.")
                 time.sleep(0.02)
@@ -1564,9 +1588,10 @@ class _StateTableLock:
 # --- The sessions a bus has seen -----------------------------------------------------------------
 #
 # `amail agents` lists harness inboxes, so nothing outside a session can learn which session
-# addresses exist on a node. `whoami` records the address it detects, and `check`, `send` and
-# `reply` refresh it, so a gateway that carries mail for the node can announce them. The record is
-# local to the bus; a-mail sends it nowhere.
+# addresses exist on a node. `whoami`, `check`, `send` and `reply` record or refresh the address
+# a session resolves for itself, so a gateway that carries mail for the node can announce them.
+# The record is local to the bus; a-mail sends it nowhere. It holds what sessions reported about
+# themselves and grants nothing.
 
 SESSIONS_FILE = "sessions.json"
 SESSIONS_EXPIRY_DAYS = 30
@@ -1614,14 +1639,17 @@ def record_session_seen(home: Path, address: Optional[str], now: Optional[dateti
     This never raises: a bus the shell cannot write (a sandbox, or a read-only subagent) skips the
     write, and a failure here must not fail the command that triggered it."""
     try:
-        if not address or _read_only_session():
+        if not address or _read_only_session() or is_admin_address(address):
             return False
         agent, scope, node = parse_address(str(address), field="session address")
-        if node or agent.lower() == ADMIN_HARNESS:
+        if node:
             return False
         key = format_address(agent, scope)
         when = now or datetime.datetime.now(datetime.timezone.utc)
         path = _sessions_path(home)
+        if not path.parent.is_dir():
+            # A home `amail init` never set up: recording must not create the bus.
+            return False
         current = (_load_state_json(path).get("sessions") or {}).get(key)
         if isinstance(current, dict):
             last = _sessions_parse(current.get("last_seen"))
@@ -1644,13 +1672,29 @@ def record_session_seen(home: Path, address: Optional[str], now: Optional[dateti
         return False
 
 
+def sessions_since_valid(value: Any) -> bool:
+    """True for a number of days `sessions --since` and `amail_sessions` accept: finite, zero or more."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
 def list_sessions(
     home: Path, since_days: Optional[float] = None, now: Optional[datetime.datetime] = None
 ) -> List[Dict[str, Any]]:
-    """The recorded sessions, most recent first; expired entries and those past the cap are left out."""
+    """The recorded sessions, most recent first; expired entries and those past the cap are left out.
+
+    since_days is checked by sessions_since_valid first. A window as long as the expiry or longer
+    cuts nothing the expiry has not, and the cutoff is taken at whole seconds, as the stamps are, so
+    zero days means this second."""
     when = now or datetime.datetime.now(datetime.timezone.utc)
     live = _sessions_live(_load_state_json(_sessions_path(home)), when)
-    cutoff = when - datetime.timedelta(days=since_days) if since_days is not None else None
+    cutoff = None
+    if since_days is not None and since_days < SESSIONS_EXPIRY_DAYS:
+        cutoff = when.replace(microsecond=0) - datetime.timedelta(days=since_days)
     rows: List[Dict[str, Any]] = []
     for address, entry in live.items():
         if cutoff is not None and (_sessions_parse(entry["last_seen"]) or cutoff) < cutoff:
@@ -14229,8 +14273,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     """List the session addresses this bus has seen, most recent first."""
     home = get_amail_home(args.home)
     since = args.since
-    if since is not None and since < 0:
-        raise AmailUsageError("--since takes a number of days, zero or more.")
+    if since is not None and not sessions_since_valid(since):
+        raise AmailUsageError(f"--since takes a finite number of days, zero or more (got {since!r}).")
     rows = list_sessions(home, since_days=since)
     if args.json:
         print(json.dumps({"sessions": rows}, indent=2))
@@ -16708,7 +16752,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sessions = subparsers.add_parser(
         "sessions",
         help=(
-            "List the session addresses this bus has seen (recorded by whoami, refreshed by check, send and "
+            "List the session addresses this bus has seen (recorded or refreshed by whoami, check, send and "
             "reply), most recent first. The record stays in this bus; a-mail sends it nowhere."
         ),
     )
@@ -16717,7 +16761,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="DAYS",
-        help="Only sessions seen in the last DAYS days. Entries unseen for 30 days expire, and the list holds 500.",
+        help=(
+            "Only sessions seen in the last DAYS days (finite, zero or more; 0 is this second). Entries unseen "
+            "for 30 days expire, and the list holds 500."
+        ),
     )
     p_sessions.add_argument("--json", action="store_true", help="Output JSON.")
     p_sessions.set_defaults(func=cmd_sessions)
