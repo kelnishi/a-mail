@@ -7,7 +7,7 @@ This document is the `amail` command line's binding of the gateway protocol. The
 ## Invocation
 
 ```text
-amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expected-node <node> | --any-node] [--expected-from-node <node>] [--allow-unregistered] [--json]
+amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expected-node <node> | --any-node] [--expected-from-node <node>] [--sending-bus <bus>] [--allow-unregistered] [--json]
 ```
 
 - `--file -` reads the message from stdin (recommended for gateways). Whether `--file -` or a file path is passed, `from` is always validated and the inbox filename is always derived from validated frontmatter (never taken from the caller's path).
@@ -18,7 +18,9 @@ amail [--home <dir>] receive --file <path|-> (--via <label> | --local) [--expect
 
 ### Origin labels and what they prove
 
-A label is recorded as the message's origin and shown to the session that reads it. Only `gateway:<node>` and `ssh:<node>` say that the transport authenticated the sending node, and only mail with one of them can spend a ticket; [spec/gateway.md §5](spec/gateway.md#5-origin-labels) has the table. For `ssh:<node>`, the receiving account's `authorized_keys` pins the sender's key to `<node>` with a forced command. A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node.
+A label is recorded as the message's origin and shown to the session that reads it. Only `gateway:<node>` and `ssh:<node>` say that the transport authenticated the sending node, and mail with one of them can spend a ticket; [spec/gateway.md §5](spec/gateway.md#5-origin-labels) has the table. For `ssh:<node>`, the receiving account's `authorized_keys` pins the sender's key to `<node>` with a forced command. A transport passes `--expected-from-node <node>` with either authenticated label, naming the same node.
+
+Mail from a hosted bus carries `hosted:<bus>/<credential id>`, and `hosted:<bus>/<credential id>/<admission id>` when the host admitted the writing session, taking both ids from the hosted bus's outbox listing ([spec/hosted.md §2.3](spec/hosted.md#23-peers)). For mail from a session's own node, the transport checks that node against the hosted bus's node table, passes it as `--expected-from-node`, and passes the hosted bus as `--sending-bus <bus>`; receive records both with the origin. Such mail spends a ticket only where the owner ran `amail hosted allow-spends <bus>` and the transport passed both ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)). A label longer than 120 characters is refused.
 - `--home` (before the verb) or `$AMAIL_HOME` selects the bus (default `~/.a-mail`).
 - `amail post` files relay messages through the same delivery path, with the relay rules in place of the node guard ([RELAYS.md](RELAYS.md)).
 
@@ -161,10 +163,10 @@ A transport gives up on a message after an hour with no progress: the peer unrea
 ### `amail stage`
 
 ```text
-amail stage <open|have|put|drop> --id <message id> --via <label> --expected-from-node <node> [--json]
+amail stage <open|have|put|drop> --id <message id> --via <label> --expected-from-node <node> [--sending-bus <bus>] [--json]
 ```
 
-Every subcommand takes the origin and sender node that `receive` will get, so a transport stages only for mail from the peer it authenticated. Staging lives under `state/staging/<from node>/<id>/`. Output is always JSON on stdout.
+Every subcommand takes the origin and sender node that `receive` will get, so a transport stages only for mail from the peer it authenticated. Staging lives under `state/staging/<from node>/<id>/`. For mail from one of a peer's per-session nodes, `--sending-bus` names the peer, and `open` counts the carry against that bus's staging cap; a `hosted:<bus>` label counts against `<bus>` without it. Output is always JSON on stdout.
 
 | Subcommand | stdin | Does |
 | :--- | :--- | :--- |
@@ -213,7 +215,7 @@ Each node bounds what it accepts, in `config.json`:
 | :--- | :--- | :--- |
 | `attachments.max_bytes` | 1 GiB | Total size of one message's attachments |
 | `attachments.max_files` | 10,000 | Files in one message, counting each manifest line |
-| `attachments.staging_max_bytes_per_node` | 4 GiB | Staging reserved for messages from one sending node at once |
+| `attachments.staging_max_bytes_per_node` | 4 GiB | Staging reserved for messages from one sender at once: the `--sending-bus`, a `hosted:<bus>` label's bus, or else the sending node |
 | `attachments.staging_max_bytes` | 16 GiB | Staging reserved on this node in all |
 | `attachments.staging_hours` | 24 | Staging for a message that never arrived is removed after this long (`amail cleanup`) |
 

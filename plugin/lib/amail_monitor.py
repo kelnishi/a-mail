@@ -1372,6 +1372,9 @@ class _Handler(BaseHTTPRequestHandler):
         if length < 0 or length > POST_MAX_BYTES:
             self._refuse(413, "Too large.")
             return
+        # Read the body before any refusal: Windows resets a connection closed with unread data, and the
+        # client then sees the reset instead of the refusal.
+        raw = self.rfile.read(length)
         if not str(self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded"):
             self._refuse(415, "Send a form.")
             return
@@ -1379,7 +1382,7 @@ class _Handler(BaseHTTPRequestHandler):
         if origin is not None and origin != self.server.origin:
             self._refuse(403, "Forbidden.")
             return
-        params = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=True)
+        params = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
         if not self._authorized(params):
             self._refuse(403, "Forbidden: open the URL `amail monitor --web` printed.")
             return

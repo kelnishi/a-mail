@@ -150,6 +150,71 @@ class TestAmailMCP(unittest.TestCase):
         head = Path(sent["path"]).read_text(encoding="utf-8").split("---\n", 2)[1].splitlines()
         self.assertEqual(head[0], "protocol: 1")
 
+    def test_mcp_sessions_lists_what_whoami_recorded_and_a_stated_agent_or_sender_is_not(self) -> None:
+        self.assertEqual(self.call_tool("amail_sessions", {})["sessions"], [])
+        who = self.call_tool("amail_whoami", {"provider": "claude", "ui": "cli", "cwd": self.home.parent.as_posix()})
+        rows = self.call_tool("amail_sessions", {})["sessions"]
+        self.assertEqual([r["address"] for r in rows], [who["address"]])
+        self.assertEqual(rows[0]["first_seen"], rows[0]["last_seen"])
+        self.assertEqual(self.call_tool("amail_sessions", {"since": 1})["sessions"], rows)
+
+        table = self.home / "state" / "sessions.json"
+        entries = json.loads(table.read_text(encoding="utf-8"))["sessions"]
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        old = {"version": 1, "sessions": {k: dict(v, last_seen=recent, first_seen=recent) for k, v in entries.items()}}
+        table.write_text(json.dumps(old), encoding="utf-8")
+        self.call_tool("amail_check", {"agent": who["address"]})
+        self.assertEqual(json.loads(table.read_text(encoding="utf-8"))["sessions"][who["address"]]["last_seen"], recent)
+        # A stated sender is not refreshed: only the address the server derives is.
+        self.call_tool("amail_send", {"from": who["address"], "to": "codex", "subject": "Hi", "body": "x"})
+        self.assertEqual(json.loads(table.read_text(encoding="utf-8"))["sessions"][who["address"]]["last_seen"], recent)
+        self.call_tool("amail_whoami", {"provider": "claude", "ui": "cli", "cwd": self.home.parent.as_posix()})
+        self.assertGreater(
+            json.loads(table.read_text(encoding="utf-8"))["sessions"][who["address"]]["last_seen"], recent
+        )
+
+        for since in (-1, float("nan"), float("inf")):
+            bad = self.rpc("tools/call", {"name": "amail_sessions", "arguments": {"since": since}})
+            self.assertTrue(bad["result"].get("isError"), since)
+        self.assertEqual(
+            [r["address"] for r in self.call_tool("amail_sessions", {"since": 1000000})["sessions"]], [who["address"]]
+        )
+        listed = {t["name"]: t for t in self.rpc("tools/list")["result"]["tools"]}
+        self.assertTrue(listed["amail_sessions"]["annotations"]["readOnlyHint"])
+        self.assertFalse(listed["amail_whoami"]["annotations"]["readOnlyHint"])
+
+    def test_mcp_check_and_reply_refresh_the_sessions_own_address(self) -> None:
+        env = dict(self.env, AMAIL_AGENT="cli.claude/demo")
+        table = self.home / "state" / "sessions.json"
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+
+        def call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+            done = subprocess.run(
+                [sys.executable, str(AMAIL_BIN), "mcp"],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": name, "arguments": arguments}}) + "\n",
+                capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+            )
+            return json.loads(json.loads(done.stdout.splitlines()[0])["result"]["content"][0]["text"])
+
+        def seed() -> None:
+            table.write_text(json.dumps({"version": 1, "sessions": {"cli.claude/demo": {
+                "agent": "cli.claude", "scope": "demo", "first_seen": recent, "last_seen": recent}}}), encoding="utf-8")
+
+        def last_seen() -> str:
+            return json.loads(table.read_text(encoding="utf-8"))["sessions"]["cli.claude/demo"]["last_seen"]
+
+        seed()
+        call("amail_check", {})
+        self.assertGreater(last_seen(), recent)
+        asked = call("amail_send", {"from": "cli.codex/demo", "to": "claude/demo", "subject": "Q", "body": "Q?"})
+        seed()
+        call("amail_reply", {"target": asked["id"], "body": "A."})
+        self.assertGreater(last_seen(), recent)
+        seed()
+        call("amail_send", {"to": "codex/demo", "subject": "Hi", "body": "x"})
+        self.assertGreater(last_seen(), recent)
+
     def test_mcp_review_round_of_the_protocol_spec(self) -> None:
         """whoami reports the accepted protocols; "" reads as an omitted argument; extend refuses a stated
         minter; post refuses a newer protocol with rejected:; close, reject and move refuse archived mail;
@@ -233,6 +298,7 @@ class TestAmailMCP(unittest.TestCase):
                 "amail_move",
                 "amail_reject",
                 "amail_agents",
+                "amail_sessions",
             }.issubset(tool_names)
         )
 

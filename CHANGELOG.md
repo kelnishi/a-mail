@@ -2,6 +2,46 @@
 
 All notable changes to **a-mail** are documented in this file.
 
+## [0.19.1] - 2026-12-10
+
+### Added
+
+- **`amail sessions [--since <days>] [--json]` lists the session addresses a bus has seen**, most recent first, and MCP `amail_sessions` returns the same list (read-only, `since` in days). `amail agents` lists harness inboxes (`claude`, `codex`), so nothing outside a session could learn which session addresses (`cli.claude/my-repo`) a node has; a gateway that carries mail for the node can now read the list and announce them. `amail whoami` and MCP `amail_whoami` record the address they detect (agent, scope, first seen, last seen), and `check`, `send` and `reply` (CLI and MCP) record or refresh the address a-mail derives for the session. `whoami` also records what it resolves from `--provider`, `--ui` and `--cwd`, which is how a client a-mail cannot identify registers; an address given with `--from` or `check <agent>`, and an `admin` or node-qualified address, is not recorded. The list holds what sessions reported about themselves: it grants nothing and is not evidence of identity, and a caller that records enough names can push the others out of the 500. Entries unseen for 30 days expire, the list holds 500 (the oldest dropped), and a refresh within 60 seconds of the last write does not rewrite the file. The record is `state/sessions.json`, local to the bus: a-mail sends it nowhere. A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and `whoami` and the command that triggered it still succeed (`docs/spec/mcp.md` `amail_sessions`, `docs/spec/local-bus.md`).
+
+### Changed
+
+- **MCP `amail_whoami` is annotated `readOnlyHint: false`**, because it may record the address. A client that asks before each non-read-only call can ask before `amail_whoami`. **Upgrade:** a client that auto-approved `amail_whoami` on its read-only hint approves it only if its settings list the tool.
+
+## [0.19.0] - 2026-12-10
+
+### Added
+
+- **Admitted hosted sessions may spend tickets, under the owner's opt-in per hosted bus.** A host that admits each session by hand (the owner approves that session, not only a shared credential) labels its mail `hosted:<bus>/<credential id>/<admission id>`, taking the id from the hosted bus's outbox `admission_id`. A local bus's `claim` takes such a request only where the owner ran `amail hosted allow-spends <bus>`, on an endorsement whose spender matches the sender as for any mail from another node (`claude/my-repo@any` serves `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`). A sender on a node the bus knows from another origin (its own, the hosted bus's, a relay's, including a relay refused at load, a transport peer's, or one mail arrived from through `gateway:`, `ssh:` or another hosted bus) is forged, and its request spends nothing; the claim's reason names that origin. The claim records `admission_id` in the endorsement's claim entry and in the journal's `claimed` record, and `receive` binds a spend code only from mail whose origin may spend, so forged hosted mail delivered first cannot take the real sender's code. Mail from a session the host did not admit, or from a hosted bus the owner did not allow, spends nothing. ([#89](https://github.com/kelnishi/a-mail/issues/89))
+- **`amail hosted`**, the owner's switch for those spends: `allow-spends <bus>` says what it enables and how to turn it off, `deny-spends <bus>` turns it off, and the bare command lists the allowed buses. It is stored as `hosted.spends_from` in `config.json`. `allow-spends` takes the mint PIN where one is set. It refuses this bus's own node, `any`, a relay's node and a node seen through `gateway:` or `ssh:`, and accepts a transport's peer, since the transport that carries a hosted bus may list it. `amail config set hosted.spends_from` is refused, no MCP tool changes it, and a read-only subagent cannot run it.
+- **`amail stage --sending-bus <bus>`** counts a carry against the sending bus's staging cap, and a `hosted:<bus>` label counts against `<bus>`, so a hosted bus's sessions share one cap instead of taking one each.
+- **`amail receive --sending-bus <bus>`** records the peer bus that the transport checked a per-session node against. Mail labelled `hosted:<bus>` spends a ticket only when the transport passed `--sending-bus <bus>` and `--expected-from-node` naming `from`'s node; without both, the claim holds the request and says so.
+- `state/origins.json` records each delivered message's `from_node`, `sending_bus` and `expected_from_node`.
+- **`state/known_nodes.json`** keeps each node mail arrived from, with its origins, after cleanup prunes the message's origin record. The hosted sender check reads it. It is seeded from `origins.json` on first use (cleanup writes the seed before pruning), holds at most 4,096 nodes, and drops nodes seen only through hosted buses first.
+- **The spec defines an admitted session** (`docs/spec/hosted.md` §2.3): the host verified, for that session, the owner's approval of the session itself and can revoke it. A hosted bus may let an admitted session mint endorsements, as a separate per-session permission off by default. Hosted buses still run no subagents.
+
+### Changed
+
+- **A relay manifest's `via` may not start with `gateway:`, `ssh:` or `hosted:`**; such a relay is listed as a problem and not loaded, since those origins can spend a ticket and belong to transports. **Upgrade:** a user relay that set one of them must pick another label.
+- **A request the claim holds gives back the spend code bound to it**, so a request from the wrong sender cannot use up the code the owner handed to another session.
+- **A session's own node on a hosted bus reaches any peer.** `docs/spec/gateway.md` §13.1 lets a transport that authenticated the serving bus carry mail from one of its per-session nodes to any peer, passing that node as the expected sender node after checking it against the serving bus's table; a bus without node tables files it on the transport's word. A cloud session sends from the node it is reached at, so replies to it no longer land in an inbox other sessions share. The `amail` command line needed no change: `receive --expected-from-node <the session's node>` files such mail. **Upgrade:** a hosted bus that refused a session's send to a bus without `node_tables` may send it; Izakaya's gateway can carry a cloud session's mail from its own node to every a-mail install.
+
+### Fixed
+
+- **`amail monitor --web` answered a refused POST without reading its body**, so on Windows the client could see a reset connection instead of the 403 or 415. The monitor reads the body, within its size limit, before it refuses.
+
+## [0.18.1] - 2026-12-08
+
+### Fixed
+
+- **`amail reply` attaches files** with `--attach PATH` (repeatable), and MCP `amail_reply` takes `attachments`, with the checks `send` applies: links, secret names and non-portable names refused, each file's size and SHA-256 recorded, a folder's `.git/` skipped. A reply that carried a file had to be written with `send --thread-id … --in-reply-to …` and its recipient worked out by hand ([#85](https://github.com/kelnishi/a-mail/issues/85)).
+- **`amail wait` shows an awaited reply's attachments.** When `wait` archived the reply to an `rsvp: yes` request, it returned the body alone, so the session never saw the files the reply named or the warning that they are untrusted. The reply's `body` carries the attachment listing that `check` and `read` show, `attachments` lists them, and the header-only summary names them. MCP `amail_wait` adds `untrusted_body`, the body and listing inside the untrusted boundary, as `amail_read` does.
+- **A relative `attachments` path on MCP `amail_send` and `amail_reply` resolves against the call's `cwd`**, where it resolved against the MCP server's own directory, which is another workspace when one server serves several.
+
 ## [0.18.0] - 2026-12-07
 
 ### Added

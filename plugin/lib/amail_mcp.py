@@ -128,7 +128,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "description": (
             "Return this session's auto-detected a-mail identity (<ui>.<harness>[/<scope>], e.g. "
             "'gemini.antigravity/my-repo', 'desktop.claude/my-repo', 't3.claude/my-repo'), local "
-            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols')."
+            "node name, the server's version, the bus protocol this bus writes ('protocol') and the versions it accepts ('protocols'). "
+            "Also records the address in this bus's session list (amail_sessions), which stays local to the bus."
         ),
         "inputSchema": {
             "type": "object",
@@ -365,9 +366,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional file or folder paths to attach. Each is recorded with its size and SHA-256 and "
-                        "carried to another node by its transport. Links, secret names (.env, private keys, "
-                        "credentials) and non-portable names are refused; a folder's .git/ is skipped."
+                        "Optional file or folder paths to attach; a relative path resolves against 'cwd' when given. "
+                        "Each is recorded with its size and SHA-256 and carried to another node by its transport. "
+                        "Links, secret names (.env, private keys, credentials) and non-portable names are refused; "
+                        "a folder's .git/ is skipped."
                     ),
                 },
                 "request_id": {
@@ -548,6 +550,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Set true to keep the original message unarchived after replying.",
+                },
+                "attachments": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional file or folder paths to attach, checked as amail_send checks them (a relative path "
+                        "resolves against 'cwd' when given): each is recorded with its size and SHA-256; links, "
+                        "secret names and non-portable names are refused."
+                    ),
                 },
                 "reply_to": {
                     "type": "string",
@@ -983,6 +994,25 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "amail_sessions",
+        "description": (
+            "List the session addresses this bus has seen, most recent first: agent, scope, first_seen and "
+            "last_seen. amail_whoami, amail_check, amail_send and amail_reply record or refresh the caller's own address; the list holds what sessions reported about themselves and grants nothing. "
+            "Entries unseen for 30 days expire and the list holds 500. The record is local to the bus; a-mail "
+            "sends it nowhere."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Only sessions seen in the last this many days: a finite number, zero or more. Zero means this second.",
+                },
+            },
+        },
+    },
+    {
         "name": "amail_relays",
         "description": (
             "List the relays a-mail knows (built-in and the user's), whether each is on, its nodes, and "
@@ -1104,8 +1134,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 # when to ask before a call). They describe the tool, not a security boundary.
 TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "amail_whoami": {
+        # Detecting the identity also records the address in the bus's session list (amail_sessions).
         "title": "Who am I",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": True,
         "openWorldHint": False,
@@ -1181,6 +1212,13 @@ TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
         "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "amail_sessions": {
+        "title": "List sessions",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
         "openWorldHint": False,
     },
     "amail_agents": {
@@ -1264,13 +1302,23 @@ def _start_mcp_invocation(
     return latest
 
 
-def _attachment_paths(core: Any, val: Any) -> Optional[list]:
-    """amail_send's 'attachments': a list of file or folder paths, as `send --attach` takes them."""
+def _attachment_paths(core: Any, val: Any, cwd: Optional[str] = None) -> Optional[list]:
+    """'attachments' on amail_send and amail_reply: a list of file or folder paths, as `send --attach` takes them.
+
+    A relative path resolves against the call's `cwd` when one is given, since one server can serve
+    sessions in several workspaces; otherwise against the server's own directory, as the CLI does."""
     if val is None:
         return None
     if not isinstance(val, list) or not all(isinstance(p, str) and p.strip() for p in val):
         raise core.AmailError("'attachments' must be a list of file or folder paths.")
-    return [str(p) for p in val]
+    base = cwd.strip() if isinstance(cwd, str) else ""
+    out = []
+    for p in val:
+        path = os.path.expanduser(p.strip())
+        if base and not os.path.isabs(path):
+            path = os.path.join(base, path)
+        out.append(path)
+    return out
 
 
 def _str_or_none(val: Any) -> Optional[str]:
@@ -1313,9 +1361,17 @@ def amail_whoami(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
         provider=_str_or_none(arguments.get("provider")),
         ui=_str_or_none(arguments.get("ui")),
     )
+    core.record_session_seen(home, who.get("address"))
     # The server's own version: a long-running server can be older than the installed CLI. The bus
     # protocol is what a session (or a hosted bus's peer) checks before it relies on the message format.
     return dict(who, version=core.VERSION, protocol=core.BUS_PROTOCOL, protocols=list(core.SUPPORTED_BUS_PROTOCOLS))
+
+
+def amail_sessions(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
+    since = arguments.get("since")
+    if since is not None and not core.sessions_since_valid(since):
+        raise core.AmailError(f"Invalid number of days for 'since': {since!r}; give a finite number, zero or more.")
+    return {"sessions": core.list_sessions(home, since_days=since)}
 
 
 def amail_agents(core: Any, home: Path, arguments: Dict[str, Any], sess_id: SessionIdentity, cwd_arg: Optional[str]) -> Dict[str, Any]:
@@ -1464,6 +1520,8 @@ def amail_check(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
     agent, scope, _ = core.parse_address(str(agent_raw), field="agent")
     harness, ui, model = core.resolve_agent_routing(agent, registered_agents=registered)
     display_addr = core.format_address(agent, scope)
+    if not arguments.get("agent"):
+        core.record_session_seen(home, display_addr)
     limit = max(1, int(arguments.get("limit") or 5))
     headers_only = bool(arguments.get("headers_only", False))
     files = core.iter_state_files(home, state="inbox", agent=harness)
@@ -1626,7 +1684,7 @@ def amail_send(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessio
         ticket=_str_or_none(arguments.get("ticket")),
         spend_code=_str_or_none(arguments.get("spend_code")),
         sender_explicit=bool(arguments.get("from")),
-        attach=_attachment_paths(core, arguments.get("attachments")),
+        attach=_attachment_paths(core, arguments.get("attachments"), cwd_arg),
         even_if_held=bool(arguments.get("even_if_held", False)),
     )
     if send_ns.even_if_held and not invoke_flag:
@@ -1727,6 +1785,9 @@ def amail_wait(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessio
     woke_dt = core.now_local()
     if not arguments.get("keep_reply"):
         hit = core.archive_awaited_reply(home, hit, str(waiter) if waiter else None)
+        reply = hit.get("reply")
+        if isinstance(reply, dict) and reply.get("archived") and isinstance(reply.get("body"), str):
+            reply["untrusted_body"] = core.wrap_untrusted_body(reply["body"])
     if hit.get("event") == "replied":
         latency = core.loop_latency(home, hit, woke_dt)
         if latency:
@@ -1929,6 +1990,8 @@ def amail_reply(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sessi
         coda=False,
         no_coda=bool(arguments.get("no_coda", False)),
         strict_recipient=True,
+        sender_explicit=bool(arguments.get("from")),
+        attach=_attachment_paths(core, arguments.get("attachments"), cwd_arg),
     )
     reply_res = core._send_core(home, send_ns)
     archived_res, already = core._archive_replied_parent(
@@ -2076,6 +2139,7 @@ def amail_report(core: Any, home: Path, arguments: Dict[str, Any], sess_id: Sess
 TOOL_HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "amail_whoami": amail_whoami,
     "amail_agents": amail_agents,
+    "amail_sessions": amail_sessions,
     "amail_list": amail_list,
     "amail_check": amail_check,
     "amail_read": amail_read,

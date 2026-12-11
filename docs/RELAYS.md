@@ -37,7 +37,7 @@ Built-in relays live in the repository's `relays/`; a user's live in `~/.a-mail/
 | :--- | :--- |
 | `name` | Equals the directory name: `a-z`, `0-9`, `_` or `-`, up to 32 characters. `amail post --via <name>` selects it. |
 | `display_name`, `summary` | Shown by `amail relays`, `amail config` and `install.sh`. |
-| `via` | The provenance label recorded for every message the relay delivers (default: `name`). |
+| `via` | The provenance label recorded for every message the relay delivers (default: `name`). It may not start with `gateway:`, `ssh:` or `hosted:`, the origins transports use. |
 | `nodes` | The nodes the relay's senders live on. A message posted through the relay must come `from` one of them, and no machine may take these names (`amail node set`). |
 | `direction` | `inbound` (mail arrives through the relay), `outbound`, or `both`. A node owned by an `inbound` relay cannot receive mail: `send` and `reply` to it are refused. |
 | `default_enabled` | Whether a built-in relay is on before the user chooses. The user's choice is `relays.<name>.enabled`. A user relay is off until the user sets that key to `true`, because every agent that checks mail follows an enabled relay's carrier instructions. |

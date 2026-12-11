@@ -346,17 +346,18 @@ A message's headers are stated by whoever wrote them. The **origin** records how
 
 - Mail a session sends on this bus has no origin.
 - Mail filed by the receive operation or a relay's post MUST get an origin label, recorded by the receiving bus outside the message file and before the message is written. The message file is not changed to carry it.
-- A label is 1 to 120 printable characters with no control characters.
+- A label is 1 to 120 printable characters with no control characters. The receive operation refuses a message whose label is not, and files nothing.
 - A bus MUST show the origin with the message wherever it shows the message (as `via` in listings, reads and checks).
 - A bus MUST NOT start an agent on a message that has an origin, and MUST NOT let anything but its owner's approval or an endorsement act on it.
 
-Two label prefixes say the transport authenticated the sending node. Only mail with one of them can spend a ticket ([§9.4](#94-between-nodes)):
+Two label prefixes say the transport authenticated the sending node, and mail with one of them can spend a ticket. So can mail from a session a hosted bus admitted, where the receiving bus's owner enabled it ([§9.4](#94-between-nodes)):
 
 | Label | What the transport verified | Spends a ticket |
 | :--- | :--- | :--- |
 | `gateway:<node>` | `<node>` is a member of the owner's fleet, identified by the network the transport runs on | Yes |
 | `ssh:<node>` | The sender's SSH key is the one the receiving account pins to `<node>` | Yes |
-| any other (`relay:…`, `guest:…`, a relay's name) | What that transport or relay states | No |
+| `hosted:<bus>/<credential id>/<admission id>` | The hosted bus `<bus>`, which admitted the writing session ([hosted.md §2.3](hosted.md#23-peers)) | Under the owner's opt-in ([§9.4](#94-between-nodes)) |
+| any other (`relay:…`, `guest:…`, `hosted:` without an admission id, a relay's name) | What that transport or relay states | No |
 
 A transport MUST use an authenticated prefix only when it verified the node, and then MUST pass the same node as the sender node guard ([gateway.md §4](gateway.md#4-the-receive-operation)), or as the sending bus when the sender is one of that bus's per-session nodes ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). `gateway:any` and `ssh:any` authenticate nothing.
 
@@ -395,7 +396,7 @@ A request reaches the minter when its `to` names the minter's harness and scope,
 The minter's claim looks in its inbox, oldest first, for a request it may take, under one lock with the ticket count so two claims never spend one ticket. A **ticketed** request names the endorsement in `ticket`. The claim takes it only when all of these hold; otherwise the request is **held**: it stays in the inbox for the owner's approval, and the claim reports why.
 
 - The endorsement is live and not stale.
-- The request has no origin, or an authenticated one whose node is the node in `from` ([§9.4](#94-between-nodes)).
+- The request has no origin, or one that [§9.4](#94-between-nodes) lets spend: an authenticated one whose node is the node in `from`, or an admitted hosted session's under the owner's opt-in.
 - `from` matches the spender, and `to` reaches the minter.
 - Where the endorsement has spend codes, a code is bound to this request.
 - Where the request has attachments, the endorsement accepts them.
@@ -416,7 +417,21 @@ A request claimed under an endorsement is answered to its `from` only. The bus M
 
 ### 9.4 Between nodes
 
-A ticket minted on another bus cannot be checked by the asker's bus. The asker's bus writes `ticket` (and `spend_code`, [§9.5](#95-spend-codes)) into the request and spools it; the minter's bus checks everything at claim. A claim takes a request from another node only when its origin is `gateway:<node>` or `ssh:<node>`, its `from` names that same node, and the spender names that node or `any`. Mail from a relay or a guest origin never spends a ticket, `any` included. Nor does mail from a per-session node: its origin names the bus the transport authenticated, not the session's node in `from`, so the claim's node check refuses it, as it refuses all hosted mail ([hosted.md §2.3](hosted.md#23-peers)).
+A ticket minted on another bus cannot be checked by the asker's bus. The asker's bus writes `ticket` (and `spend_code`, [§9.5](#95-spend-codes)) into the request and spools it; the minter's bus checks everything at claim. A claim takes a request from another node only when its origin is `gateway:<node>` or `ssh:<node>`, its `from` names that same node, and the spender names that node or `any`; or when it comes from an admitted hosted session, as below. Mail from a relay or a guest origin never spends a ticket, `any` included.
+
+**Hosted mail.** Mail from a hosted bus whose sender is valid spends a ticket when both of these hold; any other hosted mail never spends one ([hosted.md §2.3](hosted.md#23-peers)):
+
+- Its origin is `hosted:<bus>/<credential id>/<admission id>`: the host admitted the writing session.
+- The receiving bus's owner enabled spends from `<bus>`. The setting is the owner's, per hosted bus, and off until set. A bus MUST refuse to enable it for its own node, `any`, a relay's node, or a node mail arrived from through `gateway:` or `ssh:`. A transport's peer may be enabled, since the transport that carries a hosted bus may list it. A bus MUST NOT let a message or an MCP tool turn it on, and where the owner set a PIN that guards minting, turning it on takes that PIN too.
+
+The spender then matches `from` as it does for mail from `gateway:<node>` or `ssh:<node>`, so an endorsement for `claude/my-repo@any` serves an admitted `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. The claim records the admission id with the spend.
+
+**Sender validation.** A hosted bus names each session by a node of its own, and only the transport can check that a node is one of them, against the hosted bus's node table ([gateway.md §13.5](gateway.md#135-mail-from-a-peers-per-session-node)). So a receiving bus MUST refuse a spend from hosted mail unless both of these hold:
+
+- The transport vouched for the node: it gave receive `<bus>` as the sending bus and `from`'s node as the expected sender node ([gateway.md §4.1](gateway.md#41-inputs)). The receiving bus records both with the origin.
+- `from` names a node other than `<bus>` itself (which all of that bus's sessions share) that the receiving bus knows from no other origin: its own node, `any`, a node a relay's manifest names (one the bus refused to load included), a transport's peer, or a node mail arrived from through any origin other than `hosted:<bus>`. An alias's target is a name the owner typed for a recipient, not evidence of where a node lives, so it is not among them. A bus keeps the nodes mail arrived from past the messages that brought them, since a node it forgets reads as unknown.
+
+The refusal SHOULD say which check failed, and for a known node, which origin it belongs to. Together the checks keep a hosted bus from spending as a node of the owner's fleet: the first rests on the transport's table, the second on what the receiving bus has seen.
 
 Asking another node which tickets it offers is a ticket lookup, carried by the transport ([gateway.md §8](gateway.md#8-ticket-lookups)).
 
@@ -428,7 +443,7 @@ A spend code names the one conversation the owner means to serve among the sessi
 
 - Codes are 6 characters of Crockford base32 (`0-9`, `A-Z` without `I`, `L`, `O`, `U`), shown as `XXX-XXX`; 12-character codes are also accepted. Case and dashes do not matter. The bus stores a salted hash of each code, never the code.
 - On one bus, the send binds the code to the request in the endorsement record; the code is never written into the message.
-- To another node, the code travels in the spooled request's `spend_code` header. The receiving bus, for mail with an authenticated origin and a `ticket`, binds the code to that ticket, then MUST remove every `spend_code` line before it files the message. A wrong code is dropped, and the claim holds the request. A code on mail with any other origin is removed and never bound.
+- To another node, the code travels in the spooled request's `spend_code` header. The receiving bus, for mail with a `ticket` and an origin that [§9.4](#94-between-nodes) lets spend, binds the code to that ticket. The origin is checked as the claim checks it: an authenticated label whose node `from` names, or an admitted hosted session's, under the owner's opt-in, from a node the transport vouched for and that passes sender validation. So forged mail delivered first cannot hold the code the real sender needs. The receiving bus then MUST remove every `spend_code` line before it files the message. A wrong code is dropped, and the claim holds the request. A code on mail with any other origin is removed and never bound. A request the claim holds gives back the code bound to it, so a request that cannot spend never uses up the code the owner handed to another session.
 - A move of the sender's copy into the archive removes its `spend_code` header, delivered or not ([§5.1](#51-transitions) notes the reference's retract).
 
 ## 10. Attachments

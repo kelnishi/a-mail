@@ -40,11 +40,24 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 ~/.a-mail/bin/amail move api-schema archive --status completed
 ~/.a-mail/bin/amail agents
 ~/.a-mail/bin/amail agents add gemini-cli
+~/.a-mail/bin/amail sessions --since 7 --json   # the session addresses this bus has seen
 ```
+
+## Sessions
+
+`amail agents` lists harness inboxes (`claude`, `codex`), which does not tell anything outside a session which session addresses (`cli.claude/my-repo`) exist on this machine. `amail sessions` lists them, so a gateway that carries mail for the node can announce them and a session elsewhere can address a coding session without its owner typing the address.
+
+- `whoami`, `check`, `send` and `reply` record or refresh the session's own address, with when it was first and last seen (MCP `amail_whoami`, `amail_check`, `amail_send` and `amail_reply` do the same). `whoami` records what it resolves from its `--provider`, `--ui` and `--cwd` hints too, because that is how a client a-mail cannot identify registers. An address given with `--from` or `check <agent>` is not recorded, and neither is an `admin` or node-qualified address.
+- The list holds what sessions reported about themselves. It grants nothing and is not evidence of identity: a process that can write the bus can add any name.
+- `amail sessions [--since <days>] [--json]` lists them, most recent first; MCP `amail_sessions` returns the same list and writes nothing.
+- An entry unseen for 30 days expires, and the list keeps 500 entries, the oldest dropped, so a caller that records enough names can push the others out. Both limits apply when the list is written and when it is read.
+- `--since` takes a finite number of days, zero or more; `0` lists the sessions seen this second.
+- The record lives in `~/.a-mail/state/sessions.json` and stays on this machine: a-mail sends it nowhere, and only a gateway the owner set up to read it can pass it on.
+- A shell that cannot write the bus (a sandbox) or a read-only subagent skips the write, and the command that triggered it succeeds. A home without `state/` (one `amail init` never set up) gets no record either.
 
 ## Attachments
 
-`--attach` (repeatable) names a file or folder for the recipient. To a session on this machine it sends the path, sizes and digests; to another node a transport carries the files, and the recipient reads them under `~/.a-mail/attachments/<id>/`. [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments) has the carry, the name rules and the limits.
+`--attach` (repeatable, on `send` and `reply`) names a file or folder for the recipient. To a session on this machine it sends the path, sizes and digests; to another node a transport carries the files, and the recipient reads them under `~/.a-mail/attachments/<id>/`. [RECEIVE-CONTRACT.md](RECEIVE-CONTRACT.md#attachments) has the carry, the name rules and the limits.
 
 ```bash
 ~/.a-mail/bin/amail send --to claude/my-repo@desk --subject "Build output" \
@@ -55,10 +68,22 @@ Every message is a Markdown file under `~/.a-mail/`, so the `amail` command can 
 - **Folders** are walked without following links, and `.git/` is skipped: a repository's history and its `config`, which can hold credentials, are not the work being handed over.
 - **Links** are refused, given to `--attach` or found inside a folder, because following one would send whatever it points at.
 - **Secret names** are refused, naming the file: `.env` and `.env.*` (except `.env.example` and `.env.sample`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa` (their `.pub` files pass), `.netrc`, `.git-credentials`, `credentials`, `credentials.json`, an `.npmrc` with an `_authToken`, `_auth` or `_password` line, and a `.pypirc` with a `password` line in any case. Leave the file out, or have the owner allow its name: `amail config set attachments.allow_names '[".env"]'`. This is a name check with two small content checks, not a scan.
-- **Limits** are `attachments.max_bytes` (1 GiB) and `attachments.max_files` (10,000) per message; a send over either exits `4`.
+- **Limits** are `attachments.max_bytes` (1 GiB) and `attachments.max_files` (10,000) per message; a send or reply over either exits `4`.
 - **Tickets.** A request with attachments spends a ticket only from an endorsement minted with `--accept-attachments` ([ENDORSEMENTS.md](ENDORSEMENTS.md#attachments)).
 
 `check` and `read` list a message's attachments inside its untrusted-content boundary. A received file is data from another machine: opening, running or applying it waits for the owner's approval, as acting on a body does. A reply that refers to one names its `origin_path`, the sender's own path, so nothing travels back.
+
+## Tickets From Hosted Sessions
+
+Mail from a hosted bus spends no ticket until the owner allows it for that bus. A host that admits each session by hand can say which session wrote a message, and the switch trusts that admission ([ENDORSEMENTS.md](ENDORSEMENTS.md#hosted-sessions)).
+
+```bash
+~/.a-mail/bin/amail hosted allow-spends hosted-a   # says what it enables; --mint-pin <pin> where one is set
+~/.a-mail/bin/amail hosted                          # which hosted buses' admitted sessions may spend
+~/.a-mail/bin/amail hosted deny-spends hosted-a
+```
+
+An allowed bus's admitted session spends a ticket whose spender matches it, as mail from another node does: `claude/my-repo@any` serves `cli.claude/my-repo@cloud-08bdbfaaaa6c41e2`. Mail whose sender names a node this bus knows from another origin is forged and spends nothing. `amail config set hosted.spends_from` is refused, and no MCP tool changes the setting. Without a mint PIN, a session with a shell can run `allow-spends` too.
 
 ## Subagent Runs
 

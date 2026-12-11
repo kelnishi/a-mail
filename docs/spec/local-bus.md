@@ -27,7 +27,8 @@ A message's state is the folder it is in. A message is a file whose name ends in
 
 | File | Holds |
 | :--- | :--- |
-| `origins.json` | Each delivered message's origin, keyed by `id`: `via`, `received_at`, `received_ts` |
+| `origins.json` | Each delivered message's origin, keyed by `id`: `via`, `received_at`, `received_ts`, and what the transport stated: `from_node`, `sending_bus`, `expected_from_node` |
+| `known_nodes.json` | Each node mail arrived from, with the origins it arrived through and when each was last seen. Cleanup never prunes it |
 | `undeliverable.json` | Undeliverable notices, keyed by `id`, with `acknowledged` |
 | `transport.json` | The lease: `holder` (`name`, `epoch`, `token`, `since`, `heartbeat_ts`, `ttl`, `lookup`), `epoch`, `history` |
 | `endorsements.json` | Endorsements by id, with salted spend-code hashes, claims and releases |
@@ -37,6 +38,7 @@ A message's state is the folder it is in. A message is a file whose name ends in
 | `staging/<from node>/<id>/` | Attachment staging; `open.json` there holds the message's digest, its declared files and its reservation. `staging.json.lock` serializes reservations |
 | `invocations/` | Subagent runs |
 | `waits/`, `pokes/` | Running waits and the administrator's answers to them |
+| `sessions.json` | The session addresses the bus has seen ([mcp.md](mcp.md#amail_sessions)): `{"version": 1, "sessions": {<address>: {agent, scope, first_seen, last_seen}}}`, with UTC timestamps. `whoami`, `check`, `send` and `reply` record or refresh the caller's own address, but not within 60 seconds of the last write. The entries are what sessions reported about themselves and grant nothing. An entry unseen for 30 days expires, at most 500 are kept (the oldest dropped, so a caller can fill the list), and the lock file is `sessions.json.lock`. A process that cannot write `state/` skips the write, and none is made where `state/` does not exist |
 | `install.json` | The `python` and `cli` a transport starts ([RECEIVE-CONTRACT.md](../RECEIVE-CONTRACT.md#finding-the-program-to-start)) |
 | `journal-errors.log` | Journal writes that failed |
 
@@ -75,7 +77,15 @@ A reader must never see a partial message or one without its status ([bus.md §1
 
 ## Node tables
 
-The reference holds no node tables and advertises no `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)). It resolves no node aliases; it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; and its receive accepts mail only from the expected sender node. So it can send mail to a session's own node on a hosted bus, but a hosted bus does not send it mail from one. [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
+The reference holds no node tables and advertises no `node_tables` ([gateway.md §13.1](gateway.md#131-the-capability)). It resolves no node aliases; it spools mail for any well-formed node it does not serve, reporting `waiting_for_transport` until a transport carries it; and its receive accepts mail only from the expected sender node. So it exchanges mail with a session's own node on a hosted bus both ways: a transport that checked the node against the hosted bus's table delivers with `receive --expected-from-node <the session's node>`. [bus.md §4.7](bus.md#47-node-aliases)'s refusal of an unknown name applies to a bus that holds tables.
+
+Staging lives under `state/staging/<sending node>/<id>/`. The per-sender cap, `attachments.staging_max_bytes_per_node`, counts each carry against `amail stage open --sending-bus <bus>` where the transport gives it, against `<bus>` for a `hosted:<bus>` label, and against the sending node otherwise. So all the sessions of one hosted bus share one cap ([gateway.md §10.4](gateway.md#104-limits)). `amail receive --sending-bus <bus>` records the sending bus with the origin. The reference holds no tables to check it against, so it rests on the transport's word, and mail labelled `hosted:<bus>` spends a ticket only when the sending bus is `<bus>`.
+
+## Tickets from hosted sessions
+
+Mail from a hosted bus spends a ticket only under the owner's opt-in for that bus ([bus.md §9.4](bus.md#94-between-nodes)). The reference keeps the opt-in in `config.json` as `hosted.spends_from`, a list of hosted bus nodes. The owner widens it with `amail hosted allow-spends <bus>`, which says what it enables, and narrows it with `amail hosted deny-spends <bus>` or `amail config reset hosted.spends_from`. `allow-spends` takes the mint PIN (`--mint-pin`) where one is set and is refused in a read-only subagent. It refuses this bus's own node, `any`, a node a relay's manifest names, and a node in `state/known_nodes.json` seen through `gateway:` or `ssh:`; it accepts a transport's peer. `amail config set` refuses the key, and the MCP server offers no tool that changes it. Without a PIN, any session with a shell on this machine can run it, as it can change any of the owner's settings.
+
+The nodes the reference knows from other origins are its own node, `any`, the nodes every relay manifest in `relays/` names (one refused at load included; an unreadable manifest names none, and the nodes its mail arrived from stay in `state/known_nodes.json`), the peers in `transports/*.json` (`{"peers": {"<node>": …}}`, as the SSH transport keeps them), and every node in `state/known_nodes.json` that arrived through another origin than `hosted:<bus>`. Receive adds each `gateway:`/`ssh:` label's node and each message's `from` node there, under its origin (a hosted label under `hosted:<bus>`). A bus without the file reads the nodes `state/origins.json` names, and cleanup writes that seed before it prunes `origins.json`. The table holds at most 4,096 nodes: past that, it drops the nodes seen only through hosted buses first, then those seen longest ago, so one hosted bus's session nodes cannot push out a fleet node. A claim from an admitted session records `admission_id` in the endorsement's claim entry and in the journal's `claimed` record. A relay manifest whose `via` starts with `gateway:`, `ssh:` or `hosted:` is refused, since those origins belong to transports.
 
 ## Who may do what
 

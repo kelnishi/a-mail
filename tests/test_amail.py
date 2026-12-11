@@ -1966,6 +1966,379 @@ print(json.dumps(answer))
         Path(doubled["path"]).write_text(text.replace(line, line + "\n" + line, 1), encoding="utf-8")
         self.assertNotEqual(deliver(doubled["path"], expect_ok=False).returncode, 0)
 
+    CLOUD_NODE = "cloud-08bdbfaaaa6c41e2"
+
+    def _hosted_box(self):
+        """A second bus standing in for a hosted bus's per-session node, and a deliver helper."""
+        box_home = (Path(self._tmpdir.name) / "cloud" / ".a-mail").resolve()
+
+        def as_box(*args: str, expect_ok: bool = True) -> subprocess.CompletedProcess:
+            saved = self.env
+            self.env = dict(saved, AMAIL_HOME=str(box_home), AMAIL_AGENT="cli.claude/other")
+            try:
+                return self.run_amail(*args, expect_ok=expect_ok)
+            finally:
+                self.env = saved
+
+        def deliver(path: str, via: str, from_node: str = self.CLOUD_NODE, expect_ok: bool = True,
+                    sending_bus: str = "label", attest: bool = True) -> subprocess.CompletedProcess:
+            # The transport's statement: --expected-from-node, and for hosted mail the label's bus as
+            # --sending-bus, once it has checked the node against that bus's table.
+            if sending_bus == "label":
+                sending_bus = via.split(":", 1)[1].split("/", 1)[0] if via.startswith("hosted:") else ""
+            args = ["receive", "--file", "-", "--via", via]
+            if attest:
+                args += ["--expected-from-node", from_node]
+            if sending_bus:
+                args += ["--sending-bus", sending_bus]
+            return self.run_amail(*args, "--json", stdin_text=Path(path).read_text(encoding="utf-8"),
+                                  expect_ok=expect_ok)
+
+        as_box("init")
+        as_box("node", "set", self.CLOUD_NODE)
+        return as_box, deliver
+
+    def test_receive_files_mail_from_a_hosted_sessions_own_node(self) -> None:
+        # A bus without node tables takes a per-session sender node on the transport's word, as it
+        # takes the peer's own node: receive compares from's node with --expected-from-node only.
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        as_box, deliver = self._hosted_box()
+        sent = json.loads(as_box("send", "--to", "claude/a-mail@mac", "--subject", "From the cloud", "--body", "b",
+                                 "--json").stdout)
+        self.assertEqual(sent["from"], f"cli.claude/other@{self.CLOUD_NODE}")
+        # The transport passes the session's node, not the serving bus's.
+        wrong = deliver(sent["path"], via="hosted:hosted-a/cred-1", from_node="hosted-a", expect_ok=False)
+        self.assertEqual(wrong.returncode, 1)
+        self.assertIn(f"from node {self.CLOUD_NODE!r}, expected 'hosted-a'", wrong.stderr)
+        filed = json.loads(deliver(sent["path"], via="hosted:hosted-a/cred-1").stdout)
+        self.assertEqual((filed["duplicate"], filed["via"]), (False, "hosted:hosted-a/cred-1"))
+        row = json.loads(self.run_amail("list", "claude", "--json").stdout)
+        self.assertEqual([(r["from"], r["via"]) for r in row],
+                         [(f"cli.claude/other@{self.CLOUD_NODE}", "hosted:hosted-a/cred-1")])
+        # A reply goes back to the session's own node.
+        reply = json.loads(self.run_amail("reply", sent["id"], "--from", "cli.claude/a-mail", "--body", "ok",
+                                          "--json").stdout)
+        self.assertEqual(reply["reply"]["to"], f"cli.claude/other@{self.CLOUD_NODE}")
+        self.assertEqual(len(list((self.home / "outbox" / self.CLOUD_NODE).glob("*.md"))), 1)
+
+    def test_hosted_origin_labels_parse_bus_credential_and_admission(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("amail_hosted_label_test", str(AMAIL_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.hosted_origin("hosted:hosted-a/cred_1/adm-7.x"),
+                         {"bus": "hosted-a", "credential_id": "cred_1", "admission_id": "adm-7.x"})
+        self.assertEqual(mod.hosted_origin("hosted:hosted-a/cred-1"),
+                         {"bus": "hosted-a", "credential_id": "cred-1", "admission_id": None})
+        self.assertEqual(mod.hosted_origin("hosted:hosted-a"),
+                         {"bus": "hosted-a", "credential_id": None, "admission_id": None})
+        for label in ("gateway:hosted-a", "hosted:", "hosted:Hosted-A/c/a", "hosted:any/c/a", "hosted:a..b/c/a",
+                      "hosted:hosted-a/c/a/extra", "hosted:hosted-a//a", "hosted:hosted-a/c/" + "a" * 49,
+                      "hosted:hosted-a/c/a b", "hosted:hosted-a/c/.", "hosted:hosted-a/../a", "hosted:hosted-a/c/-a",
+                      "hosted:" + "n" * 63 + "/" + "c" * 25 + "/" + "a" * 25):
+            self.assertIsNone(mod.hosted_origin(label), label)
+        cfg = {"node": "mac", "hosted": {"spends_from": ["hosted-a", "Bad Name", 3]}}
+        self.assertEqual(mod.hosted_spends_from(cfg), ["hosted-a"])
+        self.assertIsNotNone(mod.admitted_hosted_origin("hosted:hosted-a/c/a", cfg))
+        self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-a/c", cfg))
+        self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-b/c/a", cfg))
+        self.assertIsNone(mod.admitted_hosted_origin("hosted:hosted-a/c/a", {"node": "mac"}))
+
+    def test_hosted_command_is_the_owners_switch_for_spends(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
+        self.assertIn("No hosted bus", self.run_amail("hosted").stdout)
+        enabled = self.run_amail("hosted", "allow-spends", "hosted-a")
+        self.assertIn("trusts hosted-a's admission", enabled.stdout)
+        self.assertIn("spends a ticket whose spender matches its sender", enabled.stdout)
+        self.assertIn("amail hosted deny-spends hosted-a", enabled.stdout)
+        again = json.loads(self.run_amail("hosted", "allow-spends", "hosted-a", "--json").stdout)
+        self.assertEqual((again["spends_from"], again["changed"]), (["hosted-a"], False))
+        self.run_amail("hosted", "allow-spends", "Hosted-B")
+        self.assertEqual(json.loads(self.run_amail("config", "get", "hosted.spends_from", "--json").stdout)["value"],
+                         ["hosted-a", "hosted-b"])
+        # Not this bus's own node, not 'any', not a malformed name.
+        for bad, reason in (("mac", "this bus's own node"), ("any", "names no bus"), ("a b", "Invalid hosted bus")):
+            self.assertIn(reason, self.run_amail("hosted", "allow-spends", bad, expect_ok=False).stderr)
+        # config set cannot widen it; reset narrows it.
+        refused = self.run_amail("config", "set", "hosted.spends_from", '["hosted-c"]', expect_ok=False)
+        self.assertIn("amail hosted allow-spends", refused.stderr)
+        denied = json.loads(self.run_amail("hosted", "deny-spends", "hosted-b", "--json").stdout)
+        self.assertEqual((denied["spends_from"], denied["allowed"], denied["changed"]), (["hosted-a"], False, True))
+        self.run_amail("config", "reset", "hosted.spends_from")
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
+        # A transport may list the hosted bus it carries as a peer, so a peer's name is allowed.
+        (self.home / "transports").mkdir()
+        (self.home / "transports" / "gw.json").write_text(json.dumps({"peers": {"hosted-c": "wss://hosted-c"}}),
+                                                           encoding="utf-8")
+        self.run_amail("hosted", "allow-spends", "hosted-c")
+        self.run_amail("hosted", "deny-spends", "hosted-c")
+        # A node mail arrived from through gateway: or ssh:, or one a relay names, is not a hosted bus,
+        # even when the relay's manifest was refused at load.
+        mod = self._load_amail_module()
+        mod.record_known_nodes(self.home, "gateway:gpu-box", "gpu-box", 1.0)
+        self.assertIn("a node mail arrived from through gateway:gpu-box",
+                      self.run_amail("hosted", "allow-spends", "gpu-box", expect_ok=False).stderr)
+        self.add_user_relay("forged", {"name": "forged", "nodes": ["relay-box"], "direction": "inbound",
+                                       "via": "gateway:relay-box"}, enable=False)
+        self.assertIn("relay manifest forged/relay.json",
+                      self.run_amail("hosted", "allow-spends", "relay-box", expect_ok=False).stderr)
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
+        # With a mint PIN set, allowing a bus takes it, as a mint does; denying never does.
+        self._load_amail_module().set_mint_pin_core(self.home, "correct-horse", None)
+        no_pin = self.run_amail("hosted", "allow-spends", "hosted-a", expect_ok=False)
+        self.assertIn("mint PIN to let a hosted bus's sessions spend tickets", no_pin.stderr)
+        self.assertIn("runs it again with --mint-pin <pin>", no_pin.stderr)
+        self.assertNotIn("type it in chat", no_pin.stderr)
+        wrong = self.run_amail("hosted", "allow-spends", "hosted-a", "--mint-pin", "nope-nope", expect_ok=False)
+        self.assertIn("Wrong mint PIN", wrong.stderr)
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
+        self.run_amail("hosted", "allow-spends", "hosted-a", "--mint-pin", "correct-horse")
+        self.run_amail("hosted", "deny-spends", "hosted-a")
+        # A read-only subagent cannot change it.
+        saved = self.env
+        self.env = dict(saved, AMAIL_READ_ONLY="1")
+        try:
+            ro = self.run_amail("hosted", "allow-spends", "hosted-a", expect_ok=False)
+        finally:
+            self.env = saved
+        self.assertIn("read-only", ro.stderr)
+        self.assertEqual(json.loads(self.run_amail("hosted", "--json").stdout)["spends_from"], [])
+
+    def test_admitted_hosted_sessions_spend_tickets_only_under_the_owners_opt_in(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        minter = "cli.claude/a-mail"
+        session = f"cli.claude/other@{self.CLOUD_NODE}"
+        as_box, deliver = self._hosted_box()
+
+        def mint(spender: str, *extra: str) -> dict:
+            return json.loads(self._as(
+                minter, "expect", "--for", spender, "--words", "run the tests", "--tickets", "3", "--expires", "2h",
+                *extra, "--json",
+            ).stdout)
+
+        exact, broad, anywhere = mint(session), mint(f"claude/other@{self.CLOUD_NODE}"), mint("claude/other@any")
+
+        def spend(eid: str, subject: str, *extra: str) -> dict:
+            return json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--ticket", eid, "--subject", subject,
+                                     "--body", "b", *extra, "--json").stdout)
+
+        admitted = "hosted:hosted-a/cred-1/adm-7"
+        # Off by default: an admitted session's ticketed request is held, naming the owner's switch.
+        first = spend(exact["id"], "Before opt-in")
+        deliver(first["path"], via=admitted)
+        held = json.loads(self._claim(exact["id"], "--json", expect_ok=False).stdout)
+        self.assertEqual(held["event"], "timeout")
+        self.assertIn("amail hosted allow-spends hosted-a", held["held"][0]["reason"])
+
+        self.run_amail("hosted", "allow-spends", "hosted-a")
+        hit = json.loads(self._claim(exact["id"], "--json").stdout)
+        self.assertEqual(hit["event"], "claimed")
+        self.assertEqual(hit["message"]["frontmatter"]["id"], first["id"])
+        # The spend records the admission the owner trusted.
+        table = json.loads((self.home / "state" / "endorsements.json").read_text(encoding="utf-8"))
+        self.assertEqual([c.get("admission_id") for c in table[exact["id"]]["claims"]], ["adm-7"])
+        claimed = json.loads(self.run_amail("journal", "list", "--event", "claimed", "--json").stdout)
+        records = claimed["records"] if isinstance(claimed, dict) else claimed
+        self.assertEqual([(r["message_id"], r["via"], r["extra"].get("admission_id")) for r in records],
+                         [(first["id"], admitted, "adm-7")])
+
+        # Held: a session the host did not admit, a hosted bus the owner did not allow, a spender
+        # that leaves a part out or names any node, and a sender on the serving bus's own node.
+        unadmitted = spend(exact["id"], "Not admitted")
+        deliver(unadmitted["path"], via="hosted:hosted-a/cred-1")
+        as_box("node", "set", "cloud-1111111111111111")
+        exact_b = mint("cli.claude/other@cloud-1111111111111111")
+        other_bus = spend(exact_b["id"], "Other bus")
+        deliver(other_bus["path"], via="hosted:hosted-b/cred-1/adm-9", from_node="cloud-1111111111111111")
+        as_box("node", "set", self.CLOUD_NODE)
+        by_broad = spend(broad["id"], "Broad")
+        deliver(by_broad["path"], via=admitted)
+        by_any = spend(anywhere["id"], "Any")
+        deliver(by_any["path"], via=admitted)
+        held = json.loads(self._claim(exact["id"], exact_b["id"], "--json", expect_ok=False).stdout)
+        reasons = {h["subject"]: h["reason"] for h in held["held"]}
+        self.assertIn("names no session its host admitted", reasons["Not admitted"])
+        self.assertIn("amail hosted allow-spends hosted-b", reasons["Other bus"])
+        # An alias the owner typed for that session's node is not evidence of a fleet node.
+        self.run_amail("aliases", "set", "mycloud", session)
+        # An admitted session spends under the spender match any sender meets: a scope-wide ticket for
+        # its own node or for any node is spent, and one for this machine (no node) is not.
+        for ticket, subject in ((broad, "Broad"), (anywhere, "Any")):
+            hit = json.loads(self._claim(ticket["id"], "--json").stdout)
+            self.assertEqual((hit["event"], hit["message"]["frontmatter"]["subject"]), ("claimed", subject))
+        local_only = mint("claude/other")
+        by_local = spend(local_only["id"], "Local only")
+        deliver(by_local["path"], via=admitted)
+        held = json.loads(self._claim(local_only["id"], "--json", expect_ok=False).stdout)
+        self.assertIn("does not match the endorsement's spender", held["held"][0]["reason"])
+
+        as_box("node", "set", "hosted-a")
+        shared = json.loads(as_box("send", "--to", "cli.claude/a-mail@mac", "--subject", "Shared node", "--body", "b",
+                                   "--json").stdout)
+        exact_shared = mint("cli.claude/other@hosted-a")
+        text = Path(shared["path"]).read_text(encoding="utf-8")
+        Path(shared["path"]).write_text(text.replace("created_at:", f'ticket: "{exact_shared["id"]}"\ncreated_at:', 1),
+                                        encoding="utf-8")
+        deliver(shared["path"], via=admitted, from_node="hosted-a")
+        held = json.loads(self._claim(exact_shared["id"], "--json", expect_ok=False).stdout)
+        self.assertIn("the hosted bus's own node 'hosted-a'", held["held"][0]["reason"])
+        as_box("node", "set", self.CLOUD_NODE)
+
+        # A node this bus knows from elsewhere: a transport's peer, or one a fleet transport delivered from.
+        (self.home / "transports").mkdir()
+        (self.home / "transports" / "ssh.json").write_text(json.dumps({"peers": {"laptop": "me@laptop"}}),
+                                                            encoding="utf-8")
+        for node, label in (("laptop", "a peer in a transport's settings"),
+                            ("gpu-box", "a node mail arrived from through gateway:gpu-box")):
+            as_box("node", "set", node)
+            if node == "gpu-box":
+                fleet = json.loads(as_box("send", "--to", "claude/a-mail@mac", "--subject", "Fleet", "--body", "b",
+                                          "--json").stdout)
+                deliver(fleet["path"], via="gateway:gpu-box", from_node="gpu-box")
+            forged_for = mint(f"cli.claude/other@{node}")
+            forged = spend(forged_for["id"], f"Forged {node}")
+            deliver(forged["path"], via=admitted, from_node=node)
+            held = json.loads(self._claim(forged_for["id"], "--json", expect_ok=False).stdout)
+            self.assertIn(f"is forged: {node!r} is {label}", held["held"][0]["reason"])
+        as_box("node", "set", self.CLOUD_NODE)
+
+        # The transport must vouch for the node: --sending-bus naming the label's bus, and
+        # --expected-from-node naming from's node. Without either, the request is held.
+        for subject, kwargs in (("No sending bus", {"sending_bus": ""}),
+                                ("Other sending bus", {"sending_bus": "hosted-b"}),
+                                ("No expected node", {"attest": False})):
+            unvouched = spend(exact["id"], subject)
+            deliver(unvouched["path"], via=admitted, **kwargs)
+        held = json.loads(self._claim(exact["id"], "--json", expect_ok=False).stdout)
+        reasons = {h["subject"]: h["reason"] for h in held["held"]}
+        for subject in ("No sending bus", "Other sending bus", "No expected node"):
+            self.assertIn(f"its transport did not state that '{self.CLOUD_NODE}' is one of the hosted bus 'hosted-a'",
+                          reasons[subject])
+
+        # Spend codes from an admitted session are bound on arrival, as from a fleet node.
+        coded = mint(session, "--spend-codes")
+        # Mail that cannot spend binds no code, so forged mail sent first cannot hold the real sender's:
+        # one the transport did not vouch for, and one from a node a transport lists as its peer.
+        unvouched = spend(coded["id"], "Coded, unvouched", "--spend-code", coded["spend_codes"][0])
+        self.assertFalse(json.loads(deliver(unvouched["path"], via=admitted, sending_bus="").stdout)["spend_code_bound"])
+        as_box("node", "set", "laptop")
+        forged = spend(coded["id"], "Coded, forged", "--spend-code", coded["spend_codes"][0])
+        as_box("node", "set", self.CLOUD_NODE)
+        self.assertFalse(json.loads(deliver(forged["path"], via=admitted, from_node="laptop").stdout)["spend_code_bound"])
+        good = spend(coded["id"], "Coded", "--spend-code", coded["spend_codes"][0])
+        self.assertTrue(json.loads(deliver(good["path"], via=admitted).stdout)["spend_code_bound"])
+        unbound = spend(coded["id"], "Coded, not admitted", "--spend-code", coded["spend_codes"][1])
+        self.assertFalse(json.loads(deliver(unbound["path"], via="hosted:hosted-a/cred-1").stdout)["spend_code_bound"])
+        coded_hit = json.loads(self._claim(coded["id"], "--json").stdout)
+        self.assertEqual(coded_hit["message"]["frontmatter"]["id"], good["id"])
+        # A request bound to a code but refused for its sender gives the code back.
+        thief = mint(session, "--spend-codes", "--tickets", "1")
+        code = thief["spend_codes"][0]
+        as_box("node", "set", "cloud-2222222222222222")
+        stolen = spend(thief["id"], "Stolen code", "--spend-code", code)
+        as_box("node", "set", self.CLOUD_NODE)
+        text = Path(stolen["path"]).read_text(encoding="utf-8").replace("cloud-2222222222222222", self.CLOUD_NODE)
+        text = text.replace("cli.claude/other@" + self.CLOUD_NODE, "cli.claude/third@" + self.CLOUD_NODE)
+        Path(stolen["path"]).write_text(text, encoding="utf-8")
+        self.assertTrue(json.loads(deliver(stolen["path"], via=admitted).stdout)["spend_code_bound"])
+        held = json.loads(self._claim(thief["id"], "--json", expect_ok=False).stdout)
+        self.assertIn("does not match the endorsement's spender", held["held"][0]["reason"])
+        table = json.loads((self.home / "state" / "endorsements.json").read_text(encoding="utf-8"))
+        self.assertEqual([c.get("reserved_by") for c in table[thief["id"]]["codes"]], [None])
+
+        # Turning it off holds the next spend again.
+        self.run_amail("hosted", "deny-spends", "hosted-a")
+        late = spend(exact["id"], "After opt-out")
+        deliver(late["path"], via=admitted)
+        held = json.loads(self._claim(exact["id"], "--json", expect_ok=False).stdout)
+        self.assertIn("amail hosted allow-spends hosted-a",
+                      {h["subject"]: h["reason"] for h in held["held"]}["After opt-out"])
+
+    def test_known_nodes_outlive_their_origins_and_evict_hosted_nodes_first(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        mod = self._load_amail_module()
+        cfg = mod.load_config(self.home)
+        origins = self.home / "state" / "origins.json"
+        # A bus whose store does not exist yet reads the nodes origins.json names, with or without from_node.
+        origins.write_text(json.dumps({
+            "m1": {"via": "gateway:gpu-box", "received_ts": 10},
+            "m2": {"via": "guest:mailer", "from_node": "laptop", "received_ts": 20},
+            "m3": {"via": "hosted:hosted-a/c/a", "from_node": "cloud-1111111111111111", "received_ts": 30},
+        }), encoding="utf-8")
+        known = mod.nodes_known_from_other_origins(self.home, cfg, "hosted-a")
+        self.assertEqual((known.get("gpu-box"), known.get("laptop")),
+                         ("a node mail arrived from through gateway:gpu-box", "a node mail arrived from through guest:mailer"))
+        self.assertNotIn("cloud-1111111111111111", known)
+        self.assertIn("cloud-1111111111111111", mod.nodes_known_from_other_origins(self.home, cfg, "hosted-b"))
+        # Cleanup writes the store before it prunes origins.json, so pruning drops no node.
+        mod.ensure_known_nodes(self.home)
+        origins.write_text("{}", encoding="utf-8")
+        self.assertIn("gpu-box", mod.nodes_known_from_other_origins(self.home, cfg, "hosted-a"))
+        # A full store evicts nodes seen only through hosted buses before fleet nodes, oldest first.
+        mod.KNOWN_NODES_MAX = 4
+        for i in range(4):
+            mod.record_known_nodes(self.home, "hosted:hosted-a/c/a", f"cloud-{i:016d}", 100 + i)
+        table = mod.load_known_nodes(self.home)
+        self.assertEqual(len(table), 4)
+        self.assertTrue({"gpu-box", "laptop"} <= set(table), sorted(table))
+        self.assertIn("cloud-0000000000000003", table)
+
+    def test_a_relay_cannot_take_a_transports_origin(self) -> None:
+        self.run_amail("init")
+        for via in ("hosted:hosted-a/c/a", "gateway:laptop", "ssh:laptop"):
+            name = "fake" + str(abs(hash(via)) % 1000)
+            self.add_user_relay(name, {"name": name, "nodes": [name], "direction": "inbound", "via": via},
+                                enable=False)
+            listed = json.loads(self.run_amail("relays", "--json").stdout)
+            problems = {p["relay"]: p["problem"] for p in listed["problems"]}
+            self.assertIn("those origins belong to transports", problems[name], via)
+            self.assertNotIn(name, {r["name"] for r in listed["relays"]})
+
+    def test_a_hosted_bus_shares_one_staging_cap_across_its_sessions(self) -> None:
+        self.run_amail("init")
+        self.run_amail("node", "set", "mac")
+        self.run_amail("config", "set", "attachments.staging_max_bytes_per_node", "150")
+        work = Path(self._tmpdir.name) / "files"
+        work.mkdir()
+        (work / "a.bin").write_bytes(b"x" * 100)
+        box_home = (Path(self._tmpdir.name) / "cloud" / ".a-mail").resolve()
+
+        def open_from(node: str, *extra: str) -> subprocess.CompletedProcess:
+            saved = self.env
+            self.env = dict(saved, AMAIL_HOME=str(box_home), AMAIL_AGENT="cli.claude/other")
+            try:
+                self.run_amail("init")
+                self.run_amail("node", "set", node)
+                sent = json.loads(self.run_amail("send", "--to", "claude/a-mail@mac", "--subject", "Files",
+                                                 "--body", "b", "--attach", str(work / "a.bin"), "--json").stdout)
+            finally:
+                self.env = saved
+            return self.run_amail("stage", "open", "--id", sent["id"], "--via", extra[0], "--expected-from-node", node,
+                                  *extra[1:], stdin_text=Path(sent["path"]).read_text(encoding="utf-8"),
+                                  expect_ok=False)
+
+        first = open_from("cloud-08bdbfaaaa6c41e2", "hosted:hosted-a/c1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        # A second session of the same hosted bus counts against the same cap.
+        second = open_from("cloud-1111111111111111", "hosted:hosted-a/c1")
+        self.assertEqual(second.returncode, 7, second.stderr)
+        self.assertIn("Staging for hosted-a", second.stderr)
+        # So does one the transport names by its sending bus, whatever its label.
+        third = open_from("cloud-2222222222222222", "relay-x", "--sending-bus", "hosted-a")
+        self.assertEqual(third.returncode, 7, third.stderr)
+        # Another sender has a cap of its own.
+        other = open_from("gpu-box", "gateway:gpu-box")
+        self.assertEqual(other.returncode, 0, other.stderr)
+
     def test_transport_lease_ranks_fences_and_yields(self) -> None:
         self.run_amail("init")
 
@@ -4627,7 +5000,7 @@ print(json.dumps(answer))
 
         # 7. Version bumped to 0.5.0 and config help text references valid key
         ver_out = self.run_amail("--version").stdout.strip()
-        self.assertEqual(ver_out, "amail 0.18.0")
+        self.assertEqual(ver_out, "amail 0.19.1")
         cfg_help = self.run_amail("config", "set", "--help").stdout
         self.assertNotIn("inherit_host", cfg_help)
         self.assertIn("routing.inherit_scope", cfg_help)

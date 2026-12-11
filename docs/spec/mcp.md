@@ -51,8 +51,9 @@ A local MCP server offers every tool marked Required. A hosted bus cannot run ha
 | `amail_close`, `amail_reject`, `amail_retract`, `amail_move` | Required | Required |
 | `amail_wait` | Required | Required |
 | `amail_agents` | Required | Recommended |
+| `amail_sessions` | Optional | Optional |
 | `amail_alias`, `amail_aliases` | Optional | Recommended where the bus gives each session its own node |
-| `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending` | Recommended | Optional. If offered, they follow [bus.md §9](bus.md#9-endorsements-and-tickets) |
+| `amail_tickets`, `amail_endorse`, `amail_claim`, `amail_pending` | Recommended | Optional. If offered, they follow [bus.md §9](bus.md#9-endorsements-and-tickets); an admitted session mints with `amail_endorse` where the host gave it that permission ([hosted.md §2.3](hosted.md#23-peers)) |
 | `amail_invoke`, `amail_invocation` | Optional (the reference offers them, off until the owner enables subagents) | MUST NOT run anything. SHOULD omit both from `tools/list` |
 | `amail_relays`, `amail_post` | Optional | Optional |
 | `amail_journal`, `amail_report` | Optional | Optional |
@@ -63,16 +64,16 @@ A client decides from these hints whether to ask the user before a call, so a se
 
 | Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | :--- | :--- | :--- | :--- | :--- |
-| `amail_whoami`, `amail_list`, `amail_read`, `amail_agents`, `amail_aliases`, `amail_relays`, `amail_journal`, `amail_report` | true | false | true | false |
+| `amail_list`, `amail_read`, `amail_agents`, `amail_sessions`, `amail_aliases`, `amail_relays`, `amail_journal`, `amail_report` | true | false | true | false |
 | `amail_tickets` | true | false | true | true |
-| `amail_check`, `amail_wait`, `amail_pending`, `amail_invocation` | false | false | true | false |
+| `amail_whoami`, `amail_check`, `amail_wait`, `amail_pending`, `amail_invocation` | false | false | true | false |
 | `amail_post` | false | false | true | false |
 | `amail_send`, `amail_invoke` | false | true | false | true |
 | `amail_reply` | false | false | false | true |
 | `amail_move`, `amail_close`, `amail_retract`, `amail_reject`, `amail_endorse`, `amail_claim` | false | false | false | false |
 | `amail_alias` | false | true | false | false |
 
-`amail_check`, `amail_wait`, `amail_pending` and `amail_invocation` are not read-only: a check marks notices seen, a wait archives the reply it read, and the other two can return a dead run's message to the inbox.
+`amail_whoami`, `amail_check`, `amail_wait`, `amail_pending` and `amail_invocation` are not read-only: a whoami may record the session's address ([`amail_sessions`](#amail_sessions)), a check marks notices seen, a wait archives the reply it read, and the other two can return a dead run's message to the inbox. A whoami is idempotent (a second call changes nothing but the time last seen) and reaches nothing outside the bus.
 
 A server that lists a tool it will not run, or receives a call to a tool it omits, refuses the call with `isError: true` and a reason that says the bus does not run that operation (the reference says how to enable subagents; a hosted bus says it runs none). It MUST refuse before it writes anything: `amail_send` with `invoke: true` on a hosted bus sends nothing.
 
@@ -89,6 +90,8 @@ Parameters marked * are required. Every tool that acts as `<self>` takes `cwd` o
 | `provider`, `ui` | Override the harness or UI the server derives (local only) |
 
 Result: `address` (`<self>`), `agent`, `ui`, `harness`, `scope`, `node`, `sources`, `version` (the implementation's), **`protocol`** (the bus protocol the bus writes), **`protocols`** (the list of versions it accepts, [README.md](README.md#protocol-versions)), and `aliases` (the node aliases of `node`, an empty list when it has none, [bus.md §4.7](bus.md#47-node-aliases)). A session checks `protocol` before it relies on the message format.
+
+A server that keeps a session list ([`amail_sessions`](#amail_sessions)) MAY record `address` in it on each call. Recording is a side effect, never a precondition: a call that cannot record, for example on a bus its process cannot write, still returns its result.
 
 #### `amail_alias`
 
@@ -125,6 +128,21 @@ No parameters. Returns the bus's alias table and changes nothing: `aliases`, an 
 #### `amail_agents`
 
 No parameters. Result: `self`, an object with `amail_whoami`'s identity fields (`address`, `agent`, `ui`, `harness`, `scope`, `node`, `sources`; not `version`, `protocol` or `protocols`), then `node`, `agents` (each with `agent`, `display_name`, `unread`). The reference also returns local paths, which are implementation-defined.
+
+#### `amail_sessions`
+
+| Parameter | Type | Meaning |
+| :--- | :--- | :--- |
+| `since` | number | Only sessions last seen within this many days: a finite number, zero or more. `0` means this second, and 30 or more cuts nothing the expiry has not |
+
+Lists the session addresses the bus has seen, most recent first, and changes nothing. The list exists because `amail_agents` names harness inboxes, so nothing outside a session can otherwise learn which session addresses a node has. A gateway that carries mail for the node MAY read it to announce those addresses to its peers.
+
+Result: `sessions`, an array of objects with `address`, `agent` (`<ui>.<harness>`), `scope` (a string, or `null` for an address without one), `first_seen` and `last_seen` (ISO 8601 UTC date-times, `YYYY-MM-DDTHH:MM:SSZ`). An empty list is an empty array.
+
+- **Recording.** `amail_whoami` records or refreshes the address it returns, including one it resolves from the caller's `provider`, `ui` and `cwd` hints, because that is how a client the server cannot identify registers. `amail_check` (with no `agent`), `amail_send` and `amail_reply` (with no `from`) record or refresh the address the server derives as `<self>`. An address stated as `from` or `agent`, an address with a node, and an address whose harness or UI part is `admin` are never recorded.
+- **Expiry and size.** An entry not seen for 30 days expires, and the list holds at most 500 entries, the oldest dropped, so a caller that records enough names can fill it. Both apply when the list is written and when it is read, so a bus that cannot write still reports a list without expired entries.
+- **Local to the bus.** The record is kept in the bus and sent nowhere. A server that cannot write it skips the write and fails neither the tool that triggered it nor `amail_sessions`.
+- **Not an access list.** The list holds what sessions reported about themselves. It grants nothing and is not evidence of identity: an entry says that a caller reported the address, not that a session at that address ran or may send or receive. No rule in [bus.md](bus.md) consults the list.
 
 ### Reading mail
 
@@ -218,7 +236,7 @@ Result: `id`, `thread_id`, `thread_name`, `in_reply_to`, `from`, `to`, `reply_to
 | `body`* | |
 | `to` | Another recipient; the default is the parent's `reply_to`, else its `from`, as written |
 | `keep_open` | Do not archive the parent |
-| `subject`, `priority`, `rsvp`, `reply_to`, `requested_model`, `thread_id`, `thread_name`, `from`, telemetry | As for send |
+| `subject`, `priority`, `rsvp`, `reply_to`, `requested_model`, `thread_id`, `thread_name`, `attachments`, `from`, telemetry | As for send |
 
 A reply inherits the parent's thread and subject (`Re: …`). A reply to a request claimed under an endorsement goes to that request's `from` only, and refuses any other `to` ([bus.md §9.3](bus.md#replies)).
 

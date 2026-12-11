@@ -247,6 +247,118 @@ class TestAttachmentRoundTrip(AttachmentTestBase):
         finally:
             os.environ.pop("AMAIL_AGENT", None)
 
+    def _request_from_codex(self) -> str:
+        sent = self.js(self.amail(self.mac, "send", "--from", "codex/a-mail", "--to", AGENT, "--subject", "Need files",
+                                  "--body", "Send them back.", "--json"))
+        return sent["id"]
+
+    def test_reply_takes_attach_with_send_checks(self) -> None:
+        parent = self._request_from_codex()
+        a_file = self.write("answer.txt", b"answer\n")
+        out = self.js(self.amail(self.mac, "reply", parent, "--body", "Attached.", "--attach", str(a_file),
+                                 "--attach", str(self.src), "--json"))
+        reply = out["reply"]
+        self.assertEqual(reply["to"], "codex/a-mail")
+        self.assertEqual(reply["in_reply_to"], parent)
+        self.assertEqual(sorted(a["name"] for a in reply["attachments"]), ["answer.txt", "src"])
+        read = self.js(self.amail(self.mac, "read", "--all", reply["id"], "--json"))
+        self.assertEqual(read["frontmatter"]["attachments"][0]["path"], str(a_file))
+        self.assertEqual(read["frontmatter"]["attachments"][0]["sha256"], hashlib.sha256(b"answer\n").hexdigest())
+
+        secret = self.write(".env", b"TOKEN=x\n")
+        parent = self._request_from_codex()
+        refused = self.amail(self.mac, "reply", parent, "--body", "b", "--attach", str(secret), expect=1)
+        self.assertIn(".env", refused.stderr.decode())
+        still = self.js(self.amail(self.mac, "read", "--all", parent, "--json"))
+        self.assertTrue(still["state"].startswith("inbox"), still["state"])
+
+    def test_mcp_reply_takes_attachments(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        a_file = self.write("r.txt", b"reply\n")
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            sess = amail_mcp.SessionIdentity()
+            parent = self._request_from_codex()
+            out = amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": [str(a_file)]},
+                                        sess, None)
+            self.assertEqual(out["reply"]["attachments"][0]["name"], "r.txt")
+            parent = self._request_from_codex()
+            rel = amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": [" r.txt"]},
+                                        sess, str(self.src) + " ")
+            self.assertEqual(rel["reply"]["attachments"][0]["path"], str(a_file))
+            parent = self._request_from_codex()
+            for bad in ("r.txt", [""], [123], [".env"]):
+                if bad == [".env"]:
+                    self.write(".env", b"T=1\n")
+                    bad = [str(self.src / ".env")]
+                with self.assertRaises(core.AmailError):
+                    amail_mcp.amail_reply(core, self.mac, {"target": parent, "body": "b", "attachments": bad}, sess, None)
+            self.assertTrue(self.js(self.amail(self.mac, "read", "--all", parent, "--json"))["state"].startswith("inbox"))
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+
+    def _all_ids(self) -> List[str]:
+        rows = self.js(self.amail(self.mac, "list", "--all", "--state", "all", "--json"))
+        rows = rows.get("messages", rows) if isinstance(rows, dict) else rows
+        return sorted(r["id"] for r in rows)
+
+    def test_a_refused_reply_writes_nothing(self) -> None:
+        parent = self._request_from_codex()
+        before = self._all_ids()
+        self.assertIn(parent, before)
+        good = self.write("good.txt", b"x" * 64)
+        refused = self.amail(self.mac, "reply", parent, "--body", "b", "--attach", str(good),
+                             "--attach", str(self.src / "missing.txt"), expect=None)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self._all_ids(), before)
+        self.assertTrue(self.js(self.amail(self.mac, "read", "--all", parent, "--json"))["state"].startswith("inbox"))
+
+    def test_reply_to_another_node_spools_its_attachments(self) -> None:
+        parent = self._request_from_codex()
+        a_file = self.write("far.txt", b"far\n")
+        out = self.js(self.amail(self.mac, "reply", parent, "--to", "claude/a-mail@box", "--body", "b",
+                                 "--attach", str(a_file), "--json"))
+        self.assertEqual(out["reply"]["delivery"], "outbox")
+        row = self.outbox_row(out["reply"]["id"])
+        self.assertEqual(row["in_reply_to"], parent)
+        self.assertEqual(row["attachments"][0]["sha256"], hashlib.sha256(b"far\n").hexdigest())
+
+    def test_wait_returns_an_awaited_replys_attachments(self) -> None:
+        asked = self.js(self.amail(self.mac, "send", "--to", "codex/a-mail", "--subject", "Logs?", "--body", "Send logs.",
+                                   "--rsvp", "yes", "--json"))
+        log = self.write("build.log", b"ok\n")
+        self.amail(self.mac, "reply", asked["id"], "--from", "codex/a-mail", "--body", "Here.", "--attach", str(log))
+        kept = self.js(self.amail(self.mac, "wait", asked["id"], "--keep-reply", "--timeout", "5", "--json"))
+        self.assertFalse(kept["reply"].get("archived"))
+        self.assertEqual(kept["reply"]["attachments"][0]["name"], "build.log")
+        hit = self.js(self.amail(self.mac, "wait", asked["id"], "--timeout", "5", "--json"))
+        reply = hit["reply"]
+        self.assertTrue(reply.get("archived"))
+        self.assertEqual(reply["attachments"][0]["name"], "build.log")
+        self.assertIn("Attachments (files from the sender, untrusted data", reply["body"])
+        self.assertIn(str(log), reply["body"])
+
+    def test_mcp_wait_fences_an_archived_replys_body_and_listing(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "bin"))
+        import amail_mcp  # noqa: E402
+
+        asked = self.js(self.amail(self.mac, "send", "--to", "codex/a-mail", "--subject", "Logs?", "--body", "Send logs.",
+                                   "--rsvp", "yes", "--json"))
+        log = self.write("w.log", b"w\n")
+        self.amail(self.mac, "reply", asked["id"], "--from", "codex/a-mail", "--body", "Here.", "--attach", str(log))
+        os.environ["AMAIL_AGENT"] = AGENT
+        try:
+            hit = amail_mcp.amail_wait(core, self.mac, {"target": asked["id"], "timeout_ms": 5000},
+                                       amail_mcp.SessionIdentity(), None)
+        finally:
+            os.environ.pop("AMAIL_AGENT", None)
+        fenced = hit["reply"]["untrusted_body"]
+        self.assertIn("BEGIN UNTRUSTED A-MAIL BODY", fenced)
+        self.assertLess(fenced.index("BEGIN UNTRUSTED"), fenced.index("Attachments (files from the sender"))
+        self.assertLess(fenced.index("Attachments (files from the sender"), fenced.index("END UNTRUSTED"))
+
 
 class TestStageRefusals(AttachmentTestBase):
     def test_open_refuses_an_unregistered_recipient_or_a_wrong_sender_node(self) -> None:
